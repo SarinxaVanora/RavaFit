@@ -89,3 +89,36 @@ def test_different_uv_layout_can_use_existing_same_topology_correspondence():
     assert "_ravafit_strict_b14_contract" not in base
     assert not prod._adapter_layer_contract(pair, dict(base,X=v[::-1]), .9)["_ravafit_strict_b14_contract"]
     assert not prod._adapter_layer_contract([({},{"_cross_sex_smallclothes_bridge":True})],base,.9)["_ravafit_strict_b14_contract"]
+
+
+def test_panel_filter_preserves_translation_and_bounds_local_correction():
+    from garment_regularity import _smooth_panel
+    rest, _ = _grid(n=14)
+    fitted = rest + [.03, -.012, .001]
+    np.testing.assert_allclose(_smooth_panel(rest, fitted), fitted, atol=1e-13)
+    fitted[45, 1] += .025
+    smoothed = _smooth_panel(rest, fitted)
+    shift = np.linalg.norm(fitted - smoothed, axis=1)
+    assert 0 < shift[45] <= .006001
+    assert shift.max() <= .006001
+
+
+def test_small_metal_detail_inherits_carrier_frame_without_shrinking():
+    from garment_regularity import _carrier_frames
+    cloth, _ = _grid(n=21, spacing=.008)
+    ring, _ = _grid(n=7, spacing=.003)
+    ring[:, 2] += .003
+    src = np.vstack((cloth, ring))
+    fitted = src.copy()
+    fitted[:len(cloth), :2] *= .8
+    fitted[len(cloth):, :2] *= .08
+    fitted += [.03, .01, .02]
+    members = [SimpleNamespace(mesh_name="top", vertex_ids=range(len(cloth)), component_index=0,
+                               structural_classification="open_shell"),
+               SimpleNamespace(mesh_name="top", vertex_ids=range(len(cloth),len(src)), component_index=1,
+                               structural_classification="rigid_detail")]
+    source = SimpleNamespace(data=lambda _: {"V": src})
+    frames = _carrier_frames(source, {"top":fitted}, [SimpleNamespace(members=members)])
+    carried = frames["top",1]
+    np.testing.assert_allclose(carried - carried.mean(0), ring - ring.mean(0), atol=1.e-12)
+    assert abs(carried[:,2].mean() - .023) < 1e-9

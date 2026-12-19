@@ -56,9 +56,79 @@ def _regularize(rest, fitted, faces, radius=.006):
     return rest + (current - x)[inv]
 
 
+def _smooth_panel(x, y, radius=.014):
+    """Fit a smooth local displacement to a large, strongly resized panel."""
+    from scipy.spatial import cKDTree
+    tree = cKDTree(x)
+    disp = y - x
+    out = y.copy()
+    for start in range(0, len(x), 4096):
+        rows = slice(start, start + 4096)
+        dist, indices = tree.query(x[rows], k=min(len(x), 48))
+        weights = np.exp(-.5 * (dist / radius)**2)
+        weights /= weights.sum(axis=1, keepdims=True)
+        centres = np.einsum('ij,ijk->ik', weights, x[indices])
+        mean = np.einsum('ij,ijk->ik', weights, disp[indices])
+        dx = x[indices] - centres[:, None]
+        weighted = (weights[:, :, None] * dx).transpose(0, 2, 1)
+        grad = np.linalg.solve(weighted @ dx + np.eye(3) * (.45 * radius)**2, weighted @ disp[indices])
+        correction = mean + np.einsum('ij,ijk->ik', x[rows] - centres, grad) - disp[rows]
+        out[rows] += correction * (.006 / np.maximum(.006, np.linalg.norm(correction, axis=1)))[:, None]
+    return out
+
+
+def _carrier_frames(source, positions, layers):
+    """Move small attached pieces with a shared local frame of the broad cloth.
+
+    Only use this for severe resizes. A flattened fit is a poor orientation
+    reference for the hardware itself. Fit the frame to its supporting patch.
+    """
+    from scipy.spatial import cKDTree
+    groups = {}
+    for layer in layers:
+        for m in layer.members:
+            groups.setdefault(m.mesh_name, []).append(m)
+    result = {}
+    for name, members in groups.items():
+        if len(members) < 2:
+            continue
+        rest = source.data(name)["V"]
+        fitted = positions[name]
+        spans = [np.linalg.norm(np.ptp(rest[list(m.vertex_ids)], axis=0)) for m in members]
+        main = int(np.argmax(spans))
+        if spans[main] < .15:
+            continue
+        ids = list(members[main].vertex_ids)
+        x, y = rest[ids], fitted[ids]
+        tree = cKDTree(x)
+        for member, span in zip(members, spans):
+            if span >= .05 or (len(member.vertex_ids) < 80 and member.structural_classification != "rigid_detail"):
+                continue
+            piece = list(member.vertex_ids)
+            if np.linalg.norm(np.ptp(fitted[piece] - rest[piece], axis=0)) < .012:
+                continue
+            dist, _ = tree.query(rest[piece])
+            if np.median(dist) > .015:
+                continue
+            centre = rest[piece].mean(axis=0)
+            d, idx = tree.query(centre, k=min(len(ids), 40))
+            w = np.exp(-.5 * (d / .022)**2)
+            w /= w.sum()
+            origin, destination = w @ x[idx], w @ y[idx]
+            a, b = x[idx] - origin, y[idx] - destination
+            frame = _rotation((a * w[:, None]).T @ b)
+            size = np.sum(w[:, None] * (a @ frame) * b) / max(np.sum(w[:, None] * a * a), 1.e-12)
+            scale = 1. if member.structural_classification == 'rigid_detail' else np.clip(size, .62, 1.1)
+            mapped = ((rest[piece] - centre) * scale + centre - origin) @ frame + destination
+            if np.linalg.norm(mapped.mean(axis=0) - fitted[piece].mean(axis=0)) < .020:
+                result[name, member.component_index] = mapped
+    return result
+
+
 def condition_components(source, positions, layers, nearest, target):
     """Keep rigid parts rigid and protect fine detail before fitting the stack."""
-    counts = {'rigid': 0, 'conditioned': 0}
+    frames = _carrier_frames(source, positions, layers)
+    counts = {'rigid': 0, 'conditioned': 0, 'carried': len(frames)}
     for layer in layers:
         offset = 0
         for member in layer.members:
@@ -71,12 +141,21 @@ def condition_components(source, positions, layers, nearest, target):
             offset += len(ids)
             if len(ids) < 3 or not len(faces):
                 continue
-            if member.structural_classification == 'rigid_detail':
+            span = np.linalg.norm(np.ptp(x, axis=0))
+            if (member.structural_classification == 'open_shell' and span > .15 and
+                    np.max(np.linalg.norm(y - x, axis=1)) > .025):
+                y = _smooth_panel(x, y)
+            compact = (len(ids) >= 80 and span < .050 and
+                       np.linalg.norm(np.ptp(y - x, axis=0)) > .005)
+            if member.structural_classification == 'rigid_detail' or compact:
                 a = x - x.mean(axis=0)
                 # Estimate rotation from the conditioned fit. A single pressed
                 # edge can otherwise rotate a very thin ornament inside out.
                 regular = _regularize(x, y, faces)
                 candidate = a @ _rotation(a.T @ (regular - regular.mean(axis=0))) + y.mean(axis=0)
+                carried = frames.get((name, getattr(member, "component_index", None)))
+                if carried is not None:
+                    candidate = carried
                 # Seat the complete part with translations. Bending a ring
                 # vertex by vertex to clear the body destroys its outline.
                 samples = np.vstack((candidate, candidate[faces].mean(axis=1)))
@@ -88,12 +167,12 @@ def condition_components(source, positions, layers, nearest, target):
                     step = normals[k] * min(.0015, .0006 - signed[k])
                     samples += step
                     candidate += step
-                if np.max(np.linalg.norm(candidate - y, axis=1)) > .008:
-                    continue
+                if carried is None and np.max(np.linalg.norm(candidate - y, axis=1)) > .008:
+                    candidate = regular
                 counts['rigid'] += 1
             else:
                 candidate = _regularize(x, y, faces)
-                if candidate is y:
+                if candidate is y and np.array_equal(candidate, positions[name][ids]):
                     continue
                 counts['conditioned'] += 1
             positions[name][ids] = candidate
