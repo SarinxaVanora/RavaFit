@@ -9,6 +9,12 @@ _DENSE_BARY = np.asarray(
 )
 
 
+_AUDIT_BARY = np.asarray(
+    [(i / 8., j / 8., (8 - i - j) / 8.) for i in range(9) for j in range(9 - i)]
+    + [(1. / 3., 1. / 3., 1. / 3.)], dtype=np.float64,
+)
+
+
 def _target_surfaces(prod: Any, cache: dict[str, Any]) -> tuple[np.ndarray, np.ndarray] | None:
     collision_fn = getattr(prod, "_target_fit_collision_triangles", None)
     triangles_fn = getattr(prod, "_triangles_from_surface", None)
@@ -46,13 +52,14 @@ def _target_surfaces(prod: Any, cache: dict[str, Any]) -> tuple[np.ndarray, np.n
     return collision, support
 
 
-def _dense_penetration_report(prod: Any, source: Any, positions: dict[str, np.ndarray], target_triangles: np.ndarray, margin: float) -> dict[str, Any]:
+def _dense_penetration_report(prod: Any, source: Any, positions: dict[str, np.ndarray], target_triangles: np.ndarray, margin: float, *, audit: bool = False) -> dict[str, Any]:
     occupancy = getattr(prod, "_nearest_literal_occupancy", None)
     if not callable(occupancy):
         return {"enabled": False, "reason": "literal occupancy evaluator unavailable", "penetrating_samples": 0}
     rows = []
     total = 0
     worst = None
+    bary = _AUDIT_BARY if audit else _DENSE_BARY
     threshold = float(margin) - .00003
     for name in sorted(positions):
         data = source.data(name)
@@ -60,7 +67,7 @@ def _dense_penetration_report(prod: Any, source: Any, positions: dict[str, np.nd
         vertices = np.asarray(positions[name], dtype=np.float64)
         if not len(faces) or vertices.ndim != 2 or vertices.shape[1:] != (3,):
             continue
-        samples = np.einsum("bk,fkj->fbj", _DENSE_BARY, vertices[faces]).reshape(-1, 3)
+        samples = np.einsum("bk,fkj->fbj", bary, vertices[faces]).reshape(-1, 3)
         _, _, signed, _, _ = occupancy(samples, target_triangles, k=48, exact_band=float(margin) + .002)
         signed = np.asarray(signed, dtype=np.float64)
         bad = signed < threshold
@@ -78,6 +85,7 @@ def _dense_penetration_report(prod: Any, source: Any, positions: dict[str, np.nd
         })
     return {
         "enabled": True,
+        "samples_per_face": len(bary),
         "margin_mm": float(margin * 1000),
         "penetrating_samples": int(total),
         "minimum_signed_mm": worst * 1000 if worst is not None else None,

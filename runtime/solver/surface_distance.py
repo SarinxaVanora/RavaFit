@@ -139,3 +139,59 @@ def closest_surface(points, triangles):
     delta = points - cp
     signed = np.einsum("ij,ij->i", delta, normals)
     return cp, normals, signed, np.linalg.norm(delta, axis=1), faces
+
+
+@njit
+def _cuts(a, b, n):
+    # Proper, transverse edge/triangle crossings only. A sewn edge or
+    # coplanar contact does not establish a crossing.
+    for i in range(3):
+        u, v = a[i], a[(i + 1) % 3]
+        d = (u[0]-b[0,0])*n[0] + (u[1]-b[0,1])*n[1] + (u[2]-b[0,2])*n[2]
+        e = (v[0]-b[0,0])*n[0] + (v[1]-b[0,1])*n[1] + (v[2]-b[0,2])*n[2]
+        if min(d, e) >= -1e-10 or max(d, e) <= 1e-10:
+            continue
+        t = d / (d - e)
+        p = u + t * (v - u)
+        if _point_on_triangle(p, b, n)[0] < 1e-20:
+            return True
+    return False
+
+
+@njit(cache=True)
+def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
+    result = []
+    stack = np.empty(depth, dtype=np.int64)
+    for i in range(len(a)):
+        low = np.minimum(np.minimum(a[i, 0], a[i, 1]), a[i, 2])
+        high = np.maximum(np.maximum(a[i, 0], a[i, 1]), a[i, 2])
+        stack[0] = 0
+        count = 1
+        while count:
+            count -= 1
+            node = stack[count]
+            if np.any(low > bounds[node, 1]) or np.any(high < bounds[node, 0]):
+                continue
+            left, right, start, stop = nodes[node]
+            if left >= 0:
+                stack[count] = left
+                stack[count + 1] = right
+                count += 2
+                continue
+            for k in range(start, stop):
+                j = indices[k]
+                if _cuts(a[i], b[j], normals_b[j]) or _cuts(b[j], a[i], normals_a[i]):
+                    result.append((i, j))
+                    if first:
+                        return result
+    return result
+
+
+def crossings(a, b, *, first=False):
+    """Return face pairs with transverse intersections, ignoring mere touches."""
+    a, b = (np.asarray(t, dtype=np.float64) for t in (a, b))
+    if not len(a) or not len(b) or (a.max((0, 1)) < b.min((0, 1))).any() or (b.max((0, 1)) < a.min((0, 1))).any():
+        return np.empty((0, 2), dtype=np.int64)
+    na = _index(a.tobytes())[1]
+    pairs = _intersections(a, na, *_index(b.tobytes()), first)
+    return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)

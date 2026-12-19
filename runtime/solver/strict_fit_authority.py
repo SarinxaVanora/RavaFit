@@ -262,6 +262,19 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
             if callable(safe) and len(local_faces) and np.any(np.linalg.norm(requested_step, axis=1) > 1e-10):
                 local_proposal, guard = accept_envelope_step(local_before, local_faces, local_proposal)
                 local_candidate, alpha, _, _ = safe(source_vertices[ids], local_before, local_proposal, local_faces)
+                if alpha < .25 and np.linalg.norm(np.ptp(source_vertices[ids], axis=0)) <= .050:
+                    # A compact fitting can reach its thickness limit while the
+                    # rest of the trim is still buried. Translate it together
+                    # when the active contact normals support one direction.
+                    j = int(np.argmax(deficit))
+                    outward = target_normals[j]
+                    if np.all(target_normals[deficit > .00005] @ outward > .25):
+                        translation = min(.0015, float(deficit[j])) * outward
+                        shifted, scale, _, _ = safe(source_vertices[ids], local_before,
+                                                     local_before + translation, local_faces)
+                        if scale > alpha:
+                            local_candidate, alpha = shifted, scale
+                            guard = {**guard, "compact_translation": True}
                 local_candidate = np.asarray(local_candidate, dtype=np.float64)
                 topology = {"accepted_alpha": float(alpha), "orientation_guard": guard}
             else:
@@ -375,10 +388,18 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
         np.asarray(cache["_ravafit_strict_target_surface_F"], dtype=np.int64),
     )
     candidate = {name: np.asarray(value, dtype=np.float64).copy() for name, value in positions.items()}
+    from garment_regularity import condition_components
+    layers, _ = cache.get("_strict_layer_constraints", ([], []))
+    regularity = condition_components(
+        source, candidate, layers, getattr(prod, "_nearest_surface_reference_chunked", None), target_collision)
     passes: list[dict[str, Any]] = []
     converged = False
+    contacts = []
+    source_tri = _triangles(prod, np.asarray(cache["_ravafit_strict_source_surface_V"]),
+                            np.asarray(cache["_ravafit_strict_source_surface_F"]))
 
-    for pass_index in range(16):
+    max_passes = 24
+    for pass_index in range(max_passes):
         before = {name: value.copy() for name, value in candidate.items()}
         candidate, standoff = enforce_source_standoff(prod, source, cache, candidate)
         stack = _layer_clearance(prod, cache, candidate, target_collision, repair=True)
@@ -391,8 +412,19 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
                "layer_order": stack, "max_iteration_move_mm": max_delta * 1000.}
         passes.append(row)
         # Accumulate bounded substeps before another full collision solve.
-        if max_delta > .00001 and pass_index < 15:
+        if max_delta > .00001 and pass_index < max_passes - 1:
             continue
+        if layers and len(candidate) > 1:
+            from layer_contacts import repair_crossings
+            contact = repair_crossings(source, candidate, layers, source_tri, target_support, _spread_lift)
+            contacts.append(contact)
+            if contact["local_lifts"] and callable(preserve_seams):
+                candidate, row["layer_seams"] = preserve_seams(source, candidate)
+            # A lifted middle panel may now have reached the layer above.
+            # Resolve that relationship on the next pass before accepting.
+            row["after_contacts"] = _layer_clearance(prod, cache, candidate, target_collision, repair=False)
+            if row["after_contacts"]["violations"]:
+                continue
         validation = final_occupancy_guard._dense_penetration_report(prod, source, candidate, target_collision, _STRICT_MARGIN_M)
         row["validation"] = validation
         if int(validation.get("penetrating_samples", 0)):
@@ -411,7 +443,8 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
     projected_residual = max((float(np.max(np.linalg.norm(would_be[name] - candidate[name], axis=1), initial=0.0)) for name in candidate), default=0.0)
     measured_residual = float(standoff_check.get("maximum_remaining_shortfall_mm", 0.0)) / 1000.0
     standoff_residual = max(projected_residual, measured_residual)
-    final_validation = final_occupancy_guard._dense_penetration_report(prod, source, candidate, target_collision, _STRICT_MARGIN_M)
+    final_validation = final_occupancy_guard._dense_penetration_report(
+        prod, source, candidate, target_collision, _STRICT_MARGIN_M, audit=True)
     if int(final_validation.get("penetrating_samples", 0)):
         raise ValueError("Strict B14 final output still intersects the selected target body; RavaFit refused to publish it.")
     if standoff_residual > .00005:
@@ -419,12 +452,19 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
             f"Strict B14 could not satisfy source-authored standoff and source seams simultaneously; residual standoff correction {standoff_residual * 1000.0:.3f} mm."
         )
 
+    if layers and len(candidate) > 1:
+        from layer_contacts import repair_crossings
+        audit = repair_crossings(source, candidate, layers, source_tri, target_support, _spread_lift, limit=0)
+        if audit["unresolved"]:
+            raise ValueError(f'New garment intersections remain between source-disjoint meshes: {audit["unresolved"]}')
     final_stack = _layer_clearance(prod, cache, candidate, target_collision, repair=False)
     if final_stack["violations"]:
-        raise ValueError(f'Strict B14 could not preserve the authored layer order at {final_stack["violations"]} contacts.')
+        raise ValueError(f'Strict B14 could not preserve the authored layer order at {final_stack["violations"]} contact points.')
 
     return candidate, {
         "enabled": True,
+        "regularity": regularity,
+        "garment_contacts": contacts,
         "final_layer_order": final_stack,
         "converged": bool(converged),
         "passes": passes,

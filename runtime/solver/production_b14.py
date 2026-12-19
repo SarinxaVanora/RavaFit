@@ -569,6 +569,40 @@ def _strict_uv_map(SV: np.ndarray, SUV: np.ndarray, SN: np.ndarray, SW: np.ndarr
     return Y,NT,{"rig_ambiguity_repaired_vertices":int(np.count_nonzero(repaired)),"rig_ambiguity_max_correction_mm":float(np.max(np.linalg.norm(Yr-Y,axis=1))*1000.0) if 'Yr' in locals() and len(Yr) else 0.0,"_target_weight_correspondence":target_weights}
 
 
+def _adapter_layer_contract(pairs, base_cache, p95):
+    """Keep the adapter correspondence for incompatible UVs and fit layers together.
+
+    X and Y must refer to the same indexed source topology. The untouched
+    target remains separate for collision and weight queries.
+    """
+    out = dict(base_cache)
+    out["_ravafit_strict_b14_contract"] = False
+    out["_ravafit_strict_b14_report"] = {
+        "enabled": False, "reason": f"body UV layouts are incompatible (p95={p95:.6f})"}
+    if any(s.get("_cross_sex_smallclothes_bridge") or t.get("_cross_sex_smallclothes_bridge")
+           for s, t in pairs):
+        return out
+    x = np.asarray(out.get("X", []))
+    y = np.asarray(out.get("Y", []))
+    if (x.shape != y.shape or x.ndim != 2 or x.shape[1] != 3 or not np.isfinite(y).all()
+            or not np.array_equal(x, out.get("source_surface_V"))):
+        return out
+    for role in ("source", "target"):
+        v = np.asarray(out.get(role + "_surface_V", []))
+        f = np.asarray(out.get(role + "_surface_F", []))
+        if (v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3
+                or not len(f) or f.min() < 0 or f.max() >= len(v) or not np.isfinite(v).all()):
+            return out
+    for role in ("source", "target"):
+        for key in ("_surface_V", "_surface_F"):
+            out["_ravafit_strict_" + role + key] = out[role + key]
+    out["_ravafit_strict_b14_contract"] = True
+    out["_ravafit_strict_b14_report"] = {
+        "enabled": True, "mode": "adapter-correspondence-on-source-topology",
+        "uv_nearest_p95": float(p95), "slot_count": len(pairs), "vertices": len(x)}
+    return out
+
+
 def _apply_strict_historical_uv_contract(pairs: list[tuple[dict[str,Any],dict[str,Any]]], base_cache: dict[str,Any]) -> dict[str,Any]:
     """Restore the successful frozen-B14 body contract without letting local RBODY detail pollute fit authority."""
     if not pairs:return dict(base_cache)
@@ -588,7 +622,7 @@ def _apply_strict_historical_uv_contract(pairs: list[tuple[dict[str,Any],dict[st
             out=dict(base_cache);out['_ravafit_strict_b14_contract']=False;out['_ravafit_strict_b14_report']={'enabled':False,'reason':'slot body references do not share one rig list'};return out
         nearest=cKDTree(TUV).query(SUV,k=1)[0];p95=float(np.percentile(nearest,95));uv_p95.append(p95)
         if not np.isfinite(p95) or p95>.025:
-            out=dict(base_cache);out['_ravafit_strict_b14_contract']=False;out['_ravafit_strict_b14_report']={'enabled':False,'reason':f'body UV layouts are incompatible (p95={p95:.6f})'};return out
+            return _adapter_layer_contract(pairs, base_cache, p95)
         Y,NT,ambiguity=_strict_uv_map(SV,SUV,SN,SW,TV,TUV,TN,TW);target_correspondence_W=np.asarray(ambiguity.pop('_target_weight_correspondence'),dtype=np.float64);ambiguity_reports.append(ambiguity)
         NS=SN.copy();NS/=np.maximum(np.linalg.norm(NS,axis=1,keepdims=True),1e-12);BW=SW.copy();BW/=np.maximum(BW.sum(axis=1,keepdims=True),1e-12)
         slot=str(src.get('slot') or tgt.get('slot') or 'body');rows.append((SV.copy(),Y,BW,target_correspondence_W,NS,NT,np.asarray([slot]*len(SV),dtype=object)))
@@ -5010,11 +5044,11 @@ def _reconcile_frozen_b14_layers(layers: list[GarmentLayer], frozen: dict[str,B1
                             "layer_order_violations_before":int(per_layer_order_before[lid]),"layer_order_violations_after":int(per_layer_order_after[lid]),
                             "body_penetrations_before":int(per_layer_body_before[lid]),"body_penetrations_after":int(per_layer_body_after[lid])}
     if unresolved_required_mm>float(displacement_cap_m)*1000.0+1e-9:
-        warnings.append(f"B14 layer solve requires {unresolved_required_mm:.3f} mm of assembly correction, beyond the {displacement_cap_m*1000.0:.3f} mm hard cap; treat this solve as failed.")
+        warnings.append(f"B14 layer solve requires {unresolved_required_mm:.3f} mm of assembly correction, beyond the {displacement_cap_m*1000.0:.3f} mm hard cap before the final fit checks.")
     if relation_after:
-        warnings.append(f"{relation_after} source layer-order violations remain after bounded reconciliation; treat this solve as failed.")
+        warnings.append(f"{relation_after} source layer-order violations remain after bounded reconciliation before the final fit checks.")
     if body_after:
-        warnings.append(f"{body_after} target-body penetrations remain after bounded reconciliation; treat this solve as failed.")
+        warnings.append(f"{body_after} target-body penetrations remain after bounded reconciliation before the final fit checks.")
     report={
         "policy":"bounded relationship-only reconciliation; no post-B14 macro/body fitting",
         "source_relative_body_validation":bool(source_relative_body_validation),
@@ -6093,7 +6127,7 @@ def _solve_strict_b14_layers(source: Any, cache: dict[str,Any], body_mesh_names:
               f"order={layer_diag['layer_order_violations_before']}->{layer_diag['layer_order_violations_after']} body={layer_diag['body_penetrations_before']}->{layer_diag['body_penetrations_after']}",
               file=sys.stderr,flush=True)
     for warning in reconciliation.get("warnings",[]):
-        print(f"[RavaFit layer WARNING] {warning}",file=sys.stderr,flush=True)
+        print(f"[RavaFit intermediate layer warning] {warning}",file=sys.stderr,flush=True)
     for name in positions:
         records[name]={"mode":"strict_layered_b14","layers":[layer.stable_id for layer in layers if name in layer.source_meshes],**mesh_skin_records[name]}
     stats={
@@ -7840,6 +7874,13 @@ def _source_preserved_garment_solution(source: Any, body_mesh_names: set[str], m
 
 
 def _validate_final_fit_clearance(solve_stats):
+    # Strict fitting performs more geometry work after the first clearance
+    # pass. Only a complete recheck of the final triangles supersedes it.
+    final = (solve_stats.get("strict_final_authority") or {}).get("final_validation") or {}
+    if final.get("enabled") and final.get("samples_per_face", 0) >= 46 and final.get("meshes"):
+        if final.get("penetrating_samples") != 0:
+            raise ValueError("Strict final garment clearance was not satisfied. No fitted output was published.")
+        return
     report=solve_stats.get("final_target_body_clearance") or {}
     unresolved=int(report.get("unresolved_penetrating_face_count",0))
     if unresolved:

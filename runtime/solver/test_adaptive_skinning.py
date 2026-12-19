@@ -221,3 +221,17 @@ def test_required_missing_target_joint_fails_instead_of_guessing():
         assert "absent from the garment skin" in str(ex)
     else:
         raise AssertionError("A required target-body joint missing from the garment should not be approximated silently")
+
+
+def test_close_support_blend_respects_original_body_mass_and_locality():
+    from adaptive_skinning import _blend_near_skin
+    mass = np.full(5, .8)
+    ideal = np.tile([.36, .44], (5, 1))
+    samples = np.array([[.5,.5],[.5,.5],[0.,1.],[.5,.5],[.5,.2]])
+    distances = np.array([.001,.009,.001,.001,.001])
+    updated, count = _blend_near_skin(ideal, mass, samples, distances,
+                                      np.array([True,True,True,False,True]))
+    assert count == 1
+    np.testing.assert_allclose(updated[0], [.4,.4])
+    np.testing.assert_allclose(updated.sum(axis=1), mass)
+    np.testing.assert_array_equal(updated[1:], ideal[1:])
