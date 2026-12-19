@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 import numpy as np
+from scipy.spatial import cKDTree
+
+from cloth_clearance_envelope import accept_envelope_step
 
 import core_fit_authority
 import final_occupancy_guard
@@ -109,6 +112,50 @@ def _component_local_faces(faces: np.ndarray, ids: np.ndarray, vertex_count: int
     return lookup[faces[mask]]
 
 
+def _spread_lift(vertices, lift, normals):
+    """Carry the strongest nearby lift over one connected cloth component.
+
+    Smooth only displacement, never garment positions. A compact kernel
+    gives both sides of a thin trim almost the same offset, even at UV splits.
+    The fourth-power blend smooths transitions between nearby contacts.
+    """
+    seeds = np.flatnonzero(lift > 1e-9)
+    field = np.zeros_like(vertices)
+    if not len(seeds):
+        return field
+    radius = .025
+    tree = cKDTree(vertices[seeds])
+    batch = max(1, min(len(vertices), 1_000_000 // len(seeds)))
+    for start in range(0, len(vertices), batch):
+        points = vertices[start:start + batch]
+        near = tree.sparse_distance_matrix(cKDTree(points), radius, output_type="coo_matrix")
+        src, dst = seeds[near.row], near.col
+        r = near.data / radius
+        support = lift[src] * (1. - r)**4 * (1. + 4. * r)
+        amplitude = np.zeros(len(points))
+        np.maximum.at(amplitude, dst, support)
+        weight = (support / np.maximum(amplitude[dst], 1e-12))**4
+        step = field[start:start + batch]
+        np.add.at(step, dst, normals[src] * weight[:, None])
+        step /= np.maximum(np.linalg.norm(step, axis=1, keepdims=True), 1e-12)
+        step *= amplitude[:, None]
+    return field
+
+
+def _support_frame(nearest, points, macro, literal, source_normals):
+    # Freeze a tangent plane at the start of finalisation. Sliding to a new
+    # nearest face on each pass can alternate across an undercut indefinitely.
+    anchor, normals, _, _, _ = nearest(points, macro, k=32)
+    normals = _normalise_rows(normals)
+    valid = np.einsum("ij,ij->i", normals, source_normals) > .25
+    if literal is not None:
+        # Literal detail can veto a backwards macro normal. It never
+        # supplies the shape, offset or lift direction.
+        _, outside, _, _, _ = nearest(points, literal, k=32)
+        valid &= np.einsum("ij,ij->i", normals, outside) > .25
+    return np.asarray(anchor), normals, valid
+
+
 def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], positions: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Restore only source-proven body-supported garment spacing against the macro target frame.
 
@@ -117,7 +164,7 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
     the correction is applied in small topology-safe component-local steps so one difficult vertex
     cannot veto an otherwise valid garment-wide standoff correction.
     """
-    nearest = getattr(prod, "_b14_nearest_surface", None)
+    nearest = getattr(prod, "_nearest_surface_reference_chunked", None) or getattr(prod, "_b14_nearest_surface", None)
     safe = getattr(prod, "_coupled_topology_safe_alpha", None)
     if not callable(nearest):
         raise ValueError("Strict B14 standoff authority requires nearest-surface support.")
@@ -131,6 +178,8 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
 
     source_tri = _triangles(prod, source_v, source_f)
     target_tri = _triangles(prod, target_v, target_f)
+    literal = cache.get("_ravafit_target_collision_triangles")
+    frames = cache.get("_standoff_frames", {})
     out = {name: np.asarray(value, dtype=np.float64).copy() for name, value in positions.items()}
     reports: list[dict[str, Any]] = []
     total_moved = 0
@@ -157,7 +206,7 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
             if len(ids) < 12:
                 continue
 
-            _, _, source_signed, source_distance, _ = nearest(source_vertices[ids], source_tri, k=32)
+            _, source_normals, source_signed, source_distance, _ = nearest(source_vertices[ids], source_tri, k=32)
             source_distance = np.asarray(source_distance, dtype=np.float64)
             source_signed = np.asarray(source_signed, dtype=np.float64)
             finite = source_distance[np.isfinite(source_distance)]
@@ -170,6 +219,12 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
             # their authored body spacing.
             support_limit = float(np.clip(max(.0040, median * 4.0), .0040, .0120))
             source_valid = np.isfinite(source_distance) & (source_signed >= -1e-5) & (source_distance <= support_limit)
+            key = (name, component)
+            if key not in frames:
+                frames[key] = _support_frame(nearest, candidate[ids], target_tri, literal, source_normals)
+            anchor, target_normals, aligned = frames[key]
+            rejected = int(np.count_nonzero(source_valid & ~aligned))
+            source_valid &= aligned
             supported = int(np.count_nonzero(source_valid))
             minimum_supported = max(12, int(np.ceil(len(ids) * .02)))
             if supported < minimum_supported:
@@ -183,33 +238,37 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
                 })
                 continue
 
-            valid_distance = source_distance[source_valid]
+            # At an open wrist or hem, Euclidean distance includes lateral
+            # overhang. Only the normal component is authored cloth thickness.
+            valid_distance = source_signed[source_valid]
             robust_cap = float(np.clip(np.percentile(valid_distance, 99) + .00050, .0010, support_limit))
-            desired = authored_clearance_floor(source_distance, _STANDOFF_FLOOR_M, robust_cap)
+            desired = authored_clearance_floor(source_signed, _STANDOFF_FLOOR_M, robust_cap)
             desired = np.minimum(desired + _STANDOFF_PAD_M, robust_cap)
 
-            _, target_normals, target_signed, _, _ = nearest(candidate[ids], target_tri, k=32)
-            target_normals = _normalise_rows(target_normals)
-            target_signed = np.asarray(target_signed, dtype=np.float64)
+            target_signed = np.einsum("ij,ij->i", candidate[ids] - anchor, target_normals)
             deficit = np.where(source_valid, np.maximum(desired - target_signed, 0.0), 0.0)
             maximum_requested = max(maximum_requested, float(np.max(deficit, initial=0.0)))
 
             # Small bounded steps converge reliably and keep the topology guard local to the affected
             # authored component instead of letting one difficult vertex veto the whole mesh.
-            requested_step = np.minimum(deficit, .00150)[:, None] * target_normals
+            directions = np.where(source_valid[:, None], target_normals, 0.)
+            field = _spread_lift(source_vertices[ids], deficit, directions)
+            field *= np.clip((support_limit + .025 - source_distance) / .025, 0., 1.)[:, None]
+            requested_step = field * (.00150 / np.maximum(.00150, np.linalg.norm(field, axis=1)))[:, None]
             local_before = candidate[ids].copy()
             local_proposal = local_before + requested_step
             topology = {"accepted_alpha": 1.0}
             local_faces = _component_local_faces(faces, ids, len(source_vertices))
             if callable(safe) and len(local_faces) and np.any(np.linalg.norm(requested_step, axis=1) > 1e-10):
+                local_proposal, guard = accept_envelope_step(local_before, local_faces, local_proposal)
                 local_candidate, alpha, _, _ = safe(source_vertices[ids], local_before, local_proposal, local_faces)
                 local_candidate = np.asarray(local_candidate, dtype=np.float64)
-                topology = {"accepted_alpha": float(alpha)}
+                topology = {"accepted_alpha": float(alpha), "orientation_guard": guard}
             else:
                 local_candidate = local_proposal
             candidate[ids] = local_candidate
 
-            _, _, after_signed, _, _ = nearest(candidate[ids], target_tri, k=32)
+            after_signed = np.einsum("ij,ij->i", candidate[ids] - anchor, target_normals)
             after_signed = np.asarray(after_signed, dtype=np.float64)
             remaining = np.where(source_valid, np.maximum(desired - after_signed, 0.0), 0.0)
             maximum_remaining = max(maximum_remaining, float(np.max(remaining, initial=0.0)))
@@ -219,6 +278,7 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
                 "vertices": int(len(ids)),
                 "supported_vertices": supported,
                 "support_limit_mm": support_limit * 1000.0,
+                "unreliable_normals": rejected,
                 "source_clearance_p05_mm": float(np.percentile(valid_distance, 5) * 1000.0),
                 "source_clearance_median_mm": float(np.median(valid_distance) * 1000.0),
                 "desired_clearance_p05_mm": float(np.percentile(desired[source_valid], 5) * 1000.0),
@@ -254,6 +314,51 @@ def enforce_source_standoff(prod: Any, source: Any, cache: dict[str, Any], posit
     }
 
 
+def _layer_clearance(prod, cache, positions, target, *, repair):
+    """Recheck the original material stack on its source barycentric anchors."""
+    layers, relations = cache.get("_strict_layer_constraints", ([], []))
+    summary = {"relations": len(relations), "violations": 0, "max_deficit_mm": 0.}
+    if not relations:
+        return summary
+    table = {layer.stable_id: layer for layer in layers}
+
+    def gather(layer):
+        return np.vstack([positions[m.mesh_name][list(m.vertex_ids)] for m in layer.members])
+
+    for rel in relations:
+        inner, outer = table[rel["inner"]], table[rel["outer"]]
+        anchor = prod._layer_relation_mapped_inner(gather(inner), inner.faces, rel)
+        v = gather(outer)
+        _, normals, _, _, _ = prod._nearest_surface_reference_chunked(v, target)
+        delta = v - anchor
+        gap = np.asarray(rel["source_gap"])
+        active = (gap > 0) & (np.linalg.norm(delta, axis=1) <= rel["influence_m"] * 1.25)
+        required = np.minimum(.10 * gap, .00025) - np.einsum("ij,ij->i", delta, normals)
+        bad = active & (required > .00003)
+        summary["violations"] += int(bad.sum())
+        if not bad.any():
+            continue
+        summary["max_deficit_mm"] = max(summary["max_deficit_mm"], float(required[bad].max()) * 1000.)
+        if not repair:
+            continue
+        # Lift only the outer component. Never transport a correction between
+        # disconnected members that happen to share one material or layer.
+        offset = 0
+        for member in outer.members:
+            ids = np.asarray(member.vertex_ids)
+            region = slice(offset, offset + len(ids))
+            local_bad = bad[region]
+            if local_bad.any():
+                lift = np.where(local_bad, required[region] + .00004, 0.)
+                step = _spread_lift(v[region], lift, normals[region])
+                step *= (.0015 / np.maximum(.0015, np.linalg.norm(step, axis=1)))[:, None]
+                faces = _component_local_faces(outer.faces, np.arange(offset, offset + len(ids)), len(v))
+                proposal, _ = accept_envelope_step(v[region], faces, v[region] + step)
+                positions[member.mesh_name][ids] = proposal
+            offset += len(ids)
+    return summary
+
+
 def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], positions: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Solve source standoff, source seams and literal target occupancy as one fixed point."""
     preserve_seams = getattr(prod, "_preserve_final_source_shared_seams", None)
@@ -263,6 +368,7 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
         raise ValueError("Strict B14 final authority requires target clearance helpers.")
 
     target_collision = np.asarray(collision_fn(cache), dtype=np.float64)
+    cache = {**cache, "_standoff_frames": {}, "_ravafit_target_collision_triangles": target_collision}
     target_support = _triangles(
         prod,
         np.asarray(cache["_ravafit_strict_target_surface_V"], dtype=np.float64),
@@ -272,42 +378,32 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
     passes: list[dict[str, Any]] = []
     converged = False
 
-    for pass_index in range(12):
+    for pass_index in range(16):
         before = {name: value.copy() for name, value in candidate.items()}
         candidate, standoff = enforce_source_standoff(prod, source, cache, candidate)
+        stack = _layer_clearance(prod, cache, candidate, target_collision, repair=True)
         if callable(preserve_seams):
             candidate, seams = preserve_seams(source, candidate)
-            candidate = {name: np.asarray(value, dtype=np.float64) for name, value in candidate.items()}
         else:
             seams = {"enabled": False, "reason": "source shared-seam synchronizer unavailable"}
-
+        max_delta = max((float(np.max(np.linalg.norm(candidate[name] - before[name], axis=1), initial=0.0)) for name in candidate), default=0.0)
+        row = {"pass": pass_index + 1, "standoff": standoff, "seams": seams,
+               "layer_order": stack, "max_iteration_move_mm": max_delta * 1000.}
+        passes.append(row)
+        # Accumulate bounded substeps before another full collision solve.
+        if max_delta > .00001 and pass_index < 15:
+            continue
         validation = final_occupancy_guard._dense_penetration_report(prod, source, candidate, target_collision, _STRICT_MARGIN_M)
+        row["validation"] = validation
         if int(validation.get("penetrating_samples", 0)):
-            candidate, occupancy = final_occupancy_guard._repair_until_dense_clear(
+            candidate, row["occupancy"] = final_occupancy_guard._repair_until_dense_clear(
                 prod, source, candidate, target_collision, target_support, clear, margin=_STRICT_MARGIN_M,
             )
-        else:
-            occupancy = {"converged": True, "validation": validation, "passes": []}
-
-        if callable(preserve_seams):
-            candidate, final_seams = preserve_seams(source, candidate)
-            candidate = {name: np.asarray(value, dtype=np.float64) for name, value in candidate.items()}
-        else:
-            final_seams = seams
-        final_validation = final_occupancy_guard._dense_penetration_report(prod, source, candidate, target_collision, _STRICT_MARGIN_M)
-        max_delta = max((float(np.max(np.linalg.norm(candidate[name] - before[name], axis=1), initial=0.0)) for name in candidate), default=0.0)
-        passes.append({
-            "pass": int(pass_index + 1),
-            "standoff": standoff,
-            "seams": seams,
-            "occupancy": occupancy,
-            "final_seams": final_seams,
-            "final_validation": final_validation,
-            "max_iteration_move_mm": float(max_delta * 1000.0),
-        })
-        if int(final_validation.get("penetrating_samples", 0)) == 0 and float(standoff.get("maximum_remaining_shortfall_mm", 0.0)) <= .05 and max_delta <= .00001:
-            converged = True
-            break
+            if callable(preserve_seams):
+                candidate, row["final_seams"] = preserve_seams(source, candidate)
+            continue
+        converged = standoff["maximum_remaining_shortfall_mm"] <= .05 and stack["violations"] == 0
+        break
 
     # A final dry-run of the standoff projection proves a seam repair has not silently collapsed the
     # authored body gap again.  We refuse to publish rather than choose between a split seam and clip.
@@ -323,8 +419,13 @@ def finalize_strict_solution(prod: Any, source: Any, cache: dict[str, Any], posi
             f"Strict B14 could not satisfy source-authored standoff and source seams simultaneously; residual standoff correction {standoff_residual * 1000.0:.3f} mm."
         )
 
+    final_stack = _layer_clearance(prod, cache, candidate, target_collision, repair=False)
+    if final_stack["violations"]:
+        raise ValueError(f'Strict B14 could not preserve the authored layer order at {final_stack["violations"]} contacts.')
+
     return candidate, {
         "enabled": True,
+        "final_layer_order": final_stack,
         "converged": bool(converged),
         "passes": passes,
         "standoff_residual_mm": float(standoff_residual * 1000.0),

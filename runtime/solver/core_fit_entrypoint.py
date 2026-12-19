@@ -58,8 +58,20 @@ def install_core_fit_entrypoint(production: Any) -> None:
             report = strict_fit_authority.prepare_strict_cache(production, cache)
             core_fit_authority.install_runtime_authority(production)
             capacity = _install_motion_authority(production, cache, source)
-            positions, skinning, records, stats = strict_original(source, cache, body_mesh_names, mesh_filter, *args, **kwargs)
-            positions, final_report = strict_fit_authority.finalize_strict_solution(production, source, cache, positions)
+            final_report = None
+
+            def finalize(positions, layers, relations):
+                nonlocal final_report
+                local = {**cache, "_strict_layer_constraints": (layers, relations)}
+                positions, final_report = strict_fit_authority.finalize_strict_solution(
+                    production, source, local, positions)
+                return positions
+
+            # All geometric adjustments must finish before motion weights are sampled.
+            positions, skinning, records, stats = strict_original(
+                source, cache, body_mesh_names, mesh_filter, *args, finalize=finalize, **kwargs)
+            if final_report is None:
+                raise ValueError("Strict solver skipped final geometry validation before skinning.")
             stats = dict(stats or {})
             stats["strict_core_fit_entrypoint"] = report
             stats["strict_final_authority"] = final_report

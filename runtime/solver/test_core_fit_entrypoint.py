@@ -63,11 +63,15 @@ def test_strict_b14_entrypoint_cannot_bypass_core_authority(monkeypatch):
         assert cache.get("strict_prepared") is True
         assert production.runtime_authority_ready is True
         calls.append("strict-solve")
-        return {"garment": __import__("numpy").zeros((3, 3))}, {}, {}, {}
+        fitted = kwargs["finalize"]({"garment": __import__("numpy").zeros((3, 3))}, [], [])
+        assert fitted["garment"][0, 0] == 1.
+        calls.append("skin")
+        return fitted, {}, {}, {}
 
     def finalize(production, source, cache, positions):
         assert cache.get("strict_prepared") is True
         calls.append("strict-finalize")
+        positions["garment"][0, 0] = 1.
         return positions, {"enabled": True, "converged": True}
 
     monkeypatch.setattr(core_fit_entrypoint.strict_fit_authority, "prepare_strict_cache", prepare_strict)
@@ -79,7 +83,7 @@ def test_strict_b14_entrypoint_cannot_bypass_core_authority(monkeypatch):
     core_fit_entrypoint.install_core_fit_entrypoint(production)
     result = production._solve_strict_b14_layers(object(), {}, set())
 
-    assert calls == ["prepare-strict", "install", "motion", "strict-solve", "strict-finalize"]
+    assert calls == ["prepare-strict", "install", "motion", "strict-solve", "strict-finalize", "skin"]
     assert result[3]["strict_core_fit_entrypoint"]["strict_lane"] is True
     assert result[3]["strict_final_authority"]["converged"] is True
 

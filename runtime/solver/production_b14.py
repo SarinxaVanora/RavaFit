@@ -38,6 +38,7 @@ for p in (RBODY_TOOLS, B14_SCRIPTS):
 from rbody_v3_loader import get_cached_rbody, close_cached_rbodies
 from rbody_b14_adapter import collect_body_pairs, build_dense_source_proxy
 import target_guided_bone_retirement
+from surface_distance import closest_surface
 from body_rig_audit import compare_body_rig_audits
 
 # Frozen B14 is read-only.
@@ -80,7 +81,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # B14 fits layers. RavaFit only discovers the layers, supplies the correct body correspondence, and preserves their authored relationships afterward.
-PRODUCTION_REVISION = "1.1.9-complete-rbody-fit-authority"
+PRODUCTION_REVISION = "1.1.9-layer-clearance-v2"
 
 
 def _best_effort_trim_process_memory() -> dict[str, object]:
@@ -1842,7 +1843,7 @@ def _leg_joint_columns(names: list[str]):
 def _sample_target_skin_weights(points: np.ndarray, target_v: np.ndarray, target_f: np.ndarray, target_w: np.ndarray):
     points=np.asarray(points,dtype=np.float64);target_v=np.asarray(target_v,dtype=np.float64);target_f=np.asarray(target_f,dtype=np.int64);target_w=np.asarray(target_w,dtype=np.float64)
     target_tri=target_v[target_f]
-    closest,_,_,distance,face_index=_b14_nearest_surface(points,target_tri,k=32)
+    closest,_,_,distance,face_index=closest_surface(points,target_tri)
     face_index=np.asarray(face_index,dtype=np.int64)
     tri=target_tri[face_index]
     bary=trimesh.triangles.points_to_barycentric(tri,np.asarray(closest,dtype=np.float64))
@@ -1857,7 +1858,7 @@ def _sample_target_skin_weights(points: np.ndarray, target_v: np.ndarray, target
         bad=np.flatnonzero(~good)
         if int(np.count_nonzero(face_good)):
             valid_faces=target_f[face_good];valid_tri=target_v[valid_faces]
-            fallback_closest,_,_,fallback_distance,fallback_face=_b14_nearest_surface(points[bad],valid_tri,k=32)
+            fallback_closest,_,_,fallback_distance,fallback_face=closest_surface(points[bad],valid_tri)
             fallback_face=np.asarray(fallback_face,dtype=np.int64);fallback_tri=valid_tri[fallback_face]
             fallback_bary=trimesh.triangles.points_to_barycentric(fallback_tri,np.asarray(fallback_closest,dtype=np.float64))
             fallback_weights=np.einsum("ni,nij->nj",fallback_bary,target_w[valid_faces[fallback_face]])
@@ -3184,29 +3185,14 @@ def _reference_surface_index(triangles: np.ndarray):
     _REFERENCE_SURFACE_INDEX_CACHE[key]=(T,centres,tree,fn);return centres,tree,fn
 
 def _nearest_surface_reference_chunked(points: np.ndarray, triangles: np.ndarray, k: int=32, chunk_size: int=6000):
-    """Exact non-Numba nearest-surface query used for late-stage validation, with reusable surface index."""
-    P=np.asarray(points,dtype=np.float64);T=np.asarray(triangles,dtype=np.float64);kk=min(int(k),len(T));_,tree,fn=_reference_surface_index(T)
-    cp=np.empty((len(P),3),dtype=np.float64);fi=np.empty(len(P),dtype=np.int64);dist2=np.empty(len(P),dtype=np.float64)
-    for start in range(0,len(P),int(chunk_size)):
-        stop=min(len(P),start+int(chunk_size));Pc=P[start:stop];_,idx=tree.query(Pc,k=kk,workers=1);idx=idx if idx.ndim>1 else idx[:,None]
-        m=len(Pc);Tc=T[idx.reshape(-1)];Q=np.repeat(Pc,kk,axis=0);C=trimesh.triangles.closest_point(Tc,Q).reshape(m,kk,3);dd=np.sum((C-Pc[:,None,:])**2,axis=2);winner=np.argmin(dd,axis=1);rows=np.arange(m)
-        cp[start:stop]=C[rows,winner];fi[start:stop]=idx[rows,winner];dist2[start:stop]=dd[rows,winner]
-    normals=fn[fi];signed=np.sum((P-cp)*normals,axis=1);distance=np.sqrt(dist2);return cp,normals,signed,distance,fi
+    """Reference queries consider all triangles, including long faces with distant centres."""
+    return closest_surface(points, triangles)
+
 
 def _nearest_literal_occupancy(points: np.ndarray, triangles: np.ndarray, k: int=48, exact_band: float=.0025):
-    """Fast compiled literal-body query with exact verification only near/inside the collision band.
+    """Check the complete literal surface, including points outside the old candidate band."""
+    return closest_surface(points, triangles)
 
-    The compiled B14 candidate kernel is used for the broad query.  Samples close enough to affect
-    clearance are then rechecked by the exact late-stage reference query, preserving literal occupancy
-    authority without allocating huge all-sample trimesh candidate arrays.
-    """
-    P=np.asarray(points,dtype=np.float64);T=np.asarray(triangles,dtype=np.float64)
-    cp,normals,signed,distance,face_index=_b14_nearest_surface(P,T,k=max(32,int(k)))
-    verify=np.flatnonzero(np.asarray(signed,dtype=np.float64)<float(exact_band))
-    if len(verify):
-        ecp,en,es,ed,efi=_nearest_surface_reference_chunked(P[verify],T,k=max(32,min(int(k),64)),chunk_size=2000)
-        cp[verify]=ecp;normals[verify]=en;signed[verify]=es;distance[verify]=ed;face_index[verify]=efi
-    return cp,normals,signed,distance,face_index
 
 def _nearest_surface_oriented_reference_chunked(points: np.ndarray, triangles: np.ndarray, reference_normals: np.ndarray, k: int=64, min_alignment: float=.10, chunk_size: int=3000):
     """Nearest literal surface constrained to the reference-normal hemisphere, reusing the surface index."""
@@ -3224,8 +3210,7 @@ def _nearest_surface_oriented_reference_chunked(points: np.ndarray, triangles: n
 def _nearest_literal_surface_consistent_with_support(points: np.ndarray, literal_triangles: np.ndarray, support_triangles: np.ndarray | None, *, exact_base: bool=False, deep_negative: float=-.00075):
     """Reject an opposite-facing literal winner only for materially negative collision samples."""
     P=np.asarray(points,dtype=np.float64);T=np.asarray(literal_triangles,dtype=np.float64)
-    if exact_base:cp,normals,signed,distance,face_index=_nearest_surface_reference_chunked(P,T,k=32)
-    else:cp,normals,signed,distance,face_index=_b14_nearest_surface(P,T,k=32)
+    cp,normals,signed,distance,face_index=closest_surface(P,T)
     if support_triangles is None or len(support_triangles)==0 or len(P)==0:return cp,normals,signed,distance,face_index,0
     suspicious=np.flatnonzero(signed<float(deep_negative))
     if len(suspicious)==0:return cp,normals,signed,distance,face_index,0
@@ -5971,7 +5956,7 @@ def _retarget_frozen_layer_skinning(source: Any, positions: dict[str,np.ndarray]
     return skinning,records
 
 
-def _solve_strict_b14_layers(source: Any, cache: dict[str,Any], body_mesh_names: set[str], mesh_filter: set[str] | None=None):
+def _solve_strict_b14_layers(source: Any, cache: dict[str,Any], body_mesh_names: set[str], mesh_filter: set[str] | None=None, *, finalize=None):
     """Discover authored layers, run untouched strict B14 independently, freeze, reconcile, then skin once."""
     X=cache["X"];Y=cache["Y"];BW=cache["BW"];NS=cache["NS"];NT=cache["NT"];names=list(cache["names"])
     local_affines=cache.get("_ravafit_local_affines")
@@ -6092,6 +6077,8 @@ def _solve_strict_b14_layers(source: Any, cache: dict[str,Any], body_mesh_names:
     positions,final_source_shared_seams=_preserve_final_source_shared_seams(source,positions,tolerance_m=.000075,minimum_pair_witnesses=3)
     post_seam_body_clearance={"enabled":False,"reason":"single bounded penetration pass; seam closure does not own body clearance"}
     final_source_shared_seam_reassert={"enabled":False,"reason":"single authored seam closure is final"}
+    if finalize is not None:
+        positions = finalize(positions, layers, relations)
     skinning,mesh_skin_records=_retarget_frozen_layer_skinning(source,positions,cache,source_tri)
     records={}
     for layer_diag in layer_diagnostics:
@@ -6612,31 +6599,55 @@ def _write_retargeted_skinning(ed: GLBEditor, primitive: dict[str, Any], dense_w
     if np.array_equal(authored,weights):
         return {"mode":"source_authored_accessors_preserved","attributes_preserved":True,
                 "influence_capacity":capacity,"max_active_influences":int(np.max(np.count_nonzero(weights>1e-8,axis=1),initial=0))}
-    order=np.argsort(-weights,axis=1,kind="stable")[:,:capacity];packed=np.take_along_axis(weights,order,axis=1)
-    total=packed.sum(axis=1,keepdims=True);good=total[:,0]>1e-12
-    if not np.all(good):raise ValueError(f"{mesh_name} has {int(np.count_nonzero(~good))} vertices with no encodable skin weights.")
-    packed/=total
-    for pair_index,(joint_accessor,weight_accessor) in enumerate(pairs):
-        jmeta=ed.js["accessors"][joint_accessor];wmeta=ed.js["accessors"][weight_accessor]
-        jarr=ed.accessor(joint_accessor);warr=ed.accessor(weight_accessor)
-        if jarr.shape[1]!=4 or warr.shape[1]!=4:raise ValueError(f"{mesh_name} skin accessor is not VEC4.")
-        max_joint=np.iinfo(jarr.dtype).max if np.issubdtype(jarr.dtype,np.integer) else None
-        joints=order[:,pair_index*4:(pair_index+1)*4]
-        values=packed[:,pair_index*4:(pair_index+1)*4]
-        if max_joint is None or (joints.size and int(np.max(joints))>int(max_joint)):
-            raise ValueError(f"{mesh_name} target-body joint index exceeds {jarr.dtype} storage.")
-        ed.write_accessor(joint_accessor,joints.astype(jarr.dtype))
-        component=int(wmeta.get("componentType",5126));normalized=bool(wmeta.get("normalized",False))
-        if component==5126:
-            encoded=values.astype(np.float32)
-        elif normalized and component==5121:
-            encoded=np.rint(np.clip(values,0.0,1.0)*255.0).astype(np.uint8)
-        elif normalized and component==5123:
-            encoded=np.rint(np.clip(values,0.0,1.0)*65535.0).astype(np.uint16)
-        else:
-            raise ValueError(f"{mesh_name} uses unsupported WEIGHTS accessor encoding componentType={component}, normalized={normalized}.")
-        ed.write_accessor(weight_accessor,encoded)
-    return {"influence_capacity":capacity,"max_active_influences":int(np.max(np.count_nonzero(packed>1e-8,axis=1))) if len(packed) else 0}
+    changed = np.any(authored != weights, axis=1)
+    active = weights[changed]
+    if not np.isfinite(active).all() or np.any(active < 0.):
+        raise ValueError(f"{mesh_name} has invalid retargeted skin weights.")
+    if np.any(np.count_nonzero(active > 1e-8, axis=1) > capacity):
+        raise ValueError(f"{mesh_name} has more skin influences than its {capacity} writable slots.")
+    # Only rewrite affected rows. Accessories may use a specific slot order.
+    order = np.argsort(-active, axis=1, kind="stable")[:, :capacity]
+    packed = np.take_along_axis(active, order, axis=1)
+    total = packed.sum(axis=1, keepdims=True)
+    if np.any(total <= 1e-12):
+        raise ValueError(f"{mesh_name} has vertices with no encodable skin weights.")
+    packed /= total
+    if packed.shape[1] < capacity:
+        pad = ((0, 0), (0, capacity - packed.shape[1]))
+        order, packed = np.pad(order, pad), np.pad(packed, pad)
+
+    formats = {(ed.js["accessors"][w]["componentType"], bool(ed.js["accessors"][w].get("normalized")))
+               for _, w in pairs}
+    if formats == {(5126, False)}:
+        encoded = packed.astype(np.float32)
+    elif formats in ({(5121, True)}, {(5123, True)}):
+        # glTF 2.0 requires the integer total across both sets to be
+        # exactly 255 or 65535. Distribute the remainder by fractional part.
+        dtype = np.uint8 if (5121, True) in formats else np.uint16
+        budget = np.iinfo(dtype).max
+        scaled = packed * budget
+        whole = np.floor(scaled).astype(np.int64)
+        remainder = budget - whole.sum(axis=1)
+        priority = np.argsort(-(scaled - whole), axis=1, kind="stable")
+        rows, rank = np.nonzero(np.arange(capacity) < remainder[:, None])
+        whole[rows, priority[rows, rank]] += 1
+        encoded = whole.astype(dtype)
+    else:
+        raise ValueError(f"{mesh_name} has inconsistent or unsupported WEIGHTS encodings: {formats}.")
+    order[encoded == 0] = 0
+    for index, (ja, wa) in enumerate(pairs):
+        joints, values = ed.accessor(ja), ed.accessor(wa)
+        part = slice(4 * index, 4 * (index + 1))
+        if joints.shape[1] != 4 or values.shape[1] != 4:
+            raise ValueError(f"{mesh_name} skin accessor is not VEC4.")
+        if not np.issubdtype(joints.dtype, np.integer) or order[:, part].max() > np.iinfo(joints.dtype).max:
+            raise ValueError(f"{mesh_name} target-body joint index exceeds {joints.dtype} storage.")
+        joints[changed] = order[:, part]
+        values[changed] = encoded[:, part]
+        ed.write_accessor(ja, joints)
+        ed.write_accessor(wa, values)
+    return {"influence_capacity": capacity, "changed_rows": int(changed.sum()),
+            "max_active_influences": int(np.max(np.count_nonzero(weights > 1e-8, axis=1), initial=0))}
 
 
 def _rebuild_normals_preserving_authored_splits(vertices: np.ndarray, faces: np.ndarray, source_positions: np.ndarray, source_normals: np.ndarray):
@@ -6685,7 +6696,11 @@ def _patch_positions_and_detach_body(source_path: Path, output_path: Path, posit
         new=np.asarray(newpos,dtype=np.float32)
         if source_v.shape != new.shape:
             raise ValueError(f"{name} aggregate position count mismatch {source_v.shape} vs {new.shape}")
-        if source_n is not None:
+        unchanged_frame = np.array_equal(source_v.astype(np.float32), new)
+        if unchanged_frame:
+            normals = source_n if source_n is not None else np.zeros_like(new)
+            normal_rebuild[name] = {"authored_frame_preserved": True}
+        elif source_n is not None:
             normals,normal_stage=_rebuild_normals_preserving_authored_splits(new,faces,source_v,source_n);normal_rebuild[name]=normal_stage
         else:
             tri=trimesh.Trimesh(vertices=new,faces=faces,process=False);normals=np.asarray(tri.vertex_normals,dtype=np.float32);normal_rebuild[name]={"smoothed_groups":0,"smoothed_vertices":0}
@@ -6708,7 +6723,7 @@ def _patch_positions_and_detach_body(source_path: Path, output_path: Path, posit
                 ed.write_accessor(domain.position_accessor,domain_new);written_accessors.add(domain.position_accessor)
                 ed.js["accessors"][domain.position_accessor]["min"]=domain_new.min(axis=0).astype(float).tolist()
                 ed.js["accessors"][domain.position_accessor]["max"]=domain_new.max(axis=0).astype(float).tolist()
-            if domain.normal_accessor is not None and domain.normal_accessor not in written_accessors:
+            if not unchanged_frame and domain.normal_accessor is not None and domain.normal_accessor not in written_accessors:
                 ed.write_accessor(domain.normal_accessor,domain_normals);written_accessors.add(domain.normal_accessor)
 
             # Tangents need every face in this vertex domain, not merely primitive[0].
@@ -6719,7 +6734,7 @@ def _patch_positions_and_detach_body(source_path: Path, output_path: Path, posit
                 if len(idx)%3:raise ValueError(f"{name} primitive {pi} index count is not triangular.")
                 domain_faces.append(idx.reshape(-1,3))
             domain_faces=np.vstack(domain_faces) if domain_faces else np.zeros((0,3),dtype=np.int64)
-            if domain.tangent_accessor is not None and domain.uv_accessor is not None and domain.normal_accessor is not None and domain.tangent_accessor not in written_accessors:
+            if not unchanged_frame and domain.tangent_accessor is not None and domain.uv_accessor is not None and domain.normal_accessor is not None and domain.tangent_accessor not in written_accessors:
                 uv=ed.accessor(domain.uv_accessor).astype(np.float32);fallback=ed.accessor(domain.tangent_accessor).astype(np.float32)
                 ed.write_accessor(domain.tangent_accessor,compute_tangents(domain_new,domain_faces,uv,domain_normals,fallback));written_accessors.add(domain.tangent_accessor)
 
@@ -7332,7 +7347,7 @@ def _refine_source_body_suppression_after_fit(source, positions, cache, plan):
                       "native_meshes":counts.get(str(row["slot"]),[])} for row in plan.get("slots",[])]
     result["fitted_coverage"]={"enabled":True,"proposed_triangles":total_before,"suppressed_triangles":total_after,
                                "retained_at_openings":total_before-total_after,
-                               "policy":"source cutaway evidence plus final outward cloth coverage at every corner and centre; never changes fit geometry"}
+                               "policy":"source cutaway evidence plus nearer inward cloth hits at every corner and centre; never changes fit geometry"}
     return result
 
 
@@ -7775,6 +7790,34 @@ def _support_equivalent_source_preserve_decision(cache: dict[str,Any], *, max_rm
     return {"eligible":bool(eligible),"reason":"all selected body supports are materially equivalent" if eligible else "at least one selected body support changes materially","max_rms_mm":float(max_rms_mm),"max_spatial_p95_mm":float(max_spatial_p95_mm),"slots":reports}
 
 
+def _checked_source_preserve(cache, source, body_mesh_names, mesh_filter):
+    """Small global displacement can hide a local change under fitted cloth."""
+    decision = _support_equivalent_source_preserve_decision(cache)
+    if not decision["eligible"]:
+        return decision
+    src = np.asarray(cache["source_surface_V"])[cache["source_surface_F"]]
+    target = _target_fit_collision_triangles(cache)
+    if np.array_equal(src, target):
+        return {**decision, "identical_surface": True}
+    from final_occupancy_guard import _DENSE_BARY
+    for name in source.mesh_names():
+        if name in body_mesh_names or (mesh_filter is not None and name not in mesh_filter):
+            continue
+        data = source.data(name)
+        for start in range(0, len(data["F"]), 4096):
+            tri = data["V"][data["F"][start:start+4096]]
+            points = np.einsum("bk,fkj->fbj", _DENSE_BARY, tri).reshape(-1, 3)
+            signed = closest_surface(points, target)[2]
+            close = signed < .00032
+            if not close.any():
+                continue
+            before = closest_surface(points[close], src)[2]
+            if np.any(signed[close] < before - .00002):
+                return {**decision, "eligible": False, "mesh": name,
+                        "reason": "local target expansion reduces clearance below the fitting margin"}
+    return {**decision, "local_clearance_checked": True}
+
+
 def _source_preserved_garment_solution(source: Any, body_mesh_names: set[str], mesh_filter: set[str] | None=None):
     positions={};skinning={};records={}
     for name in source.mesh_names():
@@ -7817,7 +7860,9 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
     if not raw_targets and spec.get("target_body_glb"):
         raw_targets = {model_slot: spec["target_body_glb"]}
     target_glbs_by_slot = {str(slot): Path(path).resolve() for slot, path in raw_targets.items()}
-    if not target_glbs_by_slot:
+    # Fit-only conversions need the selected RBODY, but do not import a
+    # replacement body or require an unrelated exported target GLB.
+    if not target_glbs_by_slot and not spec.get("fit_only", False):
         raise ValueError("Conversion spec contains no target body payloads.")
     for target_path in target_glbs_by_slot.values():
         if not target_path.exists():
@@ -7860,7 +7905,7 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
         solve_source=source
     dense_garment_report=solve_source.report if dense_vanilla else {}
     indexed_garment_report=solve_source.report if strict_b14_contract else {}
-    support_equivalent_preserve=_support_equivalent_source_preserve_decision(cache)
+    support_equivalent_preserve=_checked_source_preserve(cache,source,body_mesh_names,mesh_filter)
     reference_retry = None
     try:
         if support_equivalent_preserve.get("eligible",False):
@@ -7877,10 +7922,10 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
                 solve_stats["garment_mesh_workers"]={"enabled":False,"fallback":"exact-in-process","error":str(worker_error)}
         else:
             positions, skinning, mesh_records, solve_stats = _solve_garment_meshes(solve_source, cache, body_mesh_names, mesh_filter)
-        if strict_b14_contract:
+        if strict_b14_contract and not support_equivalent_preserve["eligible"]:
             positions,skinning=_collapse_indexed_render_garment_solution(solve_source,positions,skinning)
             solve_stats["indexed_render_garment_proxy"]={"enabled":True,"meshes":indexed_garment_report,"policy":"solve only triangle-referenced rendered vertices; restore exact authored raw storage afterward"}
-        elif dense_vanilla:
+        elif dense_vanilla and not support_equivalent_preserve["eligible"]:
             positions,skinning=_collapse_dense_vanilla_garment_solution(solve_source,positions,skinning)
             original_contexts={name:{"data":source.data(name)} for name in positions if name in source.mesh_names()}
             positions,post_collapse_meshes,post_collapse_clearance=_dense_vanilla_expansion_clearance_guard(positions,original_contexts,cache)
@@ -7917,7 +7962,7 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
             solve_source=source
         dense_garment_report=solve_source.report if dense_vanilla else {}
         indexed_garment_report=solve_source.report if strict_b14_contract else {}
-        support_equivalent_preserve=_support_equivalent_source_preserve_decision(cache)
+        support_equivalent_preserve=_checked_source_preserve(cache,source,body_mesh_names,mesh_filter)
         try:
             if support_equivalent_preserve.get("eligible",False):
                 positions,skinning,mesh_records,solve_stats=_source_preserved_garment_solution(source,body_mesh_names,mesh_filter)
@@ -7926,10 +7971,10 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
                 positions, skinning, mesh_records, solve_stats = _solve_strict_b14_layers(solve_source, cache, body_mesh_names, mesh_filter)
             else:
                 positions, skinning, mesh_records, solve_stats = _solve_garment_meshes(solve_source, cache, body_mesh_names, mesh_filter)
-            if strict_b14_contract:
+            if strict_b14_contract and not support_equivalent_preserve["eligible"]:
                 positions,skinning=_collapse_indexed_render_garment_solution(solve_source,positions,skinning)
                 solve_stats["indexed_render_garment_proxy"]={"enabled":True,"meshes":indexed_garment_report,"policy":"solve only triangle-referenced rendered vertices; restore exact authored raw storage afterward"}
-            elif dense_vanilla:
+            elif dense_vanilla and not support_equivalent_preserve["eligible"]:
                 positions,skinning=_collapse_dense_vanilla_garment_solution(solve_source,positions,skinning)
                 original_contexts={name:{"data":source.data(name)} for name in positions if name in source.mesh_names()}
                 positions,post_collapse_meshes,post_collapse_clearance=_dense_vanilla_expansion_clearance_guard(positions,original_contexts,cache)
@@ -7950,6 +7995,9 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
     # adaptive skinning / cross-mesh seam / indexed-collapse / preserve shortcut.
     # No later geometry or skinning solver is permitted to reintroduce them.
     if cache.get("_ravafit_source_body_joints_absent_from_target"):
+        # Register raw vertex storage again after expanding the indexed proxy.
+        import adaptive_skinning
+        adaptive_skinning.register_source_influence_capacities(cache, source)
         retired_meshes={}
         for mesh_name,final_v in positions.items():
             row=skinning.get(mesh_name)

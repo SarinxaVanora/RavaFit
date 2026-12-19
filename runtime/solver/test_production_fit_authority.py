@@ -107,7 +107,11 @@ def test_final_cutaways_require_source_evidence_and_fitted_coverage():
           "target_mesh_records":[{"mesh_index":2,"face_offset":0,"face_count":2}]}
     plan={"native_suppression":[{"slot":"Chest","native_mesh":2,"triangles":[0,1]}],"slots":[{"slot":"Chest"}]}
     cache={"slot_pairs":[pair]}
-    result=p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices+[0.,0.,.001]},cache,plan)
+    # An authored cutaway is a candidate only. An intact target beneath
+    # outward-facing cloth must survive even when the entire face is covered.
+    intact=p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices+[0.,0.,.001]},cache,plan)
+    assert intact["native_suppression"]==[]
+    result=p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices-[0.,0.,.001]},cache,plan)
     assert result["native_suppression"]==[{"slot":"Chest","native_mesh":2,"triangles":[0]}]
     assert plan["native_suppression"][0]["triangles"]==[0,1]
     assert result["fitted_coverage"]["retained_at_openings"]==1

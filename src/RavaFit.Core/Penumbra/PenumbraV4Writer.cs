@@ -505,83 +505,7 @@ public sealed class PenumbraV4Writer
     }
 
     public async Task<V4AppendResult> AppendClonedOptionAsync(V4AppendRequest request, CancellationToken cancellationToken = default)
-    {
-        var metaPath = Path.GetFullPath(request.MetaPath);
-        var originalMetaBytes = await File.ReadAllBytesAsync(metaPath, cancellationToken).ConfigureAwait(false);
-        var document = PenumbraV4Document.Load(metaPath);
-        var group = document.GetGroup(request.GroupKey);
-        if (!group.SupportsAppend)
-            throw new NotSupportedException($"Group '{group.Name}' is type '{group.Type}'. RavaFit v0.1 only appends to Single and Multi groups.");
-        var source = document.GetOption(group, request.SourceOptionKey);
-
-        if (string.IsNullOrWhiteSpace(request.NewOptionName))
-            throw new ArgumentException("The new option name is empty.", nameof(request));
-        if (group.Options.Any(o => string.Equals(o.Name, request.NewOptionName, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException($"An option named '{request.NewOptionName}' already exists in '{group.Name}'.");
-        if (request.ModelRedirections.Count == 0)
-            throw new InvalidOperationException("No converted model redirections were supplied.");
-
-        var sourceBefore = source.Node.ToJsonString(WriteOptions);
-        var clone = source.Node.DeepClone().AsObject();
-        var newId = Guid.NewGuid();
-        SetProperty(clone, "Id", JsonValue.Create(newId.ToString("D")));
-        SetProperty(clone, "Name", JsonValue.Create(request.NewOptionName));
-        SetProperty(clone, "Description", JsonValue.Create(BuildGeneratedOptionDescription(ReadString(clone, "Description"))));
-
-        var filesName = PenumbraV4Document.FindPropertyName(clone, "Files") ?? "Files";
-        var files = PenumbraV4Document.FindProperty(clone, "Files") as JsonObject;
-        if (files is null)
-        {
-            files = new JsonObject();
-            clone[filesName] = files;
-        }
-
-        ApplyGeneratedRedirections(files, request);
-
-        var optionArray = PenumbraV4Document.FindProperty(group.Node, "Options") as JsonArray
-            ?? throw new InvalidDataException($"Group '{group.Name}' has no Options array.");
-        optionArray.Add(clone);
-        SetProperty(document.Root, "LastWrite", JsonValue.Create(DateTimeOffset.UtcNow.ToString("O")));
-
-        var sourceAfter = source.Node.ToJsonString(WriteOptions);
-        if (!string.Equals(sourceBefore, sourceAfter, StringComparison.Ordinal))
-            throw new InvalidOperationException("Source option changed while preparing the non-destructive append. Transaction aborted.");
-
-        var tempPath = metaPath + $".ravafit-{Guid.NewGuid():N}.tmp";
-        var backupPath = metaPath + ".ravafit-last.bak";
-
-        try
-        {
-            var json = document.Root.ToJsonString(WriteOptions);
-            await WriteDurableAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
-
-            // Validate the temp file before replacing the original.
-            var verify = PenumbraV4Document.Load(tempPath);
-            var verifiedGroup = verify.GetGroup(group.StableKey);
-            if (verifiedGroup.Options.Count != group.Options.Count + 1)
-                throw new InvalidDataException("V4 transaction validation failed: option count did not increase by exactly one.");
-            var verifiedNew = verifiedGroup.Options.SingleOrDefault(o => o.Id == newId)
-                ?? throw new InvalidDataException("V4 transaction validation failed: appended option ID was not found.");
-            if (!string.Equals(verifiedNew.Name, request.NewOptionName, StringComparison.Ordinal))
-                throw new InvalidDataException("V4 transaction validation failed: appended option name changed.");
-
-            // Bail if meta.json changed under us.
-            var liveMetaBytes = await File.ReadAllBytesAsync(metaPath, cancellationToken).ConfigureAwait(false);
-            if (!originalMetaBytes.AsSpan().SequenceEqual(liveMetaBytes))
-                throw new InvalidDataException("meta.json changed on disk while RavaFit was preparing the transaction. Nothing was written; retry the conversion.");
-
-            if (File.Exists(backupPath))
-                File.Delete(backupPath);
-            File.Replace(tempPath, metaPath, backupPath, true);
-            return new V4AppendResult(newId, backupPath, metaPath, verifiedGroup.Options.Count);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
-        }
-    }
-
+        => (await AppendClonedOptionsCoreAsync([request], [], cancellationToken).ConfigureAwait(false)).Single();
 
     public Task<IReadOnlyList<V4AppendResult>> AppendClonedOptionsAsync(IReadOnlyList<V4AppendRequest> requests, CancellationToken cancellationToken = default)
         => AppendClonedOptionsCoreAsync(requests, [], cancellationToken);
@@ -697,7 +621,11 @@ public sealed class PenumbraV4Writer
                     continue;
 
                 RetargetTargetBodyGroup(clone, request.TargetGamePath);
-                if (IsPiercingLikeGroup(clone))
+                // IMC is scoped by equipment and the generated parent. A name match in
+                // another group cannot establish that this control will be available.
+                // Leave IMC candidates intact for identifier conflict validation below.
+                if (!string.Equals(ReadString(clone, "Type"), "Imc", StringComparison.OrdinalIgnoreCase)
+                    && IsPiercingLikeGroup(clone))
                 {
                     FilterAlreadyExistingPiercingOptions(document, clone);
                     if (PenumbraV4Document.FindProperty(clone, "Options") is JsonArray remaining && remaining.Count == 0)
