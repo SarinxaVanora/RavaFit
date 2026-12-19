@@ -158,13 +158,16 @@ def condition_components(source, positions, layers, nearest, target):
                     candidate = carried
                 # Seat the complete part with translations. Bending a ring
                 # vertex by vertex to clear the body destroys its outline.
+                # Small trim across a bend follows one attachment frame.
+                # Reserve extra space because it cannot bend with the skin.
+                clearance = .0011 if compact else .0006
                 samples = np.vstack((candidate, candidate[faces].mean(axis=1)))
                 for _ in range(6):
                     _, normals, signed, _, _ = nearest(samples, target)
                     k = np.argmin(signed)
-                    if signed[k] >= .00045:
+                    if signed[k] >= clearance - .00015:
                         break
-                    step = normals[k] * min(.0015, .0006 - signed[k])
+                    step = normals[k] * min(.0015, clearance - signed[k])
                     samples += step
                     candidate += step
                 if carried is None and np.max(np.linalg.norm(candidate - y, axis=1)) > .008:

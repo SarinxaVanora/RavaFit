@@ -122,3 +122,23 @@ def test_small_metal_detail_inherits_carrier_frame_without_shrinking():
     carried = frames["top",1]
     np.testing.assert_allclose(carried - carried.mean(0), ring - ring.mean(0), atol=1.e-12)
     assert abs(carried[:,2].mean() - .023) < 1e-9
+
+
+def test_compact_fitting_gets_room_to_rotate_without_bending():
+    from garment_regularity import condition_components
+    from surface_distance import closest_surface
+    rest, faces = _grid(n=10, spacing=.002)
+    rest[:,2] += .00061
+    source = _PlaneSource(rest, faces)
+    member = SimpleNamespace(mesh_name="trim", component_index=0, vertex_ids=range(len(rest)),
+                             structural_classification="shell")
+    layer = SimpleNamespace(faces=faces, members=[member])
+    fitted = rest.copy()
+    fitted[:, 0] *= .65
+    plane = np.array([[[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]])
+    positions = {"trim": fitted}
+    condition_components(source, positions, [layer], closest_surface, plane)
+    assert positions["trim"][:,2].min() >= .00095
+    # Axis-aligned bounds change under rotation. Pair distances do not.
+    from scipy.spatial.distance import pdist
+    np.testing.assert_allclose(pdist(positions["trim"]), pdist(rest), atol=1.e-12)
