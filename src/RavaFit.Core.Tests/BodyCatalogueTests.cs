@@ -180,6 +180,7 @@ public sealed class BodyCatalogueTests
             var set = new BodyCatalogueSet();
             set.Scan(root);
 
+            Assert.Empty(set.Errors);
             var library = Assert.Single(set.Libraries);
             Assert.Equal("Bodies.rbody", Path.GetFileName(library.Path));
             var variant = Assert.Single(set.Variants);
@@ -274,7 +275,7 @@ public sealed class BodyCatalogueTests
         Write(archive, "manifest.json", $$"""
         { "format": "RBODY", "version": 4, "collection": "{{collection}}" }
         """);
-        var profile = targetProfile is null ? "" : $$""", "target_option_profile_id": "{{targetProfile}}""";
+        var profile = targetProfile is null ? "" : ", \"target_option_profile_id\": " + System.Text.Json.JsonSerializer.Serialize(targetProfile);
         Write(archive, "catalogue.json", $$"""
         {
           "collection": "{{collection}}",

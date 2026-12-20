@@ -107,10 +107,76 @@ def test_final_cutaways_require_source_evidence_and_fitted_coverage():
           "target_mesh_records":[{"mesh_index":2,"face_offset":0,"face_count":2}]}
     plan={"native_suppression":[{"slot":"Chest","native_mesh":2,"triangles":[0,1]}],"slots":[{"slot":"Chest"}]}
     cache={"slot_pairs":[pair]}
-    result=p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices+[0.,0.,.001]},cache,plan)
+    # An authored cutaway is a candidate only. An intact target beneath
+    # outward-facing cloth must survive even when the entire face is covered.
+    intact=p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices+[0.,0.,.001]},cache,plan)
+    assert intact["native_suppression"]==[]
+    result=p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices-[0.,0.,.001]},cache,plan)
     assert result["native_suppression"]==[{"slot":"Chest","native_mesh":2,"triangles":[0]}]
     assert plan["native_suppression"][0]["triangles"]==[0,1]
     assert result["fitted_coverage"]["retained_at_openings"]==1
     # A fitted garment alone must never invent body removal.
     complete={"native_suppression":[]}
     assert p._refine_source_body_suppression_after_fit(Source(),{"cloth":vertices},cache,complete)==complete
+
+
+@pytest.mark.parametrize("dtype,component", [(np.uint8,5121), (np.uint16,5123)])
+@pytest.mark.parametrize("capacity", [4,8])
+def test_partial_skin_changes_preserve_unaffected_rows_and_exact_integer_sum(dtype,component,capacity):
+    budget = np.iinfo(dtype).max
+    arrays = []
+    meta = []
+    attrs = {}
+    for k in range(capacity//4):
+        attrs[f"JOINTS_{k}"] = len(arrays)
+        attrs[f"WEIGHTS_{k}"] = len(arrays)+1
+        joints = np.tile(np.arange(4*k,4*k+4,dtype=np.uint16)[::-1], (2,1))
+        w = np.zeros((2,4),dtype=dtype)
+        if not k:
+            w[:,0] = budget
+        arrays.extend([joints,w])
+        meta.extend([{"componentType":5123},{"componentType":component,"normalized":True}])
+    class Editor:
+        js = {"accessors":meta}
+        def accessor(self,i):return arrays[i].copy()
+        def write_accessor(self,i,x):arrays[i][:]=x
+    before = [a.copy() for a in arrays]
+    dense = np.zeros((2,capacity))
+    dense[0,3] = 1.
+    dense[1,:] = 1./capacity
+    report = p._write_retargeted_skinning(Editor(),{"attributes":attrs},dense,"panel")
+    assert report["changed_rows"] == 1
+    for a,b in zip(before,arrays):
+        np.testing.assert_array_equal(a[0],b[0])
+    w = np.hstack(arrays[1::2])[1]
+    assert w.sum() == budget
+    assert np.ptp(w) == 1
+
+
+def test_near_identical_support_cannot_skip_a_local_collision():
+    body = np.array([[0.,0.,0.],[.01,0.,0.],[0.,.01,0.]])
+    faces = np.array([[0,1,2]])
+    class Source:
+        def mesh_names(self): return ["skin", "sleeve"]
+        def data(self,name):
+            assert name == "sleeve"
+            return {"V":body + [0.,0.,.0005], "F":faces}
+    cache = {"slot_stats":[{"slot":"Chest","displacement_rms_mm":.1,"chosen_spatial_p95_mm":.1}],
+             "source_surface_V":body,"source_surface_F":faces,
+             "target_surface_V":body+[0.,0.,.0007],"target_surface_F":faces}
+    assert p._support_equivalent_source_preserve_decision(cache)["eligible"]
+    assert not p._checked_source_preserve(cache,Source(),{"skin"},None)["eligible"]
+    cache.pop("_ravafit_target_collision_triangles")
+    cache["target_surface_V"] = body - [0.,0.,.0002]
+    assert p._checked_source_preserve(cache,Source(),{"skin"},None)["eligible"]
+
+
+def test_strict_final_audit_decides_after_intermediate_contact_repair():
+    early = {"unresolved_penetrating_face_count": 6, "minimum_contact_sample_after_mm": -.077}
+    final = {"enabled": True, "samples_per_face": 46, "penetrating_samples": 0,
+             "meshes": [{"mesh": "cloth", "faces": 1, "samples": 46}]}
+    stats = {"final_target_body_clearance": early, "strict_final_authority": {"final_validation": final}}
+    p._validate_final_fit_clearance(stats)
+    for bad in ({"enabled": False}, {"samples_per_face": 16}, {"meshes": []}, {"penetrating_samples": 1}):
+        with pytest.raises(ValueError):
+            p._validate_final_fit_clearance({**stats, "strict_final_authority": {"final_validation": {**final, **bad}}})

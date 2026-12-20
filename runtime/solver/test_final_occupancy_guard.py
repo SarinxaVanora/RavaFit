@@ -172,3 +172,17 @@ def test_clear_input_stays_unchanged():
     solved, _, _, stats = prod._finalize_modded_coupled_solution(source, cache, clear_positions, {}, {}, {}, 0.)
     np.testing.assert_allclose(solved["mesh"], clear_positions["mesh"])
     assert stats["dense_final_target_occupancy"]["validation"]["penetrating_samples"] == 0
+
+
+def test_publication_audit_checks_eighths_along_triangle_edges():
+    prod = _Prod()
+    def occupancy(points, *args, **kwargs):
+        hit = (points[:, 0] == .125) & (points[:, 1] == .875)
+        return None, None, np.where(hit, -.0001, .001), None, None
+    prod._nearest_literal_occupancy = occupancy
+    source = _Source()
+    args = prod, source, {"mesh": source.data("mesh")["V"]}, np.zeros((1, 3, 3)), .00035
+    assert guard._dense_penetration_report(*args)["penetrating_samples"] == 0
+    report = guard._dense_penetration_report(*args, audit=True)
+    assert report["penetrating_samples"] == 1
+    assert report["meshes"][0]["samples"] == 46

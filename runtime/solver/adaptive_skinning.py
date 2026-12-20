@@ -165,6 +165,21 @@ def _pack_body_mass_to_budget(ideal_body: np.ndarray, source_body: np.ndarray, b
     return packed, capacity_limited
 
 
+def _blend_near_skin(ideal, mass, sampled, distance, active):
+    """Reduce relative slip on close cloth only when both joint fields agree.
+
+    The paired delta remains authoritative across detached panels or a
+    competing body region. Fade to that field between 1.5 and 4 mm.
+    """
+    total = sampled.sum(axis=1)
+    normal = sampled / np.maximum(total[:, None], 1.e-12)
+    difference = np.abs(normal - ideal / np.maximum(mass[:, None], 1.e-12)).sum(axis=1)
+    confidence = np.clip((.004 - distance) / .0025, 0., 1.)
+    confidence *= np.clip((.55 - difference) / .20, 0., 1.)
+    confidence[~active | (total < .995)] = 0.
+    return ideal + confidence[:, None] * (normal * mass[:, None] - ideal), int(np.count_nonzero(confidence))
+
+
 def install_adaptive_body_skinning(prod: Any) -> None:
     """Install correspondence-driven, motion-faithful garment body skinning."""
     if getattr(prod, "_ravafit_adaptive_body_skinning_installed", False):
@@ -284,6 +299,16 @@ def install_adaptive_body_skinning(prod: Any) -> None:
             ideal_body[invalid_ideal] = source_body[invalid_ideal]
             active[invalid_ideal] = False
 
+        close_rows = 0
+        if cache.get("_ravafit_strict_b14_contract") and callable(getattr(prod, "_target_skin_weights_at_points", None)):
+            raw_labels = np.asarray(labels)[np.asarray(raw_to_weld, dtype=np.int64)]
+            close = active & np.asarray([classes.get(int(c)) == "shell" for c in raw_labels])
+            if np.any(close):
+                sampled, distance = prod._target_skin_weights_at_points(
+                    raw_positions, cache, source_weights=preserved, source_joint_names=joint_names)
+                ideal_body, close_rows = _blend_near_skin(
+                    ideal_body, body_mass, sampled[:, mapped_cache], np.asarray(distance), close)
+
         body_column_set = set(body_columns.tolist())
         non_body_columns = np.asarray([i for i in range(preserved.shape[1]) if i not in body_column_set], dtype=np.int64)
         non_body_active = np.count_nonzero(preserved[:, non_body_columns] > 1e-8, axis=1) if len(non_body_columns) else np.zeros(len(preserved), dtype=np.int64)
@@ -331,7 +356,8 @@ def install_adaptive_body_skinning(prod: Any) -> None:
         stage = dict(base_stage)
         stage.update({
             "mode": "motion_compatible_body_correspondence_skinning",
-            "policy": "preserve source rig exactly where body deformation support is equivalent; otherwise apply the full paired body-weight delta while preserving authored garment-specific influences and the real source GLTF encoder capacity",
+            "close_target_weight_rows": close_rows,
+            "policy": "retain authored cloth influences and capacity, transfer verified body deltas and blend compatible close cloth toward the final support",
             "vertices": int(len(candidate)),
             "retargeted_vertices": int(np.count_nonzero(changed)),
             "exact_source_weight_preserve": False,

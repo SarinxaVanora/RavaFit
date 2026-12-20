@@ -1,0 +1,197 @@
+"""Closest points on complete triangle surfaces for fitting and clearance.
+
+Centroids partition the search tree but never exclude a face. Each node
+bounds the corners of all its triangles. Distances are in model units.
+"""
+from __future__ import annotations
+from functools import lru_cache
+
+import numpy as np
+from numba import njit
+from scipy.spatial import cKDTree
+
+
+@lru_cache(maxsize=6)
+def _index(packed):
+    # Value keys let an edited surface invalidate its own index. Never hold
+    # solver arrays alive, or assume that a worker won't recycle a buffer.
+    triangles = np.frombuffer(packed, dtype=np.float64).reshape(-1, 3, 3)
+    tree = cKDTree(triangles.mean(axis=1), leafsize=8)
+    nodes = np.empty((tree.size, 4), dtype=np.int64)
+    bounds = np.empty((tree.size, 2, 3), dtype=np.float64)
+    depth = 0
+
+    def visit(node, i):
+        nonlocal depth
+        depth = max(depth, node.level)
+        nodes[i] = (-1, -1, node.start_idx, node.end_idx)
+        if node.split_dim < 0:
+            corners = triangles[node.indices].reshape(-1, 3)
+            bounds[i, 0] = corners.min(axis=0)
+            bounds[i, 1] = corners.max(axis=0)
+            return i + 1
+        left = i + 1
+        right = visit(node.lesser, left)
+        end = visit(node.greater, right)
+        nodes[i, :2] = left, right
+        bounds[i, 0] = np.minimum(bounds[left, 0], bounds[right, 0])
+        bounds[i, 1] = np.maximum(bounds[left, 1], bounds[right, 1])
+        return end
+
+    visit(tree.tree, 0)
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    length = np.linalg.norm(normals, axis=1)
+    if not length.any():
+        raise ValueError("Surface contains no usable triangles.")
+    normals /= np.where(length > 0, length, 1)[:, None]
+    return triangles, normals, nodes, bounds, tree.indices, depth + 1
+
+
+@njit(inline="always")
+def _box_distance(p, box):
+    d = 0.
+    for j in range(3):
+        gap = max(box[0, j] - p[j], p[j] - box[1, j], 0.)
+        d += gap * gap
+    return d
+
+
+@njit(inline="always")
+def _point_on_triangle(p, tri, normal):
+    # The orthogonal projection is inside iff it lies on the interior
+    # side of all three edges. Otherwise the closest point is on an edge.
+    best = np.inf
+    x = y = z = 0.
+    for j in range(3):
+        a, b = tri[j], tri[(j + 1) % 3]
+        u, v, w = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        dx, dy, dz = p[0] - a[0], p[1] - a[1], p[2] - a[2]
+        side = (v * dz - w * dy) * normal[0] + (w * dx - u * dz) * normal[1] + (u * dy - v * dx) * normal[2]
+        if side >= 0.:
+            continue
+        t = min(1., max(0., (dx * u + dy * v + dz * w) / (u*u + v*v + w*w)))
+        d = (dx - t*u)**2 + (dy - t*v)**2 + (dz - t*w)**2
+        if d < best:
+            best = d
+            x, y, z = a[0] + t*u, a[1] + t*v, a[2] + t*w
+    if best < np.inf:
+        return best, x, y, z
+    h = (p[0]-tri[0, 0])*normal[0] + (p[1]-tri[0, 1])*normal[1] + (p[2]-tri[0, 2])*normal[2]
+    return h*h, p[0]-h*normal[0], p[1]-h*normal[1], p[2]-h*normal[2]
+
+
+@njit(cache=True, nogil=True)
+def _query(points, triangles, normals, nodes, bounds, indices, depth):
+    cp = np.empty_like(points)
+    faces = np.empty(len(points), dtype=np.int64)
+    stack = np.empty(depth, dtype=np.int64)
+    for i in range(len(points)):
+        p = points[i]
+        best = np.inf
+        winner = -1
+        stack[0] = 0
+        count = 1
+        while count:
+            count -= 1
+            node = stack[count]
+            if _box_distance(p, bounds[node]) > best:
+                continue
+            left, right, start, stop = nodes[node]
+            if left >= 0:
+                dl = _box_distance(p, bounds[left])
+                dr = _box_distance(p, bounds[right])
+                if dl < dr:
+                    left, right, dl, dr = right, left, dr, dl
+                if dl <= best:
+                    stack[count] = left
+                    count += 1
+                if dr <= best:
+                    stack[count] = right
+                    count += 1
+                continue
+            for j in range(start, stop):
+                face = indices[j]
+                n = normals[face]
+                if n[0] == n[1] == n[2] == 0.:
+                    continue
+                d, x, y, z = _point_on_triangle(p, triangles[face], n)
+                if d < best or (d == best and face < winner):
+                    best, winner = d, face
+                    cp[i, 0], cp[i, 1], cp[i, 2] = x, y, z
+        faces[i] = winner
+    return cp, faces
+
+
+def closest_surface(points, triangles):
+    """Return closest point, face normal, signed projection, distance and original face id."""
+    points = np.ascontiguousarray(points, dtype=np.float64)
+    triangles = np.asarray(triangles, dtype=np.float64)
+    if (points.ndim != 2 or points.shape[1:] != (3,) or
+            triangles.ndim != 3 or triangles.shape[1:] != (3, 3) or not len(triangles)):
+        raise ValueError("Expected Nx3 points and a nonempty Mx3x3 surface.")
+    if not np.all(np.isfinite(points)) or not np.all(np.isfinite(triangles)):
+        raise ValueError("Non-finite surface query.")
+    index = _index(triangles.tobytes())
+    cp, faces = _query(points, *index)
+    if (faces < 0).any():
+        raise ValueError("Could not find a finite surface witness.")
+    normals = index[1][faces]
+    delta = points - cp
+    signed = np.einsum("ij,ij->i", delta, normals)
+    return cp, normals, signed, np.linalg.norm(delta, axis=1), faces
+
+
+@njit
+def _cuts(a, b, n):
+    # Proper, transverse edge/triangle crossings only. A sewn edge or
+    # coplanar contact does not establish a crossing.
+    for i in range(3):
+        u, v = a[i], a[(i + 1) % 3]
+        d = (u[0]-b[0,0])*n[0] + (u[1]-b[0,1])*n[1] + (u[2]-b[0,2])*n[2]
+        e = (v[0]-b[0,0])*n[0] + (v[1]-b[0,1])*n[1] + (v[2]-b[0,2])*n[2]
+        if min(d, e) >= -1e-10 or max(d, e) <= 1e-10:
+            continue
+        t = d / (d - e)
+        p = u + t * (v - u)
+        if _point_on_triangle(p, b, n)[0] < 1e-20:
+            return True
+    return False
+
+
+@njit(cache=True)
+def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
+    result = []
+    stack = np.empty(depth, dtype=np.int64)
+    for i in range(len(a)):
+        low = np.minimum(np.minimum(a[i, 0], a[i, 1]), a[i, 2])
+        high = np.maximum(np.maximum(a[i, 0], a[i, 1]), a[i, 2])
+        stack[0] = 0
+        count = 1
+        while count:
+            count -= 1
+            node = stack[count]
+            if np.any(low > bounds[node, 1]) or np.any(high < bounds[node, 0]):
+                continue
+            left, right, start, stop = nodes[node]
+            if left >= 0:
+                stack[count] = left
+                stack[count + 1] = right
+                count += 2
+                continue
+            for k in range(start, stop):
+                j = indices[k]
+                if _cuts(a[i], b[j], normals_b[j]) or _cuts(b[j], a[i], normals_a[i]):
+                    result.append((i, j))
+                    if first:
+                        return result
+    return result
+
+
+def crossings(a, b, *, first=False):
+    """Return face pairs with transverse intersections, ignoring mere touches."""
+    a, b = (np.asarray(t, dtype=np.float64) for t in (a, b))
+    if not len(a) or not len(b) or (a.max((0, 1)) < b.min((0, 1))).any() or (b.max((0, 1)) < a.min((0, 1))).any():
+        return np.empty((0, 2), dtype=np.int64)
+    na = _index(a.tobytes())[1]
+    pairs = _intersections(a, na, *_index(b.tobytes()), first)
+    return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)

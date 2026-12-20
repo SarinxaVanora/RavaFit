@@ -252,7 +252,11 @@ public sealed class PenumbraV4Tests
             [new V4TargetBodyGroupRequest("Body Size", "Neolithe M", "Neolithe", BodySlots.Chest,
                 "chara/equipment/e0042/model/c0201e0042_top.mdl", "neolithe:chest", CreateTargetImcGroup(0))]);
 
-        Assert.Single(results);
+        var generated = Assert.Single(results);
+        var after = PenumbraV4Document.Load(fixture.MetaPath);
+        var scoped = Assert.Single(after.Groups, group => group.Type == "Imc"
+            && group.Node["Condition"]?["Setting"]?.GetValue<string>() == generated.NewOptionId.ToString("D"));
+        Assert.Equal("Nipple Piercings", Assert.Single(scoped.Options).Name);
     }
 
     [Fact]
