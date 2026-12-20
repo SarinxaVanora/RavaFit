@@ -81,7 +81,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # B14 fits layers. RavaFit only discovers the layers, supplies the correct body correspondence, and preserves their authored relationships afterward.
-PRODUCTION_REVISION = "1.1.9-layer-clearance-v2"
+PRODUCTION_REVISION = "1.1.9-bone-shell-layer-recovery"
 
 
 def _best_effort_trim_process_memory() -> dict[str, object]:
@@ -8032,6 +8032,50 @@ def convert(spec: dict[str, Any]) -> dict[str, Any]:
         solve_stats["reference_retry"] = reference_retry
 
     _validate_final_fit_clearance(solve_stats)
+    if race_retarget_context is not None or spec.get("audit_final_geometry", False):
+        from final_geometry_review import inspect_final_geometry, require_race_clearance
+        # The in-memory source may already have been retargeted to another
+        # skeleton. Compare against the untouched source on disk.
+        geometry_review = inspect_final_geometry(
+            GLB(source_glb), positions, _target_fit_collision_triangles(cache)
+        )
+        solve_stats["export_geometry_review"] = geometry_review
+        if race_retarget_context is not None:
+            try:
+                require_race_clearance(geometry_review)
+            except ValueError as rejected:
+                # A failed race fit can be recovered only as a complete shell.
+                # Never substitute one piece in a stack or bypass a failed audit.
+                if (len(positions) != 1 or len(spec["slots"]) != 1 or mesh_filter
+                        or source_body_mode != "rbody" or not spec.get("bone_shell_recovery", True)):
+                    raise
+                from bone_shell import fit as recover_shell
+                slot = spec["slots"][0]
+                if slot.get("source_mode", source_body_mode) != "rbody" or slot.get("cross_sex_smallclothes_bridge"):
+                    raise
+                def rest_surface(which):
+                    payload = slot[which]
+                    return get_cached_rbody(str(Path(payload["rbody"]).resolve())).reference(
+                        payload["body"], slot["slot"], payload["variant"],
+                        race_code=slot.get(which+"_race_code", slot.get("race_code")),
+                        rig_joint_names=names_for_rig, surface_mode="body")
+                original = GLB(source_glb)
+                name = next(iter(positions))
+                src_rest = rest_surface("source")
+                try:
+                    fitted, recovery = recover_shell(
+                        original.data(name), src_rest, rest_surface("target"),
+                        GLB(spec["source_rest_glb"]), original)
+                except ValueError as reason:
+                    raise ValueError(f"{rejected} Bone-local recovery declined. {reason}") from reason
+                candidate = {name: fitted}
+                final_review = inspect_final_geometry(original, candidate, _target_fit_collision_triangles(cache))
+                require_race_clearance(final_review)
+                new_skin, new_records = _retarget_frozen_layer_skinning(
+                    original, candidate, cache, src_rest["V"][src_rest["F"]])
+                positions, skinning, mesh_records = candidate, new_skin, new_records
+                solve_stats = {"rejected_baseline": solve_stats, "bone_shell_recovery": recovery,
+                               "garment_mesh_count": 1, "export_geometry_review": final_review}
     # Enforce missing-body-bone zero weights on the final output, after every
     # adaptive skinning / cross-mesh seam / indexed-collapse / preserve shortcut.
     # No later geometry or skinning solver is permitted to reintroduce them.
