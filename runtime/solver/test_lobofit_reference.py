@@ -557,7 +557,8 @@ def test_assembly_carries_layers_without_fabricating_solver_stages(tmp_path, mon
     monkeypatch.setattr(ffxiv, '_inputs', lambda spec: (Garment(), body(), target))
     monkeypatch.setattr(audit, '_inputs', ffxiv._inputs)
     spec = dict(output_geometry=str(tmp_path / 'stack.npz'), steps=8,
-                assembly=dict(guides=1, materials=['skin']),
+                assembly=dict(guides=1, materials=['skin'], adaptive=True,
+                              details=dict(layer=1, max_span=.035)),
                 lobofit_layers=[dict(meshes=[m], focus='all', coarse_ratio=1)
                                  for m in ['inner', 'trim']])
     info = ffxiv.run(spec)
@@ -573,3 +574,56 @@ def test_assembly_carries_layers_without_fabricating_solver_stages(tmp_path, mon
     assert 'negative_blend_rows' not in rows[-1]
     with pytest.raises(ValueError, match='assembly options'):
         audit.audit(dict(spec, assembly=dict(guides=2)))
+
+
+def test_adaptive_assembly_uses_support_without_vertex_correspondence():
+    from lobofit.assembly import _body_change
+    plane = np.array([[[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]]])
+    support = np.array([[0., 0., 0.], [.1, 0., 0.], [5., 0., 0.]])
+    for distance, expected in [(0., 0.), (.01, .5), (.3, 1.)]:
+        assert _body_change(support, plane + [0., 0., distance]) == pytest.approx(expected)
+
+
+def test_detail_options_require_a_carried_layer_and_finite_span():
+    spec = dict(lobofit_layers=[{}, {}])
+    for details in (None, {}, dict(layer=0, max_span=.05), dict(layer=2, max_span=.05),
+                    dict(layer=True, max_span=.05), dict(layer=1, max_span=False),
+                    dict(layer=1, max_span=np.inf), dict(layer=1, max_span=-.1)):
+        with pytest.raises(ValueError, match='detail'):
+            ffxiv.assembly_options(dict(spec, assembly=dict(guides=1, details=details)), None)
+    with pytest.raises(ValueError, match='adaptive'):
+        ffxiv.assembly_options(dict(spec, assembly=dict(guides=1, adaptive=1)), None)
+
+
+def test_detail_similarity_is_proper_and_keeps_large_parts_unchanged():
+    from lobofit.details import retain_details
+    plane = np.array([[[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]]])
+    faces = np.arange(6).reshape(2, 3)
+    source = np.array([[-.01, 0, .2], [.01, 0, .2], [0, .02, .2],
+                       [-.2, 0, .4], [.2, 0, .4], [0, .2, .4]], dtype=np.float32)
+    fitted = source * np.float32(1.5)
+    fitted[2, 1] *= 2
+    original = fitted.copy()
+    result = retain_details([source], [faces], [fitted], plane, 0, .05)
+    np.testing.assert_array_equal(original, fitted)
+    np.testing.assert_array_equal(result[3:], fitted[3:])
+    np.testing.assert_allclose(result[:3].mean(0), fitted[:3].mean(0), atol=1e-7)
+    a, b = result[1:3] - result[0]
+    assert np.cross(a, b)[2] > 0
+    assert np.linalg.norm(b) / np.linalg.norm(a) == pytest.approx(np.sqrt(1.25))
+
+
+def test_detail_correction_backs_off_at_body_and_other_layers():
+    from lobofit.details import retain_details
+    from surface_distance import crossings
+    plane = np.array([[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]], dtype=np.float32)
+    f = np.array([[0, 1, 2]])
+    source = np.array([[-.02, 0., .1], [.02, 0., .1], [0., 0., .16]], dtype=np.float32)
+    fitted = source.copy()
+    fitted[:, 2] = [.005, .005, .011]
+    free = retain_details([source], [f], [fitted], plane[f] - [0, 0, 1], 0, .1)
+    assert len(crossings(free[f], plane[f]))
+    guarded = retain_details([source], [f], [fitted], plane[f], 0, .1)
+    assert guarded[:, 2].min() >= 0
+    layered = retain_details([plane, source], [f, f], [plane, fitted], plane[f] - [0, 0, 1], 1, .1)
+    assert not len(crossings(layered[f], plane[f]))

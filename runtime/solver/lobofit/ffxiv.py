@@ -40,11 +40,21 @@ def assembly_options(spec, target):
     if 'assembly' not in spec:
         return None, None
     config = spec['assembly']
-    if not isinstance(config, dict) or config.keys() - {'guides', 'materials'}:
-        raise ValueError("Expected assembly guides and optional material names")
+    if not isinstance(config, dict) or config.keys() - {'guides', 'materials', 'details', 'adaptive'}:
+        raise ValueError("Invalid assembly configuration")
     guides = config.get('guides')
     if type(guides) is not int or not 1 <= guides <= len(spec['lobofit_layers']):
         raise ValueError("Invalid number of assembly guides")
+    if type(config.get('adaptive', False)) is not bool:
+        raise ValueError("Expected a boolean adaptive assembly option")
+    if 'details' in config:
+        details = config['details']
+        if not isinstance(details, dict) or set(details) != {'layer', 'max_span'}:
+            raise ValueError("Expected a detail layer and maximum span")
+        layer, span = details['layer'], details['max_span']
+        if (type(layer) is not int or not guides <= layer < len(spec['lobofit_layers'])
+                or type(span) not in (float, int) or not 0 < span < float('inf')):
+            raise ValueError("Expected a carried detail layer and positive finite span")
     if 'materials' not in config:
         return guides, None
     names = config['materials']
@@ -135,9 +145,17 @@ def run(spec, report=None):
         from .assembly import assemble
         arrays['assembly'] = np.asarray(json.dumps(spec['assembly'], sort_keys=True))
         target_faces = dst.faces if mask is None else dst.faces[mask]
-        assembled = assemble([layer.vertices for layer in layers], [layer.faces for layer in layers],
+        vertices = [layer.vertices for layer in layers]
+        faces = [layer.faces for layer in layers]
+        assembled = assemble(vertices, faces,
                              [fit.raw.cpu().numpy() for fit in results],
-                             src.vertices[src.faces], dst.vertices[target_faces])
+                             src.vertices[src.faces], dst.vertices[target_faces],
+                             adaptive=spec['assembly'].get('adaptive', False))
+        if 'details' in spec['assembly']:
+            from .details import retain_details
+            details = spec['assembly']['details']
+            assembled[details['layer']] = retain_details(
+                vertices, faces, assembled, dst.vertices[dst.faces], **details)
     for index, (layer, parts) in enumerate(zip(layers, layout)):
         prefix = f'layer_{index}_'
         if index < len(results):

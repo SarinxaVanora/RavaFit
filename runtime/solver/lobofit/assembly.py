@@ -48,8 +48,8 @@ def _transfer(v, area, guides):
     return x
 
 
-def _pressure(x, faces, body, normals, signed):
-    push = normals * np.maximum(.0015 - signed, 0)[:, None]
+def _pressure(x, faces, body, normals, signed, clearance):
+    push = normals * np.maximum(clearance - signed, 0)[:, None]
     hits = crossings(x[faces], body)
     if len(hits):
         # Sample cut triangle interiors even when all three corners are clear.
@@ -58,7 +58,7 @@ def _pressure(x, faces, body, normals, signed):
         samples = np.concatenate([mid, x[f].mean(1)[:, None, :]], axis=1)
         _, n, s, _, _ = closest_surface(samples.reshape(-1, 3), body)
         k = s.reshape(-1, 4).argmin(1) + 4 * np.arange(len(f))
-        depth = np.clip(.0015 - s[k], .001, .01)
+        depth = np.clip(clearance - s[k], .001, .01)
         # Keep the strongest face pressure per vertex, independent of the
         # number of incident triangles. Resolve ties by face order.
         order = np.argsort(-depth, kind='stable')
@@ -68,7 +68,10 @@ def _pressure(x, faces, body, normals, signed):
     return push
 
 
-def _relax(x, area, faces, gap, body):
+def _relax(x, area, faces, gap, body, change):
+    spacing_floor = .001 + .002 * change
+    push_floor = .0007 + .0013 * change
+    clearance = .0005 + .001 * change
     # The first pass recovers close-fitting gaps. The second pass only
     # relieves pressure, including triangle cuts between clear corners.
     for recover_gap, spacing, steps in ((True, .055, 20), (False, .032, 22)):
@@ -79,14 +82,14 @@ def _relax(x, area, faces, gap, body):
                 mass = scatter @ np.ones(len(x))
             q, normals, signed, distance, _ = closest_surface(x, body)
             if recover_gap:
-                relative = 1 - np.maximum(.003, gap) / np.maximum(distance, 1e-10)
+                relative = 1 - np.maximum(spacing_floor, gap) / np.maximum(distance, 1e-10)
                 pull = (q - x) * relative[:, None]
                 pull[gap > .02] = 0
-                push = normals * np.maximum(.002 - signed, 0)[:, None]
-                motion = np.where((signed < .002)[:, None], push, .4 * pull)
+                push = normals * np.maximum(push_floor - signed, 0)[:, None]
+                motion = np.where((signed < push_floor)[:, None], push, .4 * pull)
                 weight, limit = mass, .18
             else:
-                motion = _pressure(x, faces, body, normals, signed)
+                motion = _pressure(x, faces, body, normals, signed, clearance)
                 active = np.linalg.norm(motion, axis=1) > .00001
                 if not active.any():
                     break
@@ -108,7 +111,14 @@ def _relax(x, area, faces, gap, body):
         x += basis @ (delta / np.maximum(1, weight)[:, None])
 
 
-def assemble(vertices, faces, raw_guides, source_body, target_body):
+def _body_change(support, target_body):
+    # Compare the surfaces under this garment, even when topology differs.
+    # Use the same distance scale as the close-fitting region in _relax.
+    distances = closest_surface(support, target_body)[3]
+    return min(1., float(np.median(distances)) / .02)
+
+
+def assemble(vertices, faces, raw_guides, source_body, target_body, *, adaptive=False):
     """Use a prefix of fitted layers to carry the entire source assembly."""
     if not 1 <= len(raw_guides) <= len(vertices) or len(vertices) != len(faces):
         raise ValueError("Expected one or more assembly guides and matching meshes")
@@ -122,8 +132,11 @@ def assemble(vertices, faces, raw_guides, source_body, target_body):
     area = np.bincount(f.ravel(), weights=np.repeat(size, 3), minlength=len(v))
     guides = np.vstack(raw_guides).astype(float)
     x = _transfer(v, area, guides)
-    gap = closest_surface(v, source_body)[3]
-    _relax(x, area, f, gap, target_body)
+    support, _, _, gap, _ = closest_surface(v, source_body)
+    change = _body_change(support, target_body) if adaptive else 1.
+    if change < 1.:
+        x = v + change * (x - v)
+    _relax(x, area, f, gap, target_body, change)
     if not np.isfinite(x).all():
         raise FloatingPointError("Non-finite assembly output")
     return np.split(x.astype(np.float32), offsets[1:])

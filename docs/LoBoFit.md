@@ -176,3 +176,17 @@ By default the assembly sees all target triangles. To test the effect of a parti
 ```
 
 This selection only affects the shared displacement. It does not remove body geometry or filter the guide solves. The audit always measures against the complete target and reports crossing faces against the selected and excluded materials separately. One garment face can cross both. Never treat a clean subset check as a clean fit against the full target.
+
+### Adaptive spacing and small details
+
+The following is a single experimental configuration for the layer order above. It uses all body materials. Both additions are optional and independent of the reference solver.
+
+```json
+"assembly": {"guides": 2, "adaptive": true, "details": {"layer": 3, "max_span": 0.035}}
+```
+
+With adaptive spacing, each original garment vertex samples its nearest point on the source body. The median distance from those points to the target surface, divided by 0.02 and capped at one, controls how much of the guide displacement to use. It also interpolates the minimum spacing from 0.001 to 0.003, the push threshold from 0.0007 to 0.002 and the pressure clearance from 0.0005 to 0.0015 in model units. A small change keeps more of the source shape. The contact passes still run. This assumes compatible rest coordinates. A garment-wide median can underestimate a change confined to one region.
+
+The detail layer is a zero-based carried layer. Choose the maximum source bounding-box diagonal in model units for small hardware in that garment. The solver groups touching small parts using triangle crossings and leaves oversized groups flexible. Each eligible group follows a proper rotation about its contact with the larger pieces, or its centre if detached. Uniform scale follows the change in the layer's RMS radius. The solver reduces scale change and then correction strength if contact tests fail.
+
+The tests cover the complete target body even with a material selection. They compare crossing garment faces, inward projections, piece contacts within and across layers, and the number of intersecting faces on each moving group. If retries cannot resolve the conflicts the layer retains its shared fit. These checks use geometric contacts as attachment evidence. They cannot identify every intended seam or prove that a visible buckle is correctly seated. The audit uses the stored float32 output. Assess the images, gap changes, contact identities and within-piece crossings together.
