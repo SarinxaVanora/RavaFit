@@ -468,3 +468,40 @@ def test_unsupported_cloth_keeps_the_reference_displacement():
     reference = v + .001
     np.testing.assert_array_equal(
         source_gap(v, f, v, surface, surface, fallback=reference), reference)
+
+
+def test_contact_comparison_tracks_faces_and_pieces_separately():
+    from lobofit.audit import _contacts, _comparison
+    # Two contacts before and after. The first slides on the same buckle,
+    # the second moves to another buckle. Component labels are layer-local.
+    left = np.array([0, 0, 1, 2])
+    right = np.array([0, 1])
+    before = _contacts(np.array([[0, 0], [2, 1]]), left, right)
+    after = _contacts(np.array([[1, 0], [3, 1]]), left, right)
+    summary = _comparison(before, after)
+    assert summary['within_piece_pairs'] == 0
+    assert summary['face_pair_changes'] == dict(retained=0, added=2, removed=2)
+    assert summary['piece_pair_changes'] == dict(retained=1, added=1, removed=1)
+
+
+def test_self_contacts_count_unordered_piece_pairs_once_and_isolate_folds():
+    from lobofit.audit import _contacts, _comparison
+    labels = np.array([0, 1, 0, 1])
+    pairs = np.array([[0, 1], [1, 2], [1, 3]])
+    original = _contacts(pairs, labels, labels, same_layer=True)
+    assert original['within_piece'] == 1
+    assert original['piece_pairs'] == {(0, 1)}
+    empty = _contacts(np.empty((0, 2), dtype=int), labels, labels, same_layer=True)
+    result = _comparison(original, empty)
+    assert result['pairs'] == 0
+    assert result['face_pair_changes']['removed'] == 3
+    assert result['piece_pair_changes']['removed'] == 1
+
+
+def test_layer_support_follows_original_neighbours_even_if_they_pull_away():
+    from lobofit.audit import _support_gap
+    result = _support_gap(np.array([.003, .004, .3]), np.array([.06, .08, .001]))
+    assert result['vertices'] == 2
+    assert result['fitted_median'] == pytest.approx(.07)
+    assert result['p95_absolute_change'] == pytest.approx(.07505)
+    assert _support_gap(np.array([.3]), np.array([.002])) == {'vertices': 0}

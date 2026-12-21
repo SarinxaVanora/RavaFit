@@ -7,13 +7,14 @@ import numpy as np
 import torch
 from scipy.spatial import cKDTree
 
-from surface_distance import crossings
+from surface_distance import closest_surface, crossings
+from .geometry import _components
 from .ffxiv import _inputs
 from .reference.bone_projection import KeyBonesNames
 
 
-def _self_faces(triangles, faces, corners, ranges):
-    """Count affected faces using both solver and original GLB adjacency."""
+def _self_pairs(triangles, faces, corners, ranges):
+    """Return nonadjacent crossing pairs under solver and original GLB adjacency."""
     pairs = crossings(triangles, triangles)
     a, b = pairs[pairs[:, 0] < pairs[:, 1]].T
 
@@ -24,7 +25,47 @@ def _self_faces(triangles, faces, corners, ranges):
     parts = np.searchsorted(ranges[:, 1], faces[:, 0], side="right")
     welded = ~adjacent(faces)
     original = ~adjacent(corners) | (parts[a] != parts[b])
-    return tuple(len(np.union1d(a[mask], b[mask])) for mask in (welded, original))
+    return tuple(np.column_stack((a[m], b[m])) for m in (welded, original))
+
+
+def _self_faces(triangles, faces, corners, ranges):
+    return tuple(len(np.unique(p)) for p in _self_pairs(triangles, faces, corners, ranges))
+
+
+def _changes(before, after):
+    """Compare identities on the unchanged garment topology, never body indices."""
+    return dict(retained=len(before & after), added=len(after - before),
+                removed=len(before - after))
+
+
+def _contacts(pairs, left, right, *, same_layer=False):
+    # Welded connectivity defines pieces. Original corners still decide
+    # adjacency. A buckle meeting a band is different from a folded band.
+    a, b = pairs.T
+    components = np.column_stack((left[a], right[b]))
+    if same_layer:
+        components.sort(axis=1)
+    within = int((components[:, 0] == components[:, 1]).sum()) if same_layer else 0
+    distinct = components[components[:, 0] != components[:, 1]] if same_layer else components
+    return dict(face_pairs=set(map(tuple, pairs)), piece_pairs=set(map(tuple, distinct)),
+                within_piece=within)
+
+
+def _comparison(source, current):
+    return dict(pairs=len(current['face_pairs']), within_piece_pairs=current['within_piece'],
+                contacting_piece_pairs=len(current['piece_pairs']),
+                face_pair_changes=_changes(source['face_pairs'], current['face_pairs']),
+                piece_pair_changes=_changes(source['piece_pairs'], current['piece_pairs']))
+
+
+def _support_gap(original, current):
+    """Follow the same source vertices, including ones that drift away."""
+    near = original < .01
+    if not near.any():
+        return dict(vertices=0)
+    return dict(vertices=int(near.sum()), source_median=float(np.median(original[near])),
+                fitted_median=float(np.median(current[near])),
+                p95_absolute_change=float(np.percentile(abs(current[near] - original[near]), 95)))
 
 
 def _gap_change(source, fitted, bone_ids):
@@ -47,6 +88,7 @@ def audit(spec):
     _, source, target = _inputs(spec)
     rows = []
     original_gaps = {}
+    source_body_faces, source_contacts, support, pieces = {}, {}, {}, {}
     tree = cKDTree(source.vertices)
     with np.load(spec["output_geometry"], allow_pickle=False) as data:
         query = str(data['collision_query']) if 'collision_query' in data else 'reference'
@@ -80,15 +122,38 @@ def audit(spec):
                 signed = ((points - closest) * normals).sum(dim=1).numpy()
                 gap = torch.linalg.vector_norm(points - closest, dim=1).numpy()
                 cross = crossings(t, body_triangles)
-                same, original = _self_faces(t, f, data[key+'source_corners'], data[key+'ranges'])
-                inner = sum(len(crossings(t, other)) for other in previous)
+                welded, pairs = _self_pairs(t, f, data[key+'source_corners'], data[key+'ranges'])
+                body_faces = set(cross[:, 0])
+                if side == 'source':
+                    labels = _components(len(v), np.vstack((f[:, :2], f[:, 1:])))
+                    pieces[index] = labels[f[:, 0]]
+                    source_body_faces[index] = body_faces
+                part = pieces[index]
+                own = _contacts(pairs, part, part, same_layer=True)
+                if side == 'source':
+                    source_contacts[index, index] = own
+                interfaces = []
+                for j, other in enumerate(previous):
+                    contact = _contacts(crossings(t, other), part, pieces[j])
+                    if side == 'source':
+                        source_contacts[index, j] = contact
+                        support[index, j] = closest_surface(v, other)[3]
+                    interface = _comparison(source_contacts[index, j], contact)
+                    interface['inner_layer'] = j
+                    if side == 'fitted':
+                        interface['source_neighbours'] = _support_gap(
+                            support[index, j], closest_surface(v, other)[3])
+                    interfaces.append(interface)
                 previous.append(t)
                 row = dict(side=side, clearance=mode, meshes=layer["meshes"], vertices=len(v), triangles=len(f),
                            inward_vertices=int((signed < -1e-5).sum()),
                            max_inward_projection=max(0., -float(signed.min())),
                            gap_p05_p50_p95=np.percentile(gap, [5, 50, 95]).tolist(),
-                           body_faces=len(np.unique(cross[:, 0])),
-                           self_faces=same, original_index_self_faces=original, inner_pairs=inner)
+                           body_faces=len(body_faces),
+                           body_face_changes=_changes(source_body_faces[index], body_faces),
+                           self_faces=len(np.unique(welded)), original_index_self_faces=len(np.unique(pairs)),
+                           self_contacts=_comparison(source_contacts[index, index], own),
+                           inner_pairs=sum(r['pairs'] for r in interfaces), interfaces=interfaces)
                 if side == "source":
                     nearest = tree.query(v)[1]
                     original_gaps[index] = (gap, source.LBS_weight[nearest].argmax(axis=1))

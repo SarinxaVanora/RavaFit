@@ -134,3 +134,14 @@ All rows use the original 3,169 vertices of mesh 3.0, torso focus, surface queri
 | HRBody 3 Medium, UV | 53 → 0 | 14 → 0 | 0.0237 → 0.0082 |
 
 The original median was 0.0020. The full-resolution Roegadyn outer sleeve median remains 0.0091. The nearest-face audit flags two inward projections at full resolution and one with UV sampling. A second triangle query found positive projections at those vertices. Neither result certifies the full outfit, skin weights or motion.
+
+## Checking a layered fit
+
+Run `python -m lobofit.audit spec.json` on the saved geometry. The audit compares each stage with the same garment triangles in the source. It never matches a source body triangle to a target body triangle.
+
+- `body_face_changes` tracks which garment faces crossed the body.
+- `self_contacts` separates pairs within one connected piece from contacts between pieces in the same layer. Two intersecting pieces might be a buckle and its band. Connectivity comes from the welded garment, while face adjacency uses the original GLB indices.
+- `interfaces` has one row for each earlier layer. `face_pair_changes` tracks exact triangle pairs. `piece_pair_changes` tracks pairs of connected pieces, so a contact moving along a band can retain the same piece pair even if all triangle pairs change.
+- `source_neighbours` follows outer vertices originally less than 0.01 model units from that inner layer. It reports shortest distances to the inner layer, independent of the body. The same vertices are measured after fitting, including any that moved away.
+
+All counts use geometric triangles before material cutouts. A crossing is a transverse intersection, not a measurement of visibility, penetration depth, or attachment. A detached accessory can reduce the crossing count. Check the spacing and the assembled silhouette as well.
