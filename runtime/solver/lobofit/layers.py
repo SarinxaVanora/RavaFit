@@ -56,7 +56,8 @@ def _terms(outer, stitches, layers, solved, device):
     return result
 
 
-def fit_layers(layers, source, target, *, stitches=None, steps=8000, device='cpu', report=None):
+def fit_layers(layers, source, target, *, stitches=None, steps=8000, device='cpu', report=None,
+               collision_updates=2):
     if not layers or (stitches is not None and len(stitches) != len(layers)):
         raise ValueError("Supply ordered layers with matching connection lists")
     results = []
@@ -64,7 +65,7 @@ def fit_layers(layers, source, target, *, stitches=None, steps=8000, device='cpu
         terms = _terms(layer, stitches[i] if stitches else [], layers, results, device)
         callback = None if report is None else lambda *args, index=i: report(index, *args)
         result = solve(layer, source, target, device=device, steps=steps,
-                       connections=terms, report=callback)
+                       connections=terms, report=callback, collision_updates=collision_updates)
         results.append(result)
         if i + 1 < len(layers):
             target = with_inner_layer(target, layer, result)

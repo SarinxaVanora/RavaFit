@@ -227,6 +227,8 @@ def test_diagnostic_round_trip_retains_original_corners_and_both_stages(tmp_path
     with np.load(output, allow_pickle=False) as data:
         np.testing.assert_array_equal(data["layer_0_source_corners"], f)
         np.testing.assert_array_equal(data["layer_0_source"][data["layer_0_faces"]], v[f])
+    with pytest.raises(ValueError, match="collision query disagree"):
+        audit.audit(dict(spec, collision_query="surface"))
     metrics = audit.audit(spec)["measurements"]
     assert [m["side"] for m in metrics] == ["source", "lifted", "raw", "fitted"]
     assert metrics[0]["gap_p05_p50_p95"][1] == pytest.approx(.01, abs=.001)
@@ -344,3 +346,65 @@ def test_skeleton_selection_does_not_load_a_proxy_glb(monkeypatch):
         ffxiv._inputs(dict(spec, target_rig_glb='second'))
     with pytest.raises(ValueError, match="one target skeleton race"):
         ffxiv._inputs(dict(spec, slots=[dict(target_race_code='0201')]))
+
+
+def test_nearest_surface_finds_inward_point_missed_by_centres():
+    # The wide triangle at z=0 is closest. Its centre is much farther away
+    # than the centre of the small triangle at z=-1.
+    v = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0],
+                  [0, 0, -1], [1, 0, -1], [0, 1, -1]], np.float32)
+    f = np.arange(6).reshape(2, 3)
+    mesh = dict(V=v, F=f, W=np.ones((6, 1)), joint_names=['j_sebo_b'])
+    q = torch.tensor([[.2, .2, -.01]], requires_grad=True)
+    baseline = rig.avatar(points(), [mesh])
+    index, centre, normal, _ = baseline.query_pontential_collision(q)
+    assert index.item() == 1 and ((q - centre) * normal).sum() > .008
+    target = rig.avatar(points(), [mesh], collision_query="surface")
+    index, point, normal, area = target.query_pontential_collision(q)
+    assert index.item() == 0 and not point.requires_grad
+    torch.testing.assert_close(point, torch.tensor([[.2, .2, 0.]]))
+    torch.testing.assert_close(normal, torch.tensor([[0., 0., 1.]]))
+    assert area.item() == 50.
+    signed = ((q - point) * normal).sum()
+    assert signed.item() == pytest.approx(-.01)
+    signed.backward()
+    torch.testing.assert_close(q.grad, normal)
+
+
+def test_surface_queries_follow_added_layer_without_mutating_body():
+    from lobofit.layers import with_inner_layer
+    from types import SimpleNamespace
+    mesh = dict(V=tube(.13)[0], F=tube(.13)[1], W=np.ones((36, 1)), joint_names=['j_sebo_b'])
+    target = rig.avatar(points(), [mesh], collision_query='surface')
+    query = torch.tensor([[.161, 1.30, 0.]])
+    assert target.query_pontential_collision(query)[0].item() < len(mesh['F'])
+    layer = build_layer(*tube(.16), 'all', 1)
+    fitted = SimpleNamespace(fitted=torch.as_tensor(layer.vertices), blending=torch.ones(36, 24)/24)
+    combined = with_inner_layer(target, layer, fitted)
+    assert combined.query_pontential_collision(query)[0].item() >= len(mesh['F'])
+    assert target.query_pontential_collision(query)[0].item() < len(mesh['F'])
+
+
+def test_collision_query_cannot_silently_fall_back():
+    with pytest.raises(ValueError, match='collision query'):
+        rig.avatar(points(), [], collision_query="invalid")
+
+
+def test_surface_query_refreshes_at_configured_intervals(monkeypatch):
+    v, f = tube(.13)
+    mesh = dict(V=v, F=f, W=np.ones((len(v), 1)), joint_names=['j_sebo_b'])
+    target = rig.avatar(points(), [mesh], collision_query="surface")
+    query = target.query_pontential_collision
+    calls = []
+
+    def record(vertices):
+        calls.append(len(vertices))
+        return query(vertices)
+
+    monkeypatch.setattr(target, 'query_pontential_collision', record)
+    layers = [build_layer(*tube(.14), 'all', 1)]
+    fit_layers(layers, body(), target, steps=8, collision_updates=4)
+    assert calls == [len(v)] * 8  # Four coarse and four fine lookups
+    for invalid in (0, -1, 3, 5, True, 2.0):
+        with pytest.raises(ValueError, match="Collision updates"):
+            fit_layers(layers, body(), target, steps=8, collision_updates=invalid)

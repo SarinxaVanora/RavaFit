@@ -83,6 +83,20 @@ Alternatively, send one line to `python -Iu runtime/solver/server.py` from this 
 - New archives record both sets of research frame endpoints. The audit checks these against the supplied skeletons when present. The archive retains input face and corner correspondence for the included triangles. Faces with repeated positions are excluded. Compare `original_index_self_faces` with GLB checks and `self_faces` with the welded solver topology. Crossing counts use transverse triangle intersections. They cannot detect all buried or floating cloth. The gap percentiles measure unsigned nearest distances to the body in model units.
 - The optimizer can return signed blend coefficients for its 24 frames. They are internal geometry parameters. Do not copy them into FFXIV joint weights.
 
+## Testing collision contacts
+
+Two optional fields on the FFXIV spec control the second half of the coarse pass and the entire fine pass. The reference benchmark uses the original settings.
+
+| Spec fields | Target point | Refresh interval at 8,000 steps, coarse / fine |
+| --- | --- | --- |
+| Defaults | Nearest triangle centre | 2,000 / 4,000 |
+| `"collision_query": "surface"` | Closest point on a triangle | 2,000 / 4,000 |
+| `"collision_query": "surface", "collision_updates": 100` | Closest point on a triangle | 40 / 80 |
+
+The default query is `reference`. The surface option uses Open3D to find the closest triangle and point at each refresh. It uses that triangle's geometric normal and area, with the same signed projection and losses as the reference. Both the collision and fit terms use those contacts. The bone rays, optimizer, original clearance and final displacement are unchanged. Between refreshes the optimizer projects onto the cached tangent plane. Neither mode guarantees collision-free triangles.
+
+The update count defaults to two and must divide half the step count exactly. Run each configuration from the same original input with a fresh output path. New archives record these settings. The audit rejects mismatches and assumes reference settings for older archives. It reports inward vertex counts using projected distance below −0.00001 along the nearest face normal. This helps locate potential penetration on an open mesh, where a normal alone cannot establish solid containment. Check triangle crossings, self-intersections and gap percentiles together.
+
 ## UV sampling for a single input mesh
 
 This is a RavaFit preparation step. The [authors’ sampler](https://github.com/MengZephyr/LoBoFit/blob/f7383aab310e5ac8926a4e4a896937413471a419/UV_Rasterization/main.cpp) starts with both meshes and uses triangle coordinates in their shared UV layout. The original research optimizer still consumes its supplied maps for the stock example.

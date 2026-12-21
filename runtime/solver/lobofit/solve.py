@@ -70,12 +70,17 @@ def _check_mesh(v, f):
 
 
 def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=8000,
-          connections=None, report=None):
+          connections=None, report=None, collision_updates=2):
     """One garment layer. Return both pre- and post-displacement positions."""
     if layer.focus not in ("all", "waist", "torso", "torso_waist"):
         raise ValueError("Unknown fit region")
     if type(steps) is not int or steps < 4 or steps % 4:
         raise ValueError("Steps must be a positive multiple of four")
+    # The upstream schedule uses integer division after the bone-ray phase.
+    # Both phases must have a positive integral interval.
+    if (type(collision_updates) is not int or collision_updates < 1
+            or (steps // 2) % collision_updates):
+        raise ValueError("Collision updates must be a positive divisor of half the steps")
     device = torch.device(device)
     can = source if canonical_body is None else canonical_body
     fine = float_numpy_to_tensor(layer.vertices, device)
@@ -107,7 +112,7 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
         callback = None if report is None else lambda i, loss: report(name, i, loss)
         result = optimize_garment_deformer(
             model, adam, blend, start, v, topology, lap, focus, source, target,
-            iterations=steps, iter_update_hits=hits, update_factor=2, if_opt_w=True,
+            iterations=steps, iter_update_hits=hits, update_factor=collision_updates, if_opt_w=True,
             connection=None if connections is None else connections.get(name),
             report=callback)
         if any(not torch.isfinite(x).all() for x in result):

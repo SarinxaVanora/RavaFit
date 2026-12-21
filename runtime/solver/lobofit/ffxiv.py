@@ -25,7 +25,8 @@ def _body(spec, side, points):
         surfaces.append(surface)
     if not surfaces:
         raise ValueError("No catalogue body selected")
-    return avatar(points, surfaces)
+    query = spec.get("collision_query", "reference") if side == "target" else "reference"
+    return avatar(points, surfaces, collision_query=query)
 
 
 def _inputs(spec):
@@ -92,11 +93,14 @@ def run(spec, report=None):
         raise ValueError("Choose a fresh .npz geometry output")
     src, dst, layers, stitches, layout = prepare(spec)
     steps = spec.get('steps', 8000)
+    updates = spec.get("collision_updates", 2)
     results = fit_layers(layers, src, dst, stitches=stitches, steps=steps,
-                         device=spec.get('device', 'cpu'), report=report)
+                         device=spec.get('device', 'cpu'), report=report, collision_updates=updates)
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):
         arrays[side + '_frames'] = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
+    arrays['collision_updates'] = np.array(updates)
+    arrays['collision_query'] = np.asarray(spec.get('collision_query', 'reference'))
     summary = []
     for index, (layer, fit, parts) in enumerate(zip(layers, results, layout)):
         prefix = f'layer_{index}_'
@@ -122,7 +126,8 @@ def run(spec, report=None):
     finally:
         partial.unlink(missing_ok=True)
     return dict(ok=True, solver='lobofit', geometry_only=True, steps_per_level=steps,
-                output_geometry=str(path), layers=summary)
+                output_geometry=str(path), layers=summary, collision_query=str(arrays['collision_query']),
+                collision_updates=updates)
 
 
 def from_spec(filename, report=None):

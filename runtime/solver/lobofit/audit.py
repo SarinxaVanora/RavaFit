@@ -29,6 +29,12 @@ def audit(spec):
     _, source, target = _inputs(spec)
     rows = []
     with np.load(spec["output_geometry"], allow_pickle=False) as data:
+        query = str(data['collision_query']) if 'collision_query' in data else 'reference'
+        updates = int(data['collision_updates']) if 'collision_updates' in data else 2
+        if updates != spec.get('collision_updates', 2):
+            raise ValueError("Output and collision update count disagree")
+        if query != spec.get("collision_query", "reference"):
+            raise ValueError("Output and collision query disagree")
         for side, body in (("source", source), ("target", target)):
             key = side + "_frames"
             frames = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
@@ -47,13 +53,16 @@ def audit(spec):
                 t = v[f]
                 # Measure the gap to the actual avatar, excluding other garment layers.
                 points = torch.as_tensor(v, dtype=torch.float32)
-                closest, _ = body.query_nn(points)
+                closest, normals = body.query_nn(points)
+                signed = ((points - closest) * normals).sum(dim=1).numpy()
                 gap = torch.linalg.vector_norm(points - closest, dim=1).numpy()
                 cross = crossings(t, body_triangles)
                 same, original = _self_faces(t, f, data[key+'source_corners'], data[key+'ranges'])
                 inner = sum(len(crossings(t, other)) for other in previous)
                 previous.append(t)
                 row = dict(side=side, meshes=layer["meshes"], vertices=len(v), triangles=len(f),
+                           inward_vertices=int((signed < -1e-5).sum()),
+                           max_inward_projection=max(0., -float(signed.min())),
                            gap_p05_p50_p95=np.percentile(gap, [5, 50, 95]).tolist(),
                            body_faces=len(np.unique(cross[:, 0])),
                            self_faces=same, original_index_self_faces=original, inner_pairs=inner)
@@ -65,7 +74,8 @@ def audit(spec):
                     row['displaced_vertices'] = int((correction > 0).sum())
                     row['negative_blend_rows'] = int((data[key+'blending'] < 0).any(axis=1).sum())
                 rows.append(row)
-        return dict(steps_per_level=int(data["steps"]), measurements=rows)
+        return dict(steps_per_level=int(data["steps"]), collision_query=query,
+                    collision_updates=updates, measurements=rows)
 
 
 if __name__ == "__main__":

@@ -96,8 +96,14 @@ def reduce_weights(weights, names):
     return out / out.sum(axis=1, keepdims=True)
 
 
-def avatar(points, surfaces):
-    body = BodyMesh()
+def avatar(points, surfaces, *, collision_query="reference"):
+    if collision_query == "surface":
+        from .collision import SurfaceBody
+        body = SurfaceBody()
+    elif collision_query == "reference":
+        body = BodyMesh()
+    else:
+        raise ValueError("Unknown LoBoFit collision query")
     body.Bones = skeleton(points)
     verts, faces, weights = [], [], []
     start = 0
