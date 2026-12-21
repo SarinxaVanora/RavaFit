@@ -29,6 +29,11 @@ def audit(spec):
     _, source, target = _inputs(spec)
     rows = []
     with np.load(spec["output_geometry"], allow_pickle=False) as data:
+        for side, body in (("source", source), ("target", target)):
+            key = side + "_frames"
+            frames = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
+            if key in data and not np.allclose(data[key], frames, atol=1e-7, rtol=0):
+                raise ValueError(f"Output and {side} skeleton disagree")
         for side, body in (("source", source), ("lifted", target),
                            ("raw", target), ("fitted", target)):
             body_triangles = body.vertices[body.faces].astype(float)

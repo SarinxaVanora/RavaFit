@@ -40,12 +40,16 @@ The default example uses body frame 51 and shirt frame 50. Both runs use 8,000 c
 
 ### FFXIV
 
+The optional `target_skeleton` field accepts the IVCS v2.3 PMP or a single matching base SKLB. For example, race `0901` reads `chara/human/c0901/skeleton/base/b0001/skl_c0901b0001.sklb` directly inside the archive. No mod installation, extraction to disk or racial scaling file is needed for this geometry test. The target body already comes from its own catalogue entry. The reader only supports the tested 168-joint IVCS inline-name layout in 0031 SKLB files with HK 2014.2.5 data. An unsupported layout, conflicting race or ambiguous base file raises an error.
+
+For other skeletons use `"target_rig_glb": "target-rest.glb"` in place of `target_skeleton`. The IVCS path composes the parent transforms in root-relative model space before mapping to the same 24 frames as the GLB path. It does not transfer skinning weights or change the live player skeleton.
+
 Use original garment geometry and the original bind pose. Supply the target bind pose separately for a race change. All inputs must use the same coordinate convention and scale. Replace paths and selections in this example with the actual inputs.
 
 ```json
 {
   "source_glb": "source-rest.glb",
-  "target_rig_glb": "target-rest.glb",
+  "target_skeleton": "Illusio Vitae Custom Skeletons V2_3.pmp",
   "race_skeleton_retarget": true,
   "slots": [{
     "slot": "Chest",
@@ -72,11 +76,11 @@ Alternatively, send one line to `python -Iu runtime/solver/server.py` from this 
 ```
 
 - Paths resolve from the process working directory. A new NPZ filename is required for each run. Use the original spec and unchanged inputs for the read-only audit.
-- With a normal conversion spec, `source_rest_glb` takes precedence for garment and source skeleton, and `target_rig_glb` defaults to `source_glb`. An identical rest frame for a requested race retarget is rejected.
+- With a normal conversion spec, `source_rest_glb` takes precedence for garment and source skeleton, and `target_rig_glb` defaults to `source_glb` when no separate skeleton is supplied. An identical rest frame for a requested race retarget is rejected.
 - Specify layers from inside to outside. Choose `torso`, `waist`, `torso_waist` or `all` for each. A later layer may specify `"stitches": [{"inner": 0, "fine": [[3, 4]], "coarse": [[1, 2]]}]`. Each pair uses outer and inner vertex indices in that resolution after preparation. Layer order and connections are explicit.
 - The adapter maps FFXIV bind points and body influences into 24 research frames. It splits the coincident lumbar landmarks, uses the midpoint of the two knee landmarks and extrapolates a head tip. Unknown weighted joints fail. These are input assumptions that require validation on each rig family.
 - The authors supply paired resolutions with UV sampling tables. Most GLBs have only one resolution. The adapter generates a second one using the same UV domains as described below. Setting `coarse_ratio` to 1 requests source density in both passes.
-- The archive retains input face and corner correspondence for the included triangles. Faces with repeated positions are excluded. Compare `original_index_self_faces` with GLB checks and `self_faces` with the welded solver topology. Crossing counts use transverse triangle intersections. They cannot detect all buried or floating cloth. The gap percentiles measure unsigned nearest distances to the body in model units.
+- New archives record both sets of research frame endpoints. The audit checks these against the supplied skeletons when present. The archive retains input face and corner correspondence for the included triangles. Faces with repeated positions are excluded. Compare `original_index_self_faces` with GLB checks and `self_faces` with the welded solver topology. Crossing counts use transverse triangle intersections. They cannot detect all buried or floating cloth. The gap percentiles measure unsigned nearest distances to the body in model units.
 - The optimizer can return signed blend coefficients for its 24 frames. They are internal geometry parameters. Do not copy them into FFXIV joint weights.
 
 ## UV sampling for a single input mesh

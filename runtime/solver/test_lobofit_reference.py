@@ -257,3 +257,90 @@ def test_unsafe_reduction_keeps_island_at_full_resolution(monkeypatch):
     np.testing.assert_array_equal(layer.coarse_faces, f)
     original = torch.as_tensor(v)
     torch.testing.assert_close(layer.up(layer.down(original)), original, rtol=0, atol=0)
+
+
+def _test_sklb():
+    """Synthetic HK tagfile segment with a translated root and rotated parent."""
+    import struct
+    data = bytearray(32)
+    data[:8] = b'blks0031'
+    struct.pack_into('<I', data, 12, 32)
+    struct.pack_into('<I', data, 20, 901)
+    data += bytes.fromhex('1e0db0cacefa11d0020a1c') + b'hk_2014.2.5-r1'
+    data += b'\xd0\x02\x08\x03\x00\x02' + bytes(164) + b'\x80\x01'
+    data += b'\xd0\x02\x01'
+    names = [b'n_root'] + [f'test_{i}'.encode() for i in range(1, 168)]
+    for name in names:
+        data += bytes([len(name)*2]) + name
+    pose = np.zeros((168, 12), dtype='<f4')
+    pose[:, 3] = pose[:, 7] = 1
+    pose[:, 8:11] = 1
+    pose[0, :3] = [2, 4, 7]
+    pose[1, 6:8] = np.sqrt(.5)
+    pose[1, 1] = pose[2, 0] = 1
+    pose[64, 2] = 3
+    data += b'\xd0\x02' + pose.tobytes()
+    return data
+
+
+def test_sklb_composes_root_relative_reference_pose(tmp_path):
+    from lobofit.sklb import landmarks_from_skeleton
+    path = tmp_path / 'test.sklb'
+    path.write_bytes(_test_sklb())
+    result = landmarks_from_skeleton(path, '0901')
+    assert len(result) == 168
+    np.testing.assert_allclose(result['test_2'], [0, 2, 0], atol=1e-7)
+    np.testing.assert_allclose(result['test_167'], [0, 0, 3])
+    with pytest.raises(ValueError, match='race'):
+        landmarks_from_skeleton(path, '0201')
+
+
+def test_ivcs_pack_requires_a_unique_matching_base(tmp_path):
+    from zipfile import ZipFile
+    from lobofit.sklb import landmarks_from_skeleton
+    path = tmp_path / 'pack.pmp'
+    base = 'chara/human/c0901/skeleton/base/b0001/skl_c0901b0001.sklb'
+    with ZipFile(path, 'w') as z:
+        z.writestr('rig/' + base, _test_sklb())
+        z.writestr('other.sklb', b'ignored')
+    assert len(landmarks_from_skeleton(path, '0901')) == 168
+    with pytest.raises(ValueError, match='one base'):
+        landmarks_from_skeleton(path, '0201')
+    with ZipFile(path, 'a') as z:
+        z.writestr('second/' + base, _test_sklb())
+    with pytest.raises(ValueError, match='one base'):
+        landmarks_from_skeleton(path, '0901')
+
+
+def test_ivcs_rejects_bad_pose_and_parent(tmp_path):
+    from lobofit.sklb import landmarks_from_skeleton
+    path = tmp_path / 'test.sklb'
+    data = _test_sklb()
+    path.write_bytes(data[:-1])
+    with pytest.raises(ValueError, match='Truncated'):
+        landmarks_from_skeleton(path, '0901')
+    data[-48:-44] = np.array([np.nan], dtype='<f4').tobytes()
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match='reference transforms'):
+        landmarks_from_skeleton(path, '0901')
+    data[data.index(b'\xd0\x02\x08\x03') + 4] = 2
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match='parent index'):
+        landmarks_from_skeleton(path, '0901')
+
+
+def test_skeleton_selection_does_not_load_a_proxy_glb(monkeypatch):
+    from lobofit import sklb
+    spec = dict(source_rest_glb="original", source_glb="proxy", target_skeleton="skeleton.pmp",
+                target_race_code="0901", slots=[{}])
+    opened = []
+    monkeypatch.setattr(ffxiv, "ProductionGLB", lambda p: opened.append(p) or p)
+    monkeypatch.setattr(ffxiv, "landmarks", lambda rig: rig)
+    monkeypatch.setattr(sklb, "landmarks_from_skeleton", lambda path, race: (path, race))
+    monkeypatch.setattr(ffxiv, "_body", lambda spec, side, points: points)
+    assert ffxiv._inputs(spec) == ("original", "original", ("skeleton.pmp", "0901"))
+    assert opened == ["original"]
+    with pytest.raises(ValueError, match="one target rig"):
+        ffxiv._inputs(dict(spec, target_rig_glb='second'))
+    with pytest.raises(ValueError, match="one target skeleton race"):
+        ffxiv._inputs(dict(spec, slots=[dict(target_race_code='0201')]))

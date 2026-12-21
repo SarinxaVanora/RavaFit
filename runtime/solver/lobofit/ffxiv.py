@@ -14,7 +14,7 @@ from .rig import avatar, landmarks
 from .reference.bone_projection import KeyBonesNames
 
 
-def _body(spec, side, rig):
+def _body(spec, side, points):
     surfaces = []
     for row in spec['slots']:
         selection = row[side]
@@ -25,15 +25,28 @@ def _body(spec, side, rig):
         surfaces.append(surface)
     if not surfaces:
         raise ValueError("No catalogue body selected")
-    return avatar(landmarks(rig), surfaces)
+    return avatar(points, surfaces)
 
 
 def _inputs(spec):
     path = spec['source_glb']
     rest = spec.get('source_rest_glb') or path
     source = ProductionGLB(rest)
-    target = ProductionGLB(spec.get('target_rig_glb') or path)
-    src = _body(spec, 'source', source)
+    if 'target_skeleton' in spec and spec['target_skeleton'] is not None:
+        if not spec['target_skeleton']:
+            raise ValueError("Empty target skeleton path")
+        from .sklb import landmarks_from_skeleton
+        if spec.get('target_rig_glb'):
+            raise ValueError("Choose only one target rig")
+        codes = {row.get('target_race_code', spec.get('target_race_code')) for row in spec['slots']}
+        if spec.get('target_race_code') is not None:
+            codes.add(spec['target_race_code'])
+        if len(codes) != 1:
+            raise ValueError("Expected one target skeleton race")
+        target = landmarks_from_skeleton(spec['target_skeleton'], codes.pop())
+    else:
+        target = landmarks(ProductionGLB(spec.get('target_rig_glb') or path))
+    src = _body(spec, 'source', landmarks(source))
     dst = _body(spec, 'target', target)
     if spec.get('race_skeleton_retarget') and np.allclose(src.Bones.headArray, dst.Bones.headArray):
         raise ValueError("Race retarget requested with identical rest frames")
@@ -82,6 +95,8 @@ def run(spec, report=None):
     results = fit_layers(layers, src, dst, stitches=stitches, steps=steps,
                          device=spec.get('device', 'cpu'), report=report)
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
+    for side, body in (('source', src), ('target', dst)):
+        arrays[side + '_frames'] = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
     summary = []
     for index, (layer, fit, parts) in enumerate(zip(layers, results, layout)):
         prefix = f'layer_{index}_'
