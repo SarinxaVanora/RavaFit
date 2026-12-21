@@ -1,0 +1,177 @@
+"""No game assets or external downloads needed. Install the reference extras first."""
+
+import numpy as np
+import pytest
+
+pytest.importorskip("open3d")
+torch = pytest.importorskip("torch")
+from lobofit import ffxiv, rig
+from lobofit.geometry import indexed_surface, build_layer
+from lobofit.layers import Stitch, fit_layers
+from lobofit.solve import Sampling, connection_term
+
+
+def points():
+    p = dict(j_kosi=(0, 1, 0), j_sebo_a=(0, 1, 0), j_sebo_b=(0, 1.2, 0),
+             j_sebo_c=(0, 1.4, 0), j_kubi=(0, 1.6, 0), j_kao=(0, 1.7, 0))
+    for letter, sign in (('l', 1), ('r', -1)):
+        for name, x, y, z in [('sako', .05, 1.46, 0), ('ude_a', .14, 1.45, 0),
+                              ('ude_b', .36, 1.2, 0), ('te', .5, 1, 0),
+                              ('naka_a', .55, .96, 0), ('asi_a', .1, .9, 0),
+                              ('asi_b', .1, .55, 0), ('asi_c', .1, .47, 0),
+                              ('asi_d', .1, .08, 0), ('asi_e', .1, 0, .12)]:
+            p[f'j_{name}_{letter}'] = (sign*x, y, z)
+    return {k: np.array(v, dtype=float) for k, v in p.items()}
+
+
+def tube(radius):
+    angle = np.arange(12) * np.pi / 6
+    v = np.array([[radius*np.cos(t), y, radius*np.sin(t)]
+                  for y in (1.21, 1.30, 1.39) for t in angle], np.float32)
+    i = np.arange(24)
+    j = i // 12 * 12 + (i + 1) % 12
+    return v, np.vstack([np.stack([i, i+12, j], 1), np.stack([i+12, j+12, j], 1)])
+
+
+def body():
+    v, f = tube(.13)
+    return rig.avatar(points(), [dict(V=v, F=f, W=np.ones((len(v), 1)), joint_names=['j_sebo_b'])])
+
+
+def test_complete_local_frame_round_trip():
+    b = body()
+    v = torch.as_tensor(tube(.14)[0])
+    _, coords = b.verts_project_to_abk(v)
+    w = torch.full((len(v), 24), 1 / 24)
+    assert coords.shape == (len(v), 24, 3)
+    torch.testing.assert_close(b.abk_project_to_verts(coords, w), v, atol=5e-7, rtol=0)
+
+
+def test_ambiguous_rest_pose_fails_closed():
+    p = points()
+    p['j_kao'] = p['j_kubi']
+    with pytest.raises(ValueError, match="coincident"):
+        rig.skeleton(p)
+
+
+def test_reduce_weights_preserves_side_and_rejects_unknown_influence():
+    out = rig.reduce_weights(np.array([[.25, .5, .25, 0]]),
+                             ['j_te_r', 'j_te_l', 'j_oya_a_r', 'unknown'])
+    assert out[0, rig.BonesID_dict['RightHand']] == .5
+    assert out[0, rig.BonesID_dict['LeftHand']] == .5
+    with pytest.raises(ValueError, match="Unmapped"):
+        rig.reduce_weights(np.ones((1, 1)), ['unknown'])
+
+
+def test_invalid_sampling_indices_do_not_wrap():
+    sample = Sampling(np.array([[0, -1, 1]]), np.array([[.5, .5, 0]]))
+    with pytest.raises(ValueError, match="sampling"):
+        sample(torch.eye(3))
+
+
+def test_split_uv_edges_and_disconnected_fans():
+    v = np.array([[0,0,0], [1,0,0], [0,1,0], [1,0,0], [0,0,0], [1,-1,0],
+                  [2,0,0], [2,2,0]])
+    f = np.array([[0,1,2], [3,4,5], [0,6,7], [0,0,1]])
+    points_, faces, ids = indexed_surface(v, f)
+    assert len(points_) == 7
+    np.testing.assert_array_equal(ids, [0,1,2])
+    np.testing.assert_array_equal(points_[faces], v[f[ids]])
+
+
+def test_nearby_pieces_never_sample_each_other():
+    v, f = tube(.14)
+    layer = build_layer(np.vstack([v, v+1.e-5]), np.vstack([f, f+len(v)]), 'all', .5)
+    values = torch.cat([torch.zeros(len(v), 1), torch.ones(len(v), 1)])
+    torch.testing.assert_close(layer.up(layer.down(values)), values)
+
+
+def test_connection_loss_is_distance_preserving_and_one_sided():
+    v = torch.tensor([[2., 0., 0.]])
+    inside = torch.zeros_like(v, requires_grad=True)
+    energy = connection_term(v, inside, inside, [0], [0])
+    assert energy(-v).item() == 0
+    test = (v * 2).requires_grad_()
+    assert energy(test).item() == 4
+    energy(test).backward()
+    assert test.grad[0, 0] == 4
+    assert inside.grad is None
+
+
+def test_two_levels_and_two_stitched_layers_execute_on_cpu():
+    layers = [build_layer(*tube(r), 'all', 1) for r in (.14, .15)]
+    pairs = np.array([[0,0], [3,3]])
+    target = body()
+    history = []
+    result = fit_layers(layers, body(), target, steps=4,
+                        stitches=[[], [Stitch(0, pairs, pairs)]],
+                        report=lambda *args: history.append(args[:3]))
+    assert history == [(l, stage, i) for l in (0,1) for stage in ('coarse','fine') for i in (0,3)]
+    assert len(target.vertices) == 36 and target.mesh_h is not None
+    for layer, outcome in zip(layers, result):
+        np.testing.assert_allclose(outcome.initial, layer.vertices, rtol=0, atol=5e-7)
+        assert torch.isfinite(outcome.fitted).all()
+        assert outcome.blending.shape == (36, 24)
+
+
+def test_invalid_connections_cannot_refer_to_later_layer():
+    pairs = np.array([[0,0]])
+    with pytest.raises(ValueError, match="previously"):
+        fit_layers([build_layer(*tube(.14), 'all', 1)], body(), body(),
+                   stitches=[[Stitch(0, pairs, pairs)]], steps=4)
+
+
+def test_host_method_never_calls_legacy_solver(monkeypatch):
+    import server_core
+    monkeypatch.setattr(server_core, "_load_production_module", lambda: pytest.fail("B14 loaded"))
+    monkeypatch.setattr(ffxiv, "from_spec", lambda f: f)
+    assert server_core.METHODS["lobofit_geometry"]({"spec":"test"}) == 'test'
+
+
+def test_output_is_separate_and_not_overwritten(tmp_path):
+    for path in [tmp_path / 'real.glb', tmp_path / 'existing.npz']:
+        path.write_bytes(b'unmodified')
+        with pytest.raises(ValueError, match="fresh"):
+            ffxiv.run({"output_geometry":str(path)})
+        assert path.read_bytes() == b'unmodified'
+
+
+def test_distinct_meshes_with_matching_local_indices_are_not_adjacent(monkeypatch):
+    from lobofit import audit
+    monkeypatch.setattr(audit, "crossings", lambda *args: np.array([[0, 1], [1, 0]]))
+    f = np.arange(6).reshape(2, 3)
+    corners = f % 3
+    assert audit._self_faces(None, f, corners, np.array([[0, 3], [3, 6]])) == (2, 2)
+    assert audit._self_faces(None, f, corners, np.array([[0, 6]])) == (2, 0)
+
+
+def test_diagnostic_round_trip_retains_original_corners_and_both_stages(tmp_path, monkeypatch):
+    import json
+    from lobofit import audit
+    v, f = tube(.14)
+
+    class Garment:
+        def mesh_names(self):
+            return ["fabric"]
+
+        def data(self, name):
+            return dict(V=v, F=f)
+
+    monkeypatch.setattr(ffxiv, "_inputs", lambda spec: (Garment(), body(), body()))
+    monkeypatch.setattr(audit, "_inputs", ffxiv._inputs)
+    output = tmp_path / "test.npz"
+    spec = dict(output_geometry=str(output), steps=4,
+                lobofit_layers=[dict(meshes=["fabric"], focus="all", coarse_ratio=1)])
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(spec))
+    assert ffxiv.from_spec(path)["geometry_only"]
+    with np.load(output, allow_pickle=False) as data:
+        np.testing.assert_array_equal(data["layer_0_source_corners"], f)
+        np.testing.assert_array_equal(data["layer_0_source"][data["layer_0_faces"]], v[f])
+    metrics = audit.audit(spec)["measurements"]
+    assert [m["side"] for m in metrics] == ["source", "lifted", "raw", "fitted"]
+    assert metrics[0]["gap_p05_p50_p95"][1] == pytest.approx(.01, abs=.001)
+    assert metrics[0]["body_faces"] == metrics[0]["original_index_self_faces"] == 0
+    spec["lobofit_layers"][0]["meshes"] = ["other"]
+    with pytest.raises(ValueError, match="disagree"):
+        audit.audit(spec)

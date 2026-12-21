@@ -624,6 +624,12 @@ def _replace_piercings(payload):
     from customise_mod import replace_piercings_glb
     return replace_piercings_glb(Path(payload["source_glb"]).resolve(), Path(payload["donor_glb"]).resolve(), Path(payload["output_glb"]).resolve())
 
+def _lobofit_geometry(payload):
+    # This is a separate method so diagnostics never enter the game import path.
+    from lobofit.ffxiv import from_spec
+    return from_spec(payload["spec"])
+
+
 def _convert(payload):
     production = _load_production_module()
     spec_path = Path(payload["spec"]).resolve()
@@ -650,6 +656,10 @@ METHODS = {
     "extract_piercings": _extract_piercings,
     "replace_piercings": _replace_piercings,
 }
+
+# The released flat SolverHost bundle does not ship the research package.
+if (Path(__file__).parent / "lobofit" / "ffxiv.py").is_file():
+    METHODS["lobofit_geometry"] = _lobofit_geometry
 
 
 def main():
