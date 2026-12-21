@@ -1,0 +1,139 @@
+# Adapted from MengZephyr/LoBoFit f7383aab, BSD-3-Clause (see LICENSE).
+import torch
+from .GarmentDeformer import GarmentDeformer
+from .mesh_Geo import LaplacianOperator, MeshTopology
+from .object_Handle import BodyMesh, GarmentMesh
+from .data_IO import float_numpy_to_tensor, int_numpy_to_tensor, float_tensor_to_numpy
+from .mesh_utils import compute_mesh_areas, compute_face_normals
+from .Loss_def import compute_feats_loss, compute_loss_collision
+
+W_SCALE = 0.1
+
+
+def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
+                              new_inv: torch.Tensor, src_verts: torch.Tensor,
+                              mesh_topo: MeshTopology, lap_opt: LaplacianOperator, fit_parts: torch.Tensor,
+                              src_body: BodyMesh, tar_body: BodyMesh,
+                              iterations: int, iter_update_hits: int, update_factor: int=3, if_opt_w:bool=True,
+                              *, connection=None, report=None):
+    device = src_verts.device
+
+    if iter_update_hits > iterations or iter_update_hits < 0:
+        iter_update_hits = 0
+
+    valid_abk_ids, hit_body_verts, hit_body_norms, hit_body_faces, hit_face_wei = None, None, None, None, None
+    if iter_update_hits > 0:
+        valid_abk_ids, hit_body_verts, hit_body_norms, hit_body_faces, hit_face_wei = \
+            tar_body.bone_related_search_nearest_body_verts(query_verts=new_inv,
+                                                            query_lbs_weights=ini_lbs,
+                                                            body_lbs_weight=tar_body.LBS_weight,
+                                                            norm_opposit_thr=0.1, lbs_wei_align_thr=0.1,
+                                                            if_area_weight=True)
+        valid_abk_ids = int_numpy_to_tensor(valid_abk_ids, device)
+
+    tar_frame_garments = GarmentMesh(body_info=tar_body)
+
+    gt_adj_cos, adj_wei, num_c = tar_frame_garments.compute_curve_adj_cos(verts=src_verts,
+                                                                          graph_top=mesh_topo,
+                                                                          if_need_wei=True)
+    gt_bend_angle, bend_wei = tar_frame_garments.compute_dihedral_angle(verts=src_verts,
+                                                                        graph_top=mesh_topo,
+                                                                        if_need_wei=True)
+
+    gt_delta = tar_frame_garments.compute_norm_laplacian_delta(verts=src_verts,
+                                                               lap_opt=lap_opt, if_norm=True)
+
+    gt_normals = compute_face_normals(src_verts, mesh_topo.faces)
+    gt_area = compute_mesh_areas(src_verts, mesh_topo.faces)
+    gt_area_w = gt_area / gt_area.sum().clamp_min(1e-8)
+
+    gt_body_fit_sdf = \
+        src_body.compute_verts_sign_distance(
+            float_tensor_to_numpy(src_verts[fit_parts, :]))
+    gt_body_fit_sdf = float_numpy_to_tensor(gt_body_fit_sdf, device)
+    sel = torch.where(gt_body_fit_sdf < 0.02)[0]
+    gt_sdf_focus = gt_body_fit_sdf[sel]
+    fit_focus = fit_parts[sel]
+
+    if iter_update_hits > 0:
+        bnn_m = torch.isin(valid_abk_ids, fit_focus)
+        bnn_fit_focus = torch.nonzero(bnn_m, as_tuple=False).squeeze(1).to(torch.int32)
+        bnn_rm = torch.isin(fit_focus, valid_abk_ids)
+        gt_fit_id = torch.nonzero(bnn_rm, as_tuple=False).squeeze(1).to(torch.int32)
+        gt_bnn_sdf_focus = gt_sdf_focus[gt_fit_id]
+    else:
+        bnn_fit_focus = None
+        gt_bnn_sdf_focus = None
+
+    dhits_fidx, dhits_pnts, dhits_norms, dhits_weights = None, None, None, None
+    dhits_update = False
+    garment_faces = mesh_topo.faces
+
+    num_cc = (iterations - iter_update_hits) // update_factor
+    for itt in range(iterations):
+        if itt >= iter_update_hits:
+            if (itt - iter_update_hits) % num_cc == 0:
+                dhits_update = False
+
+        DeformerOpt.zero_grad()
+        new_inv = GDeformer(if_opt_w=if_opt_w)
+
+        # similarity constraints
+        loss_bend = GDeformer.bend_metric(new_inv, mesh_topo, gt_bend_angle, bend_wei)
+        loss_laplacian = GDeformer.laplacian_metric(new_inv, lap_opt, gt_delta)
+        loss_curve = GDeformer.curve_metric(new_inv, mesh_topo, gt_adj_cos, adj_wei)
+        loss_normal = GDeformer.normal_metric(new_inv, mesh_topo, gt_normals, gt_area_w)
+        #loss_selfnn = GDeformer.selfnn_metric(new_inv, mesh_topo, selfnn_f0, selfnn_f1, thred=0.001)
+        #loss_tpe = GDeformer.tangent_point_energy(new_inv, mesh_topo)
+
+        # regularization
+        loss_k = GDeformer.reg_k()
+        loss_w = GDeformer.reg_w()
+
+        # collision penalty
+        if itt < iter_update_hits:
+            loss_collision, sdf = compute_loss_collision(base_verts=hit_body_verts, base_norms=hit_body_norms,
+                                                         verts=new_inv[valid_abk_ids, :], d_thre=0.008, wei=hit_face_wei)
+            fit_sdf = sdf[bnn_fit_focus]
+            loss_fitness = compute_feats_loss(fit_sdf, gt_bnn_sdf_focus, hit_face_wei[bnn_fit_focus])
+        else:
+            if dhits_update is not True:
+                dhits_fidx, dhits_pnts, dhits_norms, dhits_weights = tar_body.query_pontential_collision(new_inv)
+                dhits_update = True
+            loss_collision, sdf = compute_loss_collision(base_verts=dhits_pnts,
+                                                         base_norms=dhits_norms,
+                                                         verts=new_inv,
+                                                         d_thre=0.008, wei=dhits_weights)
+            fit_sdf = sdf[fit_focus]
+            loss_fitness = compute_feats_loss(fit_sdf, gt_sdf_focus, dhits_weights[fit_focus])
+
+        loss = 10 * loss_collision + 1e2 * loss_fitness + \
+               1. * loss_bend + 1 * loss_curve + 0.5 * loss_laplacian + \
+               1 * loss_k + 1e-2 * loss_w
+
+        if connection is not None:
+            loss = loss + 100.0 * connection(new_inv)
+        if report is not None and (itt % 500 == 0 or itt == iterations - 1):
+            report(itt, loss.detach().item())
+        loss.backward()
+        DeformerOpt.step()
+
+    new_inv = GDeformer(if_opt_w=if_opt_w).detach()
+    new_abk = GDeformer.get_new_abk().detach()
+    new_w = GDeformer.get_new_w(if_opt_w=if_opt_w).detach()
+
+    '''resolve intersection with displacement'''
+    dhits_pnts, dhits_norms = tar_body.query_nn(new_inv)
+    diff = new_inv - dhits_pnts
+    dist = (diff * diff).sum(dim=-1)
+    dist = torch.sqrt(dist)
+    dist = torch.relu(0.008 - dist)
+    sel_id = torch.where(dist>0)[0]
+    proj = diff * dhits_norms
+    sdf = proj.sum(dim=-1)  # [N]
+    cc = torch.relu(0.003 - sdf)
+    displace = dhits_norms * cc.unsqueeze(dim=-1)
+    rcc_inv = new_inv.detach().clone()
+    rcc_inv[sel_id, :] = rcc_inv[sel_id, :] + displace[sel_id, :]
+
+    return rcc_inv, new_inv, new_abk, new_w
