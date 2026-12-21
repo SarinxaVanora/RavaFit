@@ -175,3 +175,26 @@ def test_diagnostic_round_trip_retains_original_corners_and_both_stages(tmp_path
     spec["lobofit_layers"][0]["meshes"] = ["other"]
     with pytest.raises(ValueError, match="disagree"):
         audit.audit(spec)
+
+
+def test_reduction_rejects_inverted_faces_and_new_crossings():
+    from lobofit.geometry import _preserves_surface
+    f = np.arange(6).reshape(2, 3)
+    v = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0],
+                  [3, .5, -1], [3, .5, 1], [3, 1, 1]], dtype=float)
+    assert _preserves_surface(v, f, v)
+    assert not _preserves_surface(v, f, v[[1, 0, 2, 3, 4, 5]])
+    crossed = v.copy()
+    crossed[3:, 0] -= 2.5
+    assert not _preserves_surface(v, f, crossed)
+    assert _preserves_surface(crossed, f, crossed)
+
+
+def test_unsafe_reduction_keeps_island_at_full_resolution(monkeypatch):
+    from lobofit import geometry
+    v, f = tube(.14)
+    monkeypatch.setattr(geometry, "_preserves_surface", lambda *args: False)
+    layer = build_layer(v, f, "all", .5)
+    np.testing.assert_array_equal(layer.coarse_faces, f)
+    original = torch.as_tensor(v)
+    torch.testing.assert_close(layer.up(layer.down(original)), original, rtol=0, atol=0)

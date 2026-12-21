@@ -3,9 +3,11 @@ from collections import defaultdict
 
 import numpy as np
 import open3d as o3d
+import torch
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from final_geometry_review import _nonadjacent
 from .solve import Layer, Sampling
 
 
@@ -69,6 +71,22 @@ def _identity(n):
     return np.repeat(np.arange(n)[:, None], 3, axis=1), np.tile([1., 0., 0.], (n, 1))
 
 
+def _preserves_surface(v, f, remapped):
+    # Sampling alone must not reverse any fine face or create intersections.
+    def normals(points):
+        a, b, c = points[f].astype(float).transpose(1, 0, 2)
+        return np.cross(b - a, c - a)
+
+    if (not np.isfinite(remapped).all()
+            or ((normals(v) * normals(remapped)).sum(axis=1) <= 0).any()):
+        return False
+    pairs = _nonadjacent(remapped.astype(float), f)
+    if not len(pairs):
+        return True
+    existing = _nonadjacent(v.astype(float), f)
+    return set(map(tuple, pairs)).issubset(map(tuple, existing))
+
+
 def _proxy(v, f, ratio):
     count = int(len(f) * ratio)
     if count >= 8 and count < len(f):
@@ -79,8 +97,13 @@ def _proxy(v, f, ratio):
         if (len(pf) >= 4 and proxy.is_vertex_manifold() and proxy.is_edge_manifold()
                 and proxy.euler_poincare_characteristic() == mesh.euler_poincare_characteristic()
                 and len(np.unique(proxy.cluster_connected_triangles()[0])) == 1):
-            return pf.copy(), _sample(v, f, pv), _sample(pv, pf, v)
-    # A small island can have no valid lower resolution. Retain it in both levels.
+            down = _sample(v, f, pv)
+            up = _sample(pv, pf, v)
+            coarse = Sampling(*down)(torch.as_tensor(v, dtype=torch.float32))
+            lifted = Sampling(*up)(coarse).numpy()
+            if _preserves_surface(v, f, lifted):
+                return pf.copy(), down, up
+    # Small islands and unsafe reductions keep their input topology at both levels.
     return f, _identity(len(v)), _identity(len(v))
 
 
