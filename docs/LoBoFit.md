@@ -145,3 +145,34 @@ Run `python -m lobofit.audit spec.json` on the saved geometry. The audit compare
 - `source_neighbours` follows outer vertices originally less than 0.01 model units from that inner layer. It reports shortest distances to the inner layer, independent of the body. The same vertices are measured after fitting, including any that moved away.
 
 All counts use geometric triangles before material cutouts. A crossing is a transverse intersection, not a measurement of visibility, penetration depth, or attachment. A detached accessory can reduce the crossing count. Check the spacing and the assembled silhouette as well.
+
+## Experimental shared assembly
+
+For a layered diagnostic, add this top-level option to the existing input specification.
+
+```json
+"assembly": {"guides": 2}
+```
+
+This is an FFXIV experiment outside the published algorithm. Omitting the option keeps the ordinary per-layer solve. The guide count selects a prefix of the ordered layers. Choose guides that span the garment. A flat or reflected guide arrangement cannot determine the required positive 3D transform.
+
+The test uses the original YAB Medium chest in this order.
+
+| Layer | Original mesh | Role with two guides |
+| --- | --- | --- |
+| Bra | 4.0 | Guide, torso focus, source gap clearance |
+| Fishnet | 3.0 | Guide, torso focus |
+| Tank | 1.0 | Carried with the assembly |
+| Hardware | 2.0 to 2.4 | Carried with the assembly |
+
+Only the guides pass through the two LoBoFit optimizer levels. A guide's individual clearance affects the next guide's collision surface. The assembly uses raw fine guide coordinates as landmarks. It fits an area-weighted affine map, then moves all pieces through the same quadratic B-spline field. A spacing pass and contact passes use all layers. Mesh connectivity, vertex order and the original surface remain available for comparison. The grid spacings and iteration limits are experimental constants in game model units. There is no general non-intersection guarantee.
+
+The NPZ retains each guide's individual output, raw and lifted coordinates and signed blending coefficients. Carried layers have source and fitted positions only, with no invented optimizer stages or skin weights. They cannot request individual clearance or stitches. The audit marks each layer as a guide or carried and measures all layers at source and final resolution.
+
+By default the assembly sees all target triangles. To test the effect of a particular surface, add an explicit list of exact target material names inside the assembly option. For example, the HRBody 3 Medium skin-only comparison used this setting.
+
+```json
+"assembly": {"guides": 2, "materials": ["/mt_c0901b0001_b.mtrl"]}
+```
+
+This selection only affects the shared displacement. It does not remove body geometry or filter the guide solves. The audit always measures against the complete target and reports crossing faces against the selected and excluded materials separately. One garment face can cross both. Never treat a clean subset check as a clean fit against the full target.

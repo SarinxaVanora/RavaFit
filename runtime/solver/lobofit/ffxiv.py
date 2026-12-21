@@ -27,7 +27,32 @@ def _body(spec, side, points):
     if not surfaces:
         raise ValueError("No catalogue body selected")
     query = spec.get("collision_query", "reference") if side == "target" else "reference"
-    return avatar(points, surfaces, collision_query=query)
+    body = avatar(points, surfaces, collision_query=query)
+    if side == 'target' and 'assembly' in spec:
+        body.face_materials = np.asarray([m['material'] for surface in surfaces
+                                          for m in surface.get('mesh_records', ())
+                                          for _ in range(m['face_count'])])
+    return body
+
+
+def assembly_options(spec, target):
+    """Select a contact view for the experiment only. Never edit body geometry."""
+    if 'assembly' not in spec:
+        return None, None
+    config = spec['assembly']
+    if not isinstance(config, dict) or config.keys() - {'guides', 'materials'}:
+        raise ValueError("Expected assembly guides and optional material names")
+    guides = config.get('guides')
+    if type(guides) is not int or not 1 <= guides <= len(spec['lobofit_layers']):
+        raise ValueError("Invalid number of assembly guides")
+    if 'materials' not in config:
+        return guides, None
+    names = config['materials']
+    if (not isinstance(names, list) or not names or any(not isinstance(n, str) or not n for n in names)
+            or len(target.face_materials) != len(target.faces)
+            or not set(names).issubset(target.face_materials)):
+        raise ValueError("Unknown or missing assembly contact material")
+    return guides, np.isin(target.face_materials, names)
 
 
 def _inputs(spec):
@@ -95,7 +120,10 @@ def run(spec, report=None):
     src, dst, layers, stitches, layout = prepare(spec)
     steps = spec.get('steps', 8000)
     updates = spec.get("collision_updates", 2)
-    results = fit_layers(layers, src, dst, stitches=stitches, steps=steps,
+    guides, mask = assembly_options(spec, dst)
+    if guides and (any(stitches[guides:]) or any(layer.clearance != 'reference' for layer in layers[guides:])):
+        raise ValueError("Carried layers cannot request stitches or individual clearance")
+    results = fit_layers(layers[:guides], src, dst, stitches=stitches[:guides], steps=steps,
                          device=spec.get('device', 'cpu'), report=report, collision_updates=updates)
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):
@@ -103,10 +131,22 @@ def run(spec, report=None):
     arrays['collision_updates'] = np.array(updates)
     arrays['collision_query'] = np.asarray(spec.get('collision_query', 'reference'))
     summary = []
-    for index, (layer, fit, parts) in enumerate(zip(layers, results, layout)):
+    if guides:
+        from .assembly import assemble
+        arrays['assembly'] = np.asarray(json.dumps(spec['assembly'], sort_keys=True))
+        target_faces = dst.faces if mask is None else dst.faces[mask]
+        assembled = assemble([layer.vertices for layer in layers], [layer.faces for layer in layers],
+                             [fit.raw.cpu().numpy() for fit in results],
+                             src.vertices[src.faces], dst.vertices[target_faces])
+    for index, (layer, parts) in enumerate(zip(layers, layout)):
         prefix = f'layer_{index}_'
-        for field in ('initial', 'coarse', 'lifted', 'raw', 'fitted', 'blending'):
-            arrays[prefix + field] = getattr(fit, field).cpu().numpy()
+        if index < len(results):
+            for field in ('initial', 'coarse', 'lifted', 'raw', 'fitted', 'blending'):
+                arrays[prefix + field] = getattr(results[index], field).cpu().numpy()
+            if guides:
+                arrays[prefix + 'individual'] = arrays[prefix + 'fitted']
+        if guides:
+            arrays[prefix + 'fitted'] = assembled[index]
         arrays[prefix + 'clearance'] = np.asarray(layer.clearance)
         arrays[prefix + 'source'] = layer.vertices
         arrays[prefix + 'faces'] = layer.faces
@@ -116,7 +156,8 @@ def run(spec, report=None):
         arrays[prefix + 'source_faces'] = np.concatenate([part[1] for part in parts])
         arrays[prefix + 'source_corners'] = np.vstack([part[2] for part in parts])
         summary.append({'meshes': arrays[prefix + 'meshes'].tolist(), 'clearance': layer.clearance,
-                        'coarse': len(fit.initial), 'fine': len(fit.fitted)})
+                        'coarse': len(results[index].initial) if index < len(results) else None,
+                        'fine': len(layer.vertices)})
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         partial = Path(temp.name)

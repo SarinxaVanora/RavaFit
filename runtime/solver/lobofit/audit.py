@@ -9,7 +9,7 @@ from scipy.spatial import cKDTree
 
 from surface_distance import closest_surface, crossings
 from .geometry import _components
-from .ffxiv import _inputs
+from .ffxiv import _inputs, assembly_options
 from .reference.bone_projection import KeyBonesNames
 
 
@@ -91,6 +91,9 @@ def audit(spec):
     source_body_faces, source_contacts, support, pieces = {}, {}, {}, {}
     tree = cKDTree(source.vertices)
     with np.load(spec["output_geometry"], allow_pickle=False) as data:
+        guides, mask = assembly_options(spec, target)
+        if ('assembly' in data) != bool(guides) or (guides and json.loads(str(data['assembly'])) != spec['assembly']):
+            raise ValueError("Output and assembly options disagree")
         query = str(data['collision_query']) if 'collision_query' in data else 'reference'
         updates = int(data['collision_updates']) if 'collision_updates' in data else 2
         if updates != spec.get('collision_updates', 2):
@@ -107,6 +110,8 @@ def audit(spec):
             body_triangles = body.vertices[body.faces].astype(float)
             previous = []
             for index, layer in enumerate(spec['lobofit_layers']):
+                if guides and index >= guides and side in ('raw', 'lifted'):
+                    continue
                 key = f'layer_{index}_'
                 mode = str(data[key+'clearance']) if key+'clearance' in data else 'reference'
                 if layer.get('clearance', 'reference') != mode:
@@ -154,6 +159,12 @@ def audit(spec):
                            self_faces=len(np.unique(welded)), original_index_self_faces=len(np.unique(pairs)),
                            self_contacts=_comparison(source_contacts[index, index], own),
                            inner_pairs=sum(r['pairs'] for r in interfaces), interfaces=interfaces)
+                if guides:
+                    row['role'] = 'guide' if index < guides else 'carried'
+                    if side == 'fitted' and mask is not None:
+                        selected = mask[cross[:, 1]]
+                        row['selected_body_faces'] = len(np.unique(cross[selected, 0]))
+                        row['excluded_body_faces'] = len(np.unique(cross[~selected, 0]))
                 if side == "source":
                     nearest = tree.query(v)[1]
                     original_gaps[index] = (gap, source.LBS_weight[nearest].argmax(axis=1))
@@ -163,12 +174,16 @@ def audit(spec):
                 if side == "fitted":
                     baseline, regions = original_gaps[index]
                     row['gap_change'] = _gap_change(baseline, gap, regions)
+                if side == "fitted" and (not guides or index < guides):
                     correction = np.linalg.norm(v - data[key+'raw'], axis=1)
                     row['displaced_vertices'] = int((correction > 0).sum())
                     row['negative_blend_rows'] = int((data[key+'blending'] < 0).any(axis=1).sum())
                 rows.append(row)
-        return dict(steps_per_level=int(data["steps"]), collision_query=query,
-                    collision_updates=updates, measurements=rows)
+        result = dict(steps_per_level=int(data["steps"]), collision_query=query,
+                      collision_updates=updates, measurements=rows)
+        if guides:
+            result['assembly'] = spec['assembly']
+        return result
 
 
 if __name__ == "__main__":

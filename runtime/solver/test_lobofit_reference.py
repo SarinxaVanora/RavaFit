@@ -505,3 +505,71 @@ def test_layer_support_follows_original_neighbours_even_if_they_pull_away():
     assert result['fitted_median'] == pytest.approx(.07)
     assert result['p95_absolute_change'] == pytest.approx(.07505)
     assert _support_gap(np.array([.3]), np.array([.002])) == {'vertices': 0}
+
+
+def test_shared_grid_preserves_constant_motion_and_coincident_points():
+    from lobofit.assembly import _basis
+    v = np.array([[.005, 0, .08], [.005, 0, .08], [.31, -.21, .2], [0., 0., 0.]])
+    grid = _basis(v, .05)
+    np.testing.assert_allclose(grid.sum(1), 1)
+    assert grid.data.min() >= 0
+    result = grid @ np.arange(grid.shape[1])
+    assert result[0] == result[1]
+
+
+def test_assembly_guides_need_a_positive_volume_transform():
+    from lobofit.assembly import assemble
+    v, f = tube(.14)
+    surface = v[f]
+    for guides in ([], [v[:-1]], [v * [-1., 1., 1.]], [v * [1., 0., 1.]]):
+        with pytest.raises(ValueError):
+            assemble([v], [f], guides, surface, surface)
+
+
+def test_assembly_requires_real_material_names_and_valid_guide_count():
+    target = body()
+    target.face_materials = np.array(['skin', 'trim'] * (len(target.faces) // 2))
+    spec = dict(lobofit_layers=[{}, {}])
+    assert ffxiv.assembly_options(spec, target) == (None, None)
+    for cfg in (None, {}, {'guides': 0}, {'guides': 3}, {'guides': True},
+                {'guides': 1, 'materials': []}, {'guides': 1, 'materials': ['missing']}):
+        with pytest.raises(ValueError):
+            ffxiv.assembly_options(dict(spec, assembly=cfg), target)
+    guides, selected = ffxiv.assembly_options(
+        dict(spec, assembly={'guides': 1, 'materials': ['trim']}), target)
+    assert guides == 1
+    np.testing.assert_array_equal(selected, target.face_materials == 'trim')
+
+
+def test_assembly_carries_layers_without_fabricating_solver_stages(tmp_path, monkeypatch):
+    from lobofit import audit
+
+    class Garment:
+        def mesh_names(self):
+            return ['inner', 'trim']
+
+        def data(self, name):
+            v, f = tube(.14 if name == 'inner' else .16)
+            return dict(V=v, F=f)
+
+    target = body()
+    target.face_materials = np.array(['skin'] * len(target.faces))
+    monkeypatch.setattr(ffxiv, '_inputs', lambda spec: (Garment(), body(), target))
+    monkeypatch.setattr(audit, '_inputs', ffxiv._inputs)
+    spec = dict(output_geometry=str(tmp_path / 'stack.npz'), steps=8,
+                assembly=dict(guides=1, materials=['skin']),
+                lobofit_layers=[dict(meshes=[m], focus='all', coarse_ratio=1)
+                                 for m in ['inner', 'trim']])
+    info = ffxiv.run(spec)
+    assert info['layers'][1]['coarse'] is None
+    with np.load(spec['output_geometry'], allow_pickle=False) as data:
+        assert 'layer_0_individual' in data
+        assert 'layer_1_raw' not in data and 'layer_1_blending' not in data
+        assert np.isfinite(data['layer_1_fitted']).all()
+    rows = audit.audit(spec)['measurements']
+    assert [r['side'] for r in rows if r['role'] == 'carried'] == ['source', 'fitted']
+    assert rows[-1]['excluded_body_faces'] == 0
+    assert rows[-1]['interfaces'][0]['inner_layer'] == 0
+    assert 'negative_blend_rows' not in rows[-1]
+    with pytest.raises(ValueError, match='assembly options'):
+        audit.audit(dict(spec, assembly=dict(guides=2)))
