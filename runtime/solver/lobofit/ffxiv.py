@@ -1,5 +1,6 @@
 """Read native RavaFit inputs for the separate LoBoFit geometry evaluation."""
 import json
+from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -79,7 +80,7 @@ def prepare(spec):
             raise ValueError("Empty garment layer")
         layer = build_layer(np.vstack(verts), np.vstack(faces), row['focus'],
                             row.get('coarse_ratio', 1/9), corner_uv=np.vstack(charts))
-        layers.append(layer)
+        layers.append(replace(layer, clearance=row.get("clearance", "reference")))
         stitches.append([Stitch(s['inner'], np.asarray(s['fine']), np.asarray(s['coarse']))
                          for s in row.get('stitches', [])])
         layout.append(parts)
@@ -106,6 +107,7 @@ def run(spec, report=None):
         prefix = f'layer_{index}_'
         for field in ('initial', 'coarse', 'lifted', 'raw', 'fitted', 'blending'):
             arrays[prefix + field] = getattr(fit, field).cpu().numpy()
+        arrays[prefix + 'clearance'] = np.asarray(layer.clearance)
         arrays[prefix + 'source'] = layer.vertices
         arrays[prefix + 'faces'] = layer.faces
         arrays[prefix + 'coarse_faces'] = layer.coarse_faces
@@ -113,7 +115,7 @@ def run(spec, report=None):
         arrays[prefix + 'ranges'] = np.asarray([part[3:] for part in parts])
         arrays[prefix + 'source_faces'] = np.concatenate([part[1] for part in parts])
         arrays[prefix + 'source_corners'] = np.vstack([part[2] for part in parts])
-        summary.append({'meshes': arrays[prefix + 'meshes'].tolist(),
+        summary.append({'meshes': arrays[prefix + 'meshes'].tolist(), 'clearance': layer.clearance,
                         'coarse': len(fit.initial), 'fine': len(fit.fitted)})
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:

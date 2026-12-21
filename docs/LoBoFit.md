@@ -113,3 +113,24 @@ The earlier nearest-surface map reduced 3,169 fishnet vertices to 366. Mapping s
 The same-body control using source density in both passes had zero transverse body or self-crossings. The median nearest-body gap changed from 0.001998 to 0.008460 model units. This is consistent with the reference collision penalty at 0.008. The final displacement moved zero vertices on this input. An intersection-free result can still change the garment's intended fit.
 
 Use an untouched outfit, known target skeleton, and all layers together before considering a client change. A short run only tests execution. The comparison example and the FFXIV evaluations answer different questions.
+
+## Source spacing experiment for the innermost layer
+
+Set `"clearance": "source_gap"` on the first entry in `lobofit_layers` to try this FFXIV displacement. Leave it out for the authors' displacement. This is a separate experiment from `collision_query`. Both optimizer levels and their signed blending coefficients are unchanged. The two options can be compared on identical input by inspecting the `raw` and `fitted` arrays.
+
+The experiment starts from the raw fine result. It measures the original shortest distance to the source body for each vertex. Vertices closer than 0.02 model units request their original spacing with a 0.002 floor. The solver penalizes changes in edge vectors and curvature relative to an affine transfer of the source. A final pressure solve distributes corrections from both point contacts and crossing triangles over adjacent cloth. These thresholds and iteration limits are experimental FFXIV settings. They are not part of the LoBoFit paper.
+
+Use this on close-fitting cloth only. Loose regions have no inward gap target but may move through the mesh regularizer. The pressure solve is bounded and cannot guarantee separation. Check the audit on every output. Its gap error compares the same vertices before and after fitting, grouped by the dominant research bone of the nearest source body vertex. This grouping is diagnostic only. Signed projections can disagree at open edges or where several faces share a closest point.
+
+### Hot Topic fishnet control
+
+All rows use the original 3,169 vertices of mesh 3.0, torso focus, surface queries, two collision updates and 8,000 iterations at each level. The cross-race rows use the IVCS c0901 skeleton. Counts are affected garment faces. Self-crossings use original model indices.
+
+| Target and sampling | Body crossings before → after | Self-crossings before → after | Median body gap before → after |
+| --- | ---: | ---: | ---: |
+| YAB Medium, full | 0 → 0 | 0 → 0 | 0.0085 → 0.0022 |
+| Neolithe M, full | 0 → 0 | 0 → 0 | 0.0092 → 0.0024 |
+| HRBody 3 Medium, full | 28 → 0 | 33 → 0 | 0.0242 → 0.0080 |
+| HRBody 3 Medium, UV | 53 → 0 | 14 → 0 | 0.0237 → 0.0082 |
+
+The original median was 0.0020. The full-resolution Roegadyn outer sleeve median remains 0.0091. The nearest-face audit flags two inward projections at full resolution and one with UV sampling. A second triangle query found positive projections at those vertices. Neither result certifies the full outfit, skin weights or motion.

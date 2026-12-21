@@ -38,6 +38,7 @@ class Layer:
     focus: str
     # Source pose can differ from the pose used to derive the fit region.
     canonical: np.ndarray | None = None
+    clearance: str = "reference"
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,8 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
     """One garment layer. Return both pre- and post-displacement positions."""
     if layer.focus not in ("all", "waist", "torso", "torso_waist"):
         raise ValueError("Unknown fit region")
+    if layer.clearance not in ("reference", "source_gap"):
+        raise ValueError("Unknown clearance mode")
     if type(steps) is not int or steps < 4 or steps % 4:
         raise ValueError("Steps must be a positive multiple of four")
     # The upstream schedule uses integer division after the bone-ray phase.
@@ -125,4 +128,12 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
     _, local = target.verts_project_to_abk(lifted)
     final, raw, _, blend = level("fine", fine, layer.faces, canonical, lifted,
                                  local, layer.up(low_w), .001, -1)
+    if layer.clearance == "source_gap":
+        from .clearance import source_gap
+        adjusted = source_gap(layer.vertices, layer.faces, raw.cpu().numpy(),
+                              source.vertices[source.faces], target.vertices[target.faces],
+                              fallback=final.cpu().numpy())
+        final = torch.as_tensor(adjusted, device=device, dtype=raw.dtype)
+        if not torch.isfinite(final).all():
+            raise FloatingPointError("Non-finite clearance output")
     return Result(initial, low, lifted, raw, final, blend)

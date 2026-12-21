@@ -60,6 +60,8 @@ def fit_layers(layers, source, target, *, stitches=None, steps=8000, device='cpu
                collision_updates=2):
     if not layers or (stitches is not None and len(stitches) != len(layers)):
         raise ValueError("Supply ordered layers with matching connection lists")
+    if any(layer.clearance != "reference" for layer in layers[1:]):
+        raise ValueError("Source gap clearance requires the innermost garment layer")
     results = []
     for i, layer in enumerate(layers):
         terms = _terms(layer, stitches[i] if stitches else [], layers, results, device)

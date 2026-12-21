@@ -408,3 +408,63 @@ def test_surface_query_refreshes_at_configured_intervals(monkeypatch):
     for invalid in (0, -1, 3, 5, True, 2.0):
         with pytest.raises(ValueError, match="Collision updates"):
             fit_layers(layers, body(), target, steps=8, collision_updates=invalid)
+
+
+def test_gap_change_reports_drift_for_same_original_vertices():
+    from lobofit.audit import _gap_change
+    from lobofit.reference.bone_projection import KeyBonesNames
+    arms, chest = map(KeyBonesNames.index, ['LeftArm', 'Spine2'])
+    summary = _gap_change(np.array([.002, .005, .009]), np.array([.009, .005, .002]),
+                          np.array([arms, chest, chest]))
+    assert summary['by_source_bone']['LeftArm']['median_fitted'] == pytest.approx(.009)
+    assert summary['by_source_bone']['Spine2']['vertices'] == 2
+    assert summary['absolute_error_p50_p95'] == pytest.approx([.007, .007])
+
+
+def test_source_gap_keeps_supported_spacing_and_leaves_loose_garments_alone():
+    from lobofit.clearance import source_gap
+    plane = np.array([[[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]]])
+    faces = np.array([[0, 1, 2]])
+    v = np.array([[-.1, 0., .004], [.1, 0., .004], [0., .1, .004]])
+    raw = v + [0, 0, .045]
+    result = source_gap(v, faces, raw, plane, plane)
+    np.testing.assert_allclose(result, v, atol=1e-7)
+    np.testing.assert_array_equal(source_gap(raw, faces, raw, plane, plane), raw)
+
+
+def test_clearance_detects_body_peak_between_clear_corners():
+    from lobofit.clearance import _contacts
+    from surface_distance import crossings, closest_surface
+    tri = np.array([[[-.1, -.1, -.02], [.1, -.1, -.02], [0., .05, .012]],
+                    [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]]])
+    v = np.array([[-.2, 0., .004], [.2, 0., .004], [0., .3, .004]])
+    faces = np.array([[0, 1, 2]])
+    assert (closest_surface(v, tri)[2] > .002).all()
+    assert len(crossings(v[faces], tri))
+    moved = v + _contacts(v, faces, tri, .002)
+    assert not len(crossings(moved[faces], tri))
+
+
+def test_clearance_is_optional_and_preserves_both_optimization_stages():
+    from dataclasses import replace
+    layer = build_layer(*tube(.14), 'all', 1)
+    adjusted = replace(layer, clearance='source_gap')
+    fitted = fit_layers([adjusted], body(), body(), steps=8)[0]
+    standard = fit_layers([layer], body(), body(), steps=8)[0]
+    for key in ('initial', 'coarse', 'lifted', 'raw', 'blending'):
+        torch.testing.assert_close(getattr(fitted, key), getattr(standard, key), rtol=0, atol=0)
+    assert not torch.equal(fitted.fitted, standard.fitted)
+    with pytest.raises(ValueError, match='clearance'):
+        fit_layers([replace(layer, clearance='unknown')], body(), body(), steps=8)
+    with pytest.raises(ValueError, match='innermost'):
+        fit_layers([layer, adjusted], body(), body(), steps=8)
+
+
+def test_unsupported_cloth_keeps_the_reference_displacement():
+    from lobofit.clearance import source_gap
+    v, f = tube(.2)
+    avatar = body()
+    surface = avatar.vertices[avatar.faces]
+    reference = v + .001
+    np.testing.assert_array_equal(
+        source_gap(v, f, v, surface, surface, fallback=reference), reference)
