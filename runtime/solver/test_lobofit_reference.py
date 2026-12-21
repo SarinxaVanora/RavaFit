@@ -79,11 +79,70 @@ def test_split_uv_edges_and_disconnected_fans():
     np.testing.assert_array_equal(points_[faces], v[f[ids]])
 
 
+def grid(n=7):
+    v = np.array([(x, y, 0) for y in range(n) for x in range(n)], np.float32)
+    faces = []
+    for i in range(n*(n-1)):
+        if (i+1) % n:
+            faces.extend([[i, i+1, i+n], [i+1, i+n+1, i+n]])
+    return v, np.asarray(faces)
+
+
 def test_nearby_pieces_never_sample_each_other():
-    v, f = tube(.14)
-    layer = build_layer(np.vstack([v, v+1.e-5]), np.vstack([f, f+len(v)]), 'all', .5)
+    v, f = grid()
+    uv = v[f, :2]
+    layer = build_layer(np.vstack([v, v+[0., 0., .00001]]), np.vstack([f, f+len(v)]),
+                        'all', .5, corner_uv=np.vstack([uv, uv]))
+    assert len(layer.coarse_faces) < 2 * len(f)
     values = torch.cat([torch.zeros(len(v), 1), torch.ones(len(v), 1)])
     torch.testing.assert_close(layer.up(layer.down(values)), values)
+
+
+def test_mirrored_uv_patches_do_not_share_samples():
+    v, f = grid()
+    uv = v[:, :2].copy()
+    uv[:, 0] = abs(uv[:, 0] - 3)
+    layer = build_layer(v, f, 'all', .5, corner_uv=uv[f])
+    assert len(layer.coarse_faces) < len(f)
+    samples = torch.as_tensor(v)
+    torch.testing.assert_close(layer.up(layer.down(samples)), samples)
+    retained = layer.down.indices[:, 0]
+    assert set(np.where(v[:, 0] == 3)[0]) <= set(retained)
+    assert (layer.up.weights >= 0).all()
+
+
+def test_chart_seam_and_zero_area_triangle_keep_their_vertices():
+    v, f = grid()
+    uv = v[f, :2].copy()
+    uv[uv[:, :, 0].mean(1) > 3, :, 0] += 10
+    uv[14] = 0
+    layer = build_layer(v, f, 'all', .5, corner_uv=uv)
+    kept = set(layer.down.indices[:, 0])
+    assert len(kept) < len(v)
+    assert set(f[14]) <= kept
+    assert set(np.where(v[:, 0] == 3)[0]) <= kept
+
+
+def test_missing_uv_uses_exact_identity_maps():
+    v, f = grid()
+    for uv in (None, np.full((*f.shape, 2), np.nan)):
+        layer = build_layer(v, f, 'all', .25, corner_uv=uv)
+        np.testing.assert_array_equal(layer.coarse_faces, f)
+
+
+def test_reduction_cannot_cut_through_another_component():
+    v, f = grid(5)
+    # A small vertical triangle under the centre of a raised patch intersects
+    # the plane if its centre vertex is dropped.
+    v[12, 2] = 1
+    tab = np.array([[1.9, 2., -.1], [2.1, 2., -.1], [2., 2.1, .1]], np.float32)
+    local = build_layer(v, f, 'all', .25, corner_uv=v[f, :2])
+    assert 12 not in local.down.indices
+    vertices = np.vstack((v, tab))
+    faces = np.vstack((f, [25, 26, 27]))
+    layer = build_layer(vertices, faces, 'all', .25, corner_uv=vertices[faces, :2])
+    assert 12 in layer.down.indices
+    assert len(layer.coarse_faces) == len(faces)
 
 
 def test_connection_loss_is_distance_preserving_and_one_sided():
@@ -192,9 +251,9 @@ def test_reduction_rejects_inverted_faces_and_new_crossings():
 
 def test_unsafe_reduction_keeps_island_at_full_resolution(monkeypatch):
     from lobofit import geometry
-    v, f = tube(.14)
+    v, f = grid()
     monkeypatch.setattr(geometry, "_preserves_surface", lambda *args: False)
-    layer = build_layer(v, f, "all", .5)
+    layer = build_layer(v, f, "all", .5, corner_uv=v[f, :2])
     np.testing.assert_array_equal(layer.coarse_faces, f)
     original = torch.as_tensor(v)
     torch.testing.assert_close(layer.up(layer.down(original)), original, rtol=0, atol=0)

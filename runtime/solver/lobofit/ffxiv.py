@@ -46,7 +46,7 @@ def prepare(spec):
     layers, stitches, layout = [], [], []
     used = set()
     for row in rows:
-        verts, faces, parts = [], [], []
+        verts, faces, parts, charts = [], [], [], []
         start = 0
         for name in row['meshes']:
             if name in used or source.mesh_names().count(name) != 1:
@@ -55,13 +55,16 @@ def prepare(spec):
             data = source.data(name)
             v, f, original = indexed_surface(data['V'], data['F'])
             parts.append((name, original, data['F'][original], start, start + len(v)))
+            uv = data.get('UV')
+            charts.append(np.full((*f.shape, 2), np.nan) if uv is None
+                          else uv[data['F'][original], :2])
             verts.append(v)
             faces.append(f + start)
             start += len(v)
         if not verts:
             raise ValueError("Empty garment layer")
         layer = build_layer(np.vstack(verts), np.vstack(faces), row['focus'],
-                            row.get('coarse_ratio', 1/9))
+                            row.get('coarse_ratio', 1/9), corner_uv=np.vstack(charts))
         layers.append(layer)
         stitches.append([Stitch(s['inner'], np.asarray(s['fine']), np.asarray(s['coarse']))
                          for s in row.get('stitches', [])])
