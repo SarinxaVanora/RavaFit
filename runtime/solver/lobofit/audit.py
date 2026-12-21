@@ -94,6 +94,9 @@ def audit(spec):
         guides, mask = assembly_options(spec, target)
         if ('assembly' in data) != bool(guides) or (guides and json.loads(str(data['assembly'])) != spec['assembly']):
             raise ValueError("Output and assembly options disagree")
+        if guides and 'guide_slots' in spec['assembly']:
+            if 'contact_slots' not in data or data['contact_slots'].tolist() != [row['slot'] for row in spec['slots']]:
+                raise ValueError("Output and assembly contact slots disagree")
         query = str(data['collision_query']) if 'collision_query' in data else 'reference'
         updates = int(data['collision_updates']) if 'collision_updates' in data else 2
         if updates != spec.get('collision_updates', 2):

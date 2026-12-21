@@ -190,3 +190,18 @@ With adaptive spacing, each original garment vertex samples its nearest point on
 The detail layer is a zero-based carried layer. Choose the maximum source bounding-box diagonal in model units for small hardware in that garment. The solver groups touching small parts using triangle crossings and leaves oversized groups flexible. Each eligible group follows a proper rotation about its contact with the larger pieces, or its centre if detached. Uniform scale follows the change in the layer's RMS radius. The solver reduces scale change and then correction strength if contact tests fail.
 
 The tests cover the complete target body even with a material selection. They compare crossing garment faces, inward projections, piece contacts within and across layers, and the number of intersecting faces on each moving group. If retries cannot resolve the conflicts the layer retains its shared fit. These checks use geometric contacts as attachment evidence. They cannot identify every intended seam or prove that a visible buckle is correctly seated. The audit uses the stored float32 output. Assess the images, gap changes, contact identities and within-piece crossings together.
+
+### Garments extending into adjacent body slots
+
+Include every relevant source and target region in the job's `slots` array. A sleeve ending on the hand needs both Chest and Hands, even when the game assigns the item to Chest. By default all selected surfaces participate in the guides and the shared fit. To reproduce a chest guide solve while extending the assembly contact checks to the hands, use the following configuration with both slots present.
+
+```json
+"assembly": {
+  "guides": 2,
+  "guide_slots": ["Chest"],
+  "adaptive": true,
+  "details": {"layer": 3, "max_span": 0.035}
+}
+```
+
+The optional guide list applies to both source and target during optimization. The assembly and final audit retain all selected regions. With this option the output records the ordered contact slot names, and the audit checks them against the job. The names alone do not identify the body variant or model revision. Keep the original job and catalogue with each experiment.

@@ -28,6 +28,17 @@ def _body(spec, side, points):
         raise ValueError("No catalogue body selected")
     query = spec.get("collision_query", "reference") if side == "target" else "reference"
     body = avatar(points, surfaces, collision_query=query)
+    config = spec.get('assembly')
+    if isinstance(config, dict) and 'guide_slots' in config:
+        slots = config['guide_slots']
+        names = [row['slot'] for row in spec['slots']]
+        if (not isinstance(slots, list) or not slots
+                or any(not isinstance(name, str) or name not in names for name in slots)
+                or len(set(slots)) != len(slots)):
+            raise ValueError("Expected unique guide slots from the selected body")
+        # Keep additional contact surfaces out of the guide optimization.
+        selected = [surface for name, surface in zip(names, surfaces) if name in slots]
+        body.guide_body = avatar(points, selected, collision_query=query)
     if side == 'target' and 'assembly' in spec:
         body.face_materials = np.asarray([m['material'] for surface in surfaces
                                           for m in surface.get('mesh_records', ())
@@ -40,7 +51,7 @@ def assembly_options(spec, target):
     if 'assembly' not in spec:
         return None, None
     config = spec['assembly']
-    if not isinstance(config, dict) or config.keys() - {'guides', 'materials', 'details', 'adaptive'}:
+    if not isinstance(config, dict) or config.keys() - {'guides', 'materials', 'details', 'adaptive', 'guide_slots'}:
         raise ValueError("Invalid assembly configuration")
     guides = config.get('guides')
     if type(guides) is not int or not 1 <= guides <= len(spec['lobofit_layers']):
@@ -133,7 +144,8 @@ def run(spec, report=None):
     guides, mask = assembly_options(spec, dst)
     if guides and (any(stitches[guides:]) or any(layer.clearance != 'reference' for layer in layers[guides:])):
         raise ValueError("Carried layers cannot request stitches or individual clearance")
-    results = fit_layers(layers[:guides], src, dst, stitches=stitches[:guides], steps=steps,
+    results = fit_layers(layers[:guides], getattr(src, 'guide_body', src), getattr(dst, 'guide_body', dst),
+                         stitches=stitches[:guides], steps=steps,
                          device=spec.get('device', 'cpu'), report=report, collision_updates=updates)
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):
@@ -144,6 +156,8 @@ def run(spec, report=None):
     if guides:
         from .assembly import assemble
         arrays['assembly'] = np.asarray(json.dumps(spec['assembly'], sort_keys=True))
+        if 'guide_slots' in spec['assembly']:
+            arrays['contact_slots'] = np.asarray([row['slot'] for row in spec['slots']])
         target_faces = dst.faces if mask is None else dst.faces[mask]
         vertices = [layer.vertices for layer in layers]
         faces = [layer.faces for layer in layers]

@@ -557,7 +557,8 @@ def test_assembly_carries_layers_without_fabricating_solver_stages(tmp_path, mon
     monkeypatch.setattr(ffxiv, '_inputs', lambda spec: (Garment(), body(), target))
     monkeypatch.setattr(audit, '_inputs', ffxiv._inputs)
     spec = dict(output_geometry=str(tmp_path / 'stack.npz'), steps=8,
-                assembly=dict(guides=1, materials=['skin'], adaptive=True,
+                slots=[dict(slot='Chest'), dict(slot='Hands')],
+                assembly=dict(guides=1, materials=['skin'], adaptive=True, guide_slots=['Chest'],
                               details=dict(layer=1, max_span=.035)),
                 lobofit_layers=[dict(meshes=[m], focus='all', coarse_ratio=1)
                                  for m in ['inner', 'trim']])
@@ -572,6 +573,8 @@ def test_assembly_carries_layers_without_fabricating_solver_stages(tmp_path, mon
     assert rows[-1]['excluded_body_faces'] == 0
     assert rows[-1]['interfaces'][0]['inner_layer'] == 0
     assert 'negative_blend_rows' not in rows[-1]
+    with pytest.raises(ValueError, match='contact slots'):
+        audit.audit(dict(spec, slots=spec['slots'][:1]))
     with pytest.raises(ValueError, match='assembly options'):
         audit.audit(dict(spec, assembly=dict(guides=2)))
 
@@ -627,3 +630,23 @@ def test_detail_correction_backs_off_at_body_and_other_layers():
     assert guarded[:, 2].min() >= 0
     layered = retain_details([plane, source], [f, f], [plane, fitted], plane[f] - [0, 0, 1], 1, .1)
     assert not len(crossings(layered[f], plane[f]))
+
+
+def test_assembly_extra_slots_are_measured_without_moving_the_guides(monkeypatch):
+    from types import SimpleNamespace
+    parts = dict(Chest='torso', Hands='wrist')
+    class Library:
+        def reference(self, name, slot, *args, **kwargs):
+            return dict(mesh_records=[dict(material=parts[slot], face_count=1)])
+
+    monkeypatch.setattr(ffxiv, 'get_cached_rbody', lambda _: Library())
+    monkeypatch.setattr(ffxiv, 'avatar', lambda points, surfaces, **kw: SimpleNamespace(parts=surfaces))
+    rows = [dict(slot=slot, target=dict(rbody='test', body='model', variant='standard')) for slot in parts]
+    spec = dict(slots=rows, assembly=dict(guides=1, guide_slots=['Chest']))
+    target = ffxiv._body(spec, 'target', {})
+    assert target.face_materials.tolist() == ['torso', 'wrist']
+    assert target.guide_body.parts == target.parts[:1]
+    for bad in ([], ['Legs'], ['Hands', 'Hands'], 'Chest'):
+        spec['assembly']['guide_slots'] = bad
+        with pytest.raises(ValueError, match='guide slots'):
+            ffxiv._body(spec, 'target', {})
