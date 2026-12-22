@@ -650,3 +650,68 @@ def test_assembly_extra_slots_are_measured_without_moving_the_guides(monkeypatch
         spec['assembly']['guide_slots'] = bad
         with pytest.raises(ValueError, match='guide slots'):
             ffxiv._body(spec, 'target', {})
+
+
+def _offset_patch(height=.001):
+    def square(radius, z):
+        v = np.array([[-radius, -radius, z], [radius, -radius, z],
+                      [radius, radius, z], [-radius, radius, z]])
+        return v[[[0, 1, 2], [0, 2, 3]]]
+    return np.vstack([square(.1, 0.), square(.05, height)]), np.array([0, 0, 1, 1])
+
+
+def test_overlay_requires_a_distinct_close_sheet():
+    from lobofit.overlay import detect
+    for height in (0., .02):
+        assert detect(*_offset_patch(height)) is None
+    body_triangles, parts = _offset_patch()
+    assert detect(body_triangles, np.zeros_like(parts)) is None
+    np.testing.assert_array_equal(detect(body_triangles, parts).outer, parts == 1)
+    with pytest.raises(ValueError, match="mesh ranges"):
+        detect(body_triangles, parts[:-1])
+
+
+def test_only_actual_open_border_uses_the_backing_surface():
+    from lobofit.overlay import detect
+    from surface_distance import closest_surface
+    triangles, parts = _offset_patch()
+    layer = detect(triangles, parts)
+    # Last two points are above the skin but below the patch, including its
+    # shared diagonal. Neither is allowed to bypass the ordinary contact test.
+    points = np.array([[.0501, 0., .0008], [.0501, .0501, .0008],
+                       [.03, 0., .0008], [0., 0., .0008]])
+    q, _, signed, _, faces = closest_surface(points, triangles)
+    assert (signed < 0).all()
+    np.testing.assert_array_equal(layer.rim(triangles, q, signed, faces), [0, 1])
+    p, _, depth, _, _ = layer(points, triangles)
+    np.testing.assert_allclose(p[:, 2], [0., 0., .001, .001])
+    assert (depth < 0).all()
+    report = layer.review(points, np.array([[0, 1, 2]]), triangles)
+    assert report == dict(inward=4, inward_at_open_rim=2, backing_inward=0,
+                          backing_crossing_faces=0)
+
+
+def test_overlay_does_not_allow_partial_or_ambiguous_surfaces():
+    for opt in ({'overlay_contact': 1}, {'overlay_contact': True, 'materials': ['skin']}):
+        with pytest.raises(ValueError, match='Overlay contact'):
+            ffxiv.assembly_options(dict(lobofit_layers=[{}], assembly=dict(guides=1, **opt)), None)
+
+
+def test_overlay_falls_back_when_a_backing_surface_is_breached(monkeypatch):
+    from lobofit import assembly
+    from lobofit.overlay import detect
+    triangles, parts = _offset_patch()
+    layer = detect(triangles, parts)
+    vertices = np.array([[0., 0., .02], [.02, 0., .02], [0., .02, .02], [.01, .01, .04]])
+    faces = np.array([[0, 1, 2], [1, 3, 2]])
+    calls = []
+
+    def simulate(x, area, f, gap, body, change, query):
+        calls.append(query)
+        if query is layer:
+            x[:, 2] = -.005
+
+    monkeypatch.setattr(assembly, '_relax', simulate)
+    result = assembly.assemble([vertices], [faces], [vertices], triangles, triangles, overlay=layer)
+    assert calls == [layer, assembly.closest_surface]
+    np.testing.assert_allclose(result[0], vertices, atol=1e-7)

@@ -205,3 +205,13 @@ Include every relevant source and target region in the job's `slots` array. A sl
 ```
 
 The optional guide list applies to both source and target during optimization. The assembly and final audit retain all selected regions. With this option the output records the ordered contact slot names, and the audit checks them against the job. The names alone do not identify the body variant or model revision. Keep the original job and catalogue with each experiment.
+
+### Open edges on an additional body surface
+
+A thin body overlay can end above the skin. At its edge, the closest triangle's plane extends beyond the actual material. Treating the plane as a solid can push sleeves and straps away from the body. To evaluate the alternative contact rule, add `"overlay_contact": true` to the assembly object above. Use the complete target and keep all contact slots. This option is incompatible with a material filter.
+
+The adapter evaluates each body mesh against the others. It considers a mesh an overlay if at least 75% of its distinct positions are within 0.002 model units and project outward by more than 0.000001. The rule needs an open border and a remaining backing surface. It uses no race or material names. Coincident seams are joined for edge counting only. Targets without a qualifying overlay follow the existing path.
+
+Only negative projections with a closest point directly on an open edge or its endpoint use the backing surface for direction and spacing. The pressure calculation reserves an extra 0.007 model units around the rim. The shared displacement still checks all triangles, including the overlay. If residual cuts remain after the bounded corrections or a backing vertex test fails, the assembly retries with the ordinary rule. This is an experimental heuristic for layered geometry. It does not edit the avatar, trim the overlay or certify that an open sheet encloses a volume.
+
+The full audit retains its original crossing and projection counts. When an overlay is detected, each fitted layer also has an `overlay_review`. This second query counts negative projections, the subset witnessed on an open rim, and inward vertices and crossing faces against the remaining body. The two nearest-surface implementations can choose different triangles at an edge. Compare each count to its own baseline. A rim warning alone does not establish that a vertex is beneath the skin.

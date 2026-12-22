@@ -43,7 +43,17 @@ def _body(spec, side, points):
         body.face_materials = np.asarray([m['material'] for surface in surfaces
                                           for m in surface.get('mesh_records', ())
                                           for _ in range(m['face_count'])])
+        if isinstance(config, dict) and config.get('overlay_contact') is True:
+            records = [m for surface in surfaces for m in surface.get('mesh_records', ())]
+            body.face_parts = np.repeat(np.arange(len(records)), [m['face_count'] for m in records])
     return body
+
+
+def contact_overlay(spec, target):
+    if not spec.get('assembly', {}).get('overlay_contact'):
+        return None
+    from .overlay import detect
+    return detect(target.vertices[target.faces], target.face_parts)
 
 
 def assembly_options(spec, target):
@@ -51,13 +61,15 @@ def assembly_options(spec, target):
     if 'assembly' not in spec:
         return None, None
     config = spec['assembly']
-    if not isinstance(config, dict) or config.keys() - {'guides', 'materials', 'details', 'adaptive', 'guide_slots'}:
+    if not isinstance(config, dict) or config.keys() - {'guides', 'materials', 'details', 'adaptive', 'guide_slots', 'overlay_contact'}:
         raise ValueError("Invalid assembly configuration")
     guides = config.get('guides')
     if type(guides) is not int or not 1 <= guides <= len(spec['lobofit_layers']):
         raise ValueError("Invalid number of assembly guides")
     if type(config.get('adaptive', False)) is not bool:
         raise ValueError("Expected a boolean adaptive assembly option")
+    if type(config.get('overlay_contact', False)) is not bool or (config.get('overlay_contact') and 'materials' in config):
+        raise ValueError("Overlay contact requires a boolean and the full target surface")
     if 'details' in config:
         details = config['details']
         if not isinstance(details, dict) or set(details) != {'layer', 'max_span'}:
@@ -164,7 +176,8 @@ def run(spec, report=None):
         assembled = assemble(vertices, faces,
                              [fit.raw.cpu().numpy() for fit in results],
                              src.vertices[src.faces], dst.vertices[target_faces],
-                             adaptive=spec['assembly'].get('adaptive', False))
+                             adaptive=spec['assembly'].get('adaptive', False),
+                             overlay=contact_overlay(spec, dst))
         if 'details' in spec['assembly']:
             from .details import retain_details
             details = spec['assembly']['details']

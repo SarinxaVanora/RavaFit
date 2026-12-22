@@ -48,7 +48,7 @@ def _transfer(v, area, guides):
     return x
 
 
-def _pressure(x, faces, body, normals, signed, clearance):
+def _pressure(x, faces, body, normals, signed, clearance, query):
     push = normals * np.maximum(clearance - signed, 0)[:, None]
     hits = crossings(x[faces], body)
     if len(hits):
@@ -56,7 +56,7 @@ def _pressure(x, faces, body, normals, signed, clearance):
         f = faces[np.unique(hits[:, 0])]
         mid = (x[f] + x[f[:, [1, 2, 0]]]) * .5
         samples = np.concatenate([mid, x[f].mean(1)[:, None, :]], axis=1)
-        _, n, s, _, _ = closest_surface(samples.reshape(-1, 3), body)
+        _, n, s, _, _ = query(samples.reshape(-1, 3), body)
         k = s.reshape(-1, 4).argmin(1) + 4 * np.arange(len(f))
         depth = np.clip(clearance - s[k], .001, .01)
         # Keep the strongest face pressure per vertex, independent of the
@@ -68,7 +68,7 @@ def _pressure(x, faces, body, normals, signed, clearance):
     return push
 
 
-def _relax(x, area, faces, gap, body, change):
+def _relax(x, area, faces, gap, body, change, query=closest_surface):
     spacing_floor = .001 + .002 * change
     push_floor = .0007 + .0013 * change
     clearance = .0005 + .001 * change
@@ -80,7 +80,7 @@ def _relax(x, area, faces, gap, body, change):
                 basis = _basis(x, spacing)
                 scatter = basis.T.tocsr() @ sparse.diags(area)
                 mass = scatter @ np.ones(len(x))
-            q, normals, signed, distance, _ = closest_surface(x, body)
+            q, normals, signed, distance, _ = query(x, body)
             if recover_gap:
                 relative = 1 - np.maximum(spacing_floor, gap) / np.maximum(distance, 1e-10)
                 pull = (q - x) * relative[:, None]
@@ -89,7 +89,7 @@ def _relax(x, area, faces, gap, body, change):
                 motion = np.where((signed < push_floor)[:, None], push, .4 * pull)
                 weight, limit = mass, .18
             else:
-                motion = _pressure(x, faces, body, normals, signed, clearance)
+                motion = _pressure(x, faces, body, normals, signed, clearance, query)
                 active = np.linalg.norm(motion, axis=1) > .00001
                 if not active.any():
                     break
@@ -103,7 +103,7 @@ def _relax(x, area, faces, gap, body, change):
         if not len(hits):
             break
         ids = np.unique(faces[hits[:, 0]])
-        _, n, s, _, _ = closest_surface(x[ids], body)
+        _, n, s, _, _ = query(x[ids], body)
         basis = _basis(x, .025)
         scatter = basis[ids].T.tocsr()
         delta = scatter @ (np.maximum(.001, .001 - s[:, None]) * n)
@@ -118,7 +118,7 @@ def _body_change(support, target_body):
     return min(1., float(np.median(distances)) / .02)
 
 
-def assemble(vertices, faces, raw_guides, source_body, target_body, *, adaptive=False):
+def assemble(vertices, faces, raw_guides, source_body, target_body, *, adaptive=False, overlay=None):
     """Use a prefix of fitted layers to carry the entire source assembly."""
     if not 1 <= len(raw_guides) <= len(vertices) or len(vertices) != len(faces):
         raise ValueError("Expected one or more assembly guides and matching meshes")
@@ -136,7 +136,26 @@ def assemble(vertices, faces, raw_guides, source_body, target_body, *, adaptive=
     change = _body_change(support, target_body) if adaptive else 1.
     if change < 1.:
         x = v + change * (x - v)
-    _relax(x, area, f, gap, target_body, change)
+    _relax(x, area, f, gap, target_body, change, overlay or closest_surface)
+    if overlay is not None:
+        # A cut can persist on the far side of a curled rim. Resolve these
+        # against the complete mesh, moving along the underlying surface normal.
+        for _ in range(24):
+            stored = x.astype(np.float32).astype(float)
+            cuts = crossings(stored[f], target_body)
+            if not len(cuts):
+                break
+            ids = np.unique(f[cuts[:, 0]])
+            normals = closest_surface(x[ids], overlay.backing)[1]
+            basis = _basis(x, .025)
+            scatter = basis[ids].T.tocsr()
+            weight = scatter @ np.ones(len(ids))
+            x += basis @ ((scatter @ (.004 * normals)) / np.maximum(1, weight)[:, None])
+        # Keep the original solution if either surface is breached.
+        stored = x.astype(np.float32).astype(float)
+        if (len(crossings(stored[f], target_body, first=True))
+                or (closest_surface(stored, overlay.backing)[2] < -1e-5).any()):
+            return assemble(vertices, faces, raw_guides, source_body, target_body, adaptive=adaptive)
     if not np.isfinite(x).all():
         raise FloatingPointError("Non-finite assembly output")
     return np.split(x.astype(np.float32), offsets[1:])

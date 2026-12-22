@@ -9,7 +9,7 @@ from scipy.spatial import cKDTree
 
 from surface_distance import closest_surface, crossings
 from .geometry import _components
-from .ffxiv import _inputs, assembly_options
+from .ffxiv import _inputs, assembly_options, contact_overlay
 from .reference.bone_projection import KeyBonesNames
 
 
@@ -108,6 +108,7 @@ def audit(spec):
             frames = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
             if key in data and not np.allclose(data[key], frames, atol=1e-7, rtol=0):
                 raise ValueError(f"Output and {side} skeleton disagree")
+        overlay = contact_overlay(spec, target)
         for side, body in (("source", source), ("lifted", target),
                            ("raw", target), ("fitted", target)):
             body_triangles = body.vertices[body.faces].astype(float)
@@ -176,6 +177,8 @@ def audit(spec):
                     row['displacement_p50_p95_max'] = np.percentile(delta, [50, 95, 100]).tolist()
                 if side == "fitted":
                     baseline, regions = original_gaps[index]
+                    if overlay is not None:
+                        row['overlay_review'] = overlay.review(v, f, body_triangles)
                     row['gap_change'] = _gap_change(baseline, gap, regions)
                 if side == "fitted" and (not guides or index < guides):
                     correction = np.linalg.norm(v - data[key+'raw'], axis=1)
