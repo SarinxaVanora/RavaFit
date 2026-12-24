@@ -187,6 +187,8 @@ internal sealed class CustomiseModService
                 game_path = request.Model.GamePath,
                 model_slot = slot,
                 source_glb = donorPiercingGlb,
+                source_race_code = modelRaceCode,
+                target_race_code = modelRaceCode,
                 target_body_glbs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [slot] = destinationBodyGlb },
                 output_glb = fittedPiercingGlb,
                 source_contains_body = false,

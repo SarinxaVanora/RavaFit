@@ -1,0 +1,36 @@
+name: LoBoFit CPU tests
+on:
+  pull_request:
+    paths:
+      - "runtime/solver/lobofit/**"
+      - "runtime/solver/test_lobofit_reference.py"
+      - ".github/workflows/lobofit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: runtime/solver/lobofit/requirements.txt
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install 'torch>=2.10,<3' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r runtime/solver/lobofit/requirements.txt pytest
+      - name: Exercise the optional solver with synthetic inputs
+        working-directory: runtime/solver
+        env:
+          PYTHONPATH: ../rbody
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          python -c "import open3d, torch"
+          python -m pytest -q test_lobofit_reference.py

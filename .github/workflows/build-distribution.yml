@@ -6,6 +6,8 @@ on:
       - master
     paths-ignore:
       - "distribution/**"
+  pull_request:
+    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -106,14 +108,45 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.1.9") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.1.9)."
+          if ($manifest.runtime.version -ne "1.2.0") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.0)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."
           }
 
+      - name: Validate packaged SolverHost and warm-cache refresh
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath "distribution/ravafit-assets.json" -Raw | ConvertFrom-Json
+          $runtimeZip = Join-Path "distribution/assets" ([IO.Path]::GetFileName(([Uri]$manifest.runtime.url).AbsolutePath))
+          if ((Get-FileHash -LiteralPath $runtimeZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.runtime.sha256) {
+              throw "Packaged runtime hash differs from manifest."
+          }
+          $installed = Join-Path $env:RUNNER_TEMP "ravafit-installed-probe"
+          Expand-Archive -LiteralPath $runtimeZip -DestinationPath $installed -Force
+          $python = Join-Path $installed "python.exe"
+          if (-not (Test-Path -LiteralPath $python)) { throw "Missing embedded Python in packaged ZIP." }
+          & $python -I -u ./scripts/PrivateRuntimeProbe.py
+          if ($LASTEXITCODE -ne 0) { throw "Installed runtime package probe failed." }
+          $health = (& $python -I -u (Join-Path $installed "solver/server.py") --health-json | Select-Object -Last 1) | ConvertFrom-Json
+          if (-not $health.ok -or -not $health.capabilities.convert -or $health.conversion_backend -ne "lobofit" -or $health.production_revision -ne $manifest.runtime.productionRevision) {
+              throw "Installed runtime did not expose the expected LoBoFit backend."
+          }
+          & $python -I -u ./scripts/LoBoFitRuntimeSmoke.py `
+            --runtime $installed `
+            --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody") `
+            --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb")
+          if ($LASTEXITCODE -ne 0) { throw "Installed runtime app-facing convert smoke failed." }
+          # Run preparation again against the existing cache, including nested
+          # LoBoFit modules and the license, independently of the cold build.
+          ./scripts/Prepare-DevEnvironment.ps1
+          if (-not (Test-Path -LiteralPath "DevAssets/Runtime/solver/lobofit/reference/LICENSE")) {
+              throw "Warm refresh omitted the vendored license."
+          }
+
       - name: Commit hydrated distribution
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
         shell: pwsh
         run: |
           # A newer source push may have landed while this large runtime job was

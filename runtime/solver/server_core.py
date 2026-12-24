@@ -91,7 +91,7 @@ def _response(req_id, **payload):
 
 def _health():
     versions = {"python": sys.version.split()[0]}
-    for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite"):
+    for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d", "sklearn"):
         try:
             mod = __import__(name)
             versions[name] = getattr(mod, "__version__", "unknown")
@@ -102,6 +102,7 @@ def _health():
     conversion_module = None
     production_revision = None
     conversion_ready = False
+    conversion_backend = None
     native_body_graft_ready = False
     coverage_ready = False
     source_body_detection_ready = False
@@ -117,9 +118,20 @@ def _health():
         production_revision = getattr(production, "PRODUCTION_REVISION", None)
         if hasattr(production, "runtime_self_test"):
             production.runtime_self_test()
-        conversion_ready = callable(getattr(production, "convert", None))
+        from lobofit.production import convert as lobofit_convert, BACKEND
+        from lobofit.collision import SurfaceBody
+        import numpy as np
+        import torch
+        body = SurfaceBody()
+        body.vertices = np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],np.float32)
+        body.faces = np.array([[0,1,2]],np.int32)
+        _, hits, _, _ = body.query_pontential_collision(torch.tensor([[.2,.2,.5]],dtype=torch.float32))
+        if not torch.allclose(hits,torch.tensor([[.2,.2,0.]],dtype=torch.float32),atol=1e-6):
+            raise RuntimeError("LoBoFit target surface probe failed")
+        conversion_ready = callable(lobofit_convert) and BACKEND == "lobofit"
+        conversion_backend = BACKEND if conversion_ready else None
         if not conversion_ready:
-            conversion_error = "production_b14.convert is not callable"
+            conversion_error = "LoBoFit conversion is not available"
     except BaseException as ex:
         conversion_error = f"{type(ex).__name__}: {ex}"
 
@@ -155,6 +167,7 @@ def _health():
         "versions": versions,
         "frozen_b14_present": (B14_FROZEN / "scripts" / "ffxiv_lobofit.py").exists(),
         "conversion_module": conversion_module,
+        "conversion_backend": conversion_backend,
         "production_revision": production_revision,
         "conversion_error": conversion_error,
         "capabilities": {
@@ -624,13 +637,20 @@ def _replace_piercings(payload):
     from customise_mod import replace_piercings_glb
     return replace_piercings_glb(Path(payload["source_glb"]).resolve(), Path(payload["donor_glb"]).resolve(), Path(payload["output_glb"]).resolve())
 
+def _lobofit_geometry(payload):
+    # This is a separate method so diagnostics never enter the game import path.
+    from lobofit.ffxiv import from_spec
+    return from_spec(payload["spec"])
+
+
 def _convert(payload):
     production = _load_production_module()
     spec_path = Path(payload["spec"]).resolve()
     if not spec_path.exists():
         raise FileNotFoundError(spec_path)
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    return production.convert(spec)
+    from lobofit.production import convert
+    return convert(spec, production)
 
 
 METHODS = {
@@ -650,6 +670,10 @@ METHODS = {
     "extract_piercings": _extract_piercings,
     "replace_piercings": _replace_piercings,
 }
+
+# Keep the independent diagnostic endpoint available alongside native conversion.
+if (Path(__file__).parent / "lobofit" / "ffxiv.py").is_file():
+    METHODS["lobofit_geometry"] = _lobofit_geometry
 
 
 def main():

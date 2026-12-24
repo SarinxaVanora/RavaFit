@@ -11,7 +11,7 @@ root = pathlib.Path(sys.executable).resolve().parent
 packages = (root / "packages").resolve()
 rows: dict[str, dict[str, str]] = {}
 
-for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite"):
+for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d", "sklearn"):
     mod = importlib.import_module(name)
     raw_file = getattr(mod, "__file__", None)
     if not raw_file:
@@ -58,5 +58,14 @@ def _ravafit_numba_probe(x):
     return x * x + 1.0
 if abs(float(_ravafit_numba_probe(2.0)) - 5.0) > 1e-12:
     raise RuntimeError("Numba JIT probe returned the wrong result")
+
+# Test the exact Open3D operation used by LoBoFit, including native CPU libraries.
+import open3d as o3d
+scene = o3d.t.geometry.RaycastingScene()
+scene.add_triangles(o3d.core.Tensor(vertices.astype(np.float32)),
+                    o3d.core.Tensor(np.array([[0, 1, 2]], dtype=np.uint32)))
+hit = scene.compute_closest_points(o3d.core.Tensor([[.2, .2, .5]], dtype=o3d.core.Dtype.Float32))
+if not np.allclose(hit["points"].numpy(), [[.2, .2, 0.]], atol=1e-6):
+    raise RuntimeError("Open3D closest point probe failed")
 
 print(json.dumps(rows, sort_keys=True))

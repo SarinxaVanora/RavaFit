@@ -1,9 +1,9 @@
 param(
     [string]$GitHubRepository = "SarinxaVanora/RavaFit",
     [string]$Branch = "master",
-    [string]$RuntimeVersion = "1.1.9",
+    [string]$RuntimeVersion = "1.2.0",
     [string]$BodiesVersion = "1.0.0",
-    [string]$MinimumPluginVersion = "1.1.5",
+    [string]$MinimumPluginVersion = "1.1.7",
     [string]$Runtime = "",
     [string]$Bodies = ""
 )
@@ -72,7 +72,7 @@ $manifest = [ordered]@{
         url = "$mediaBase/Bodies.rbody"
         sha256 = $bodiesHash
         size = $bodiesSize
-        minimumPluginVersion = $MinimumPluginVersion
+        minimumPluginVersion = "1.1.5"
     }
 }
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ManifestOut -Encoding UTF8

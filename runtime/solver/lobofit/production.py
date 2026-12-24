@@ -1,0 +1,182 @@
+"""Production conversion entry point: LoBoFit geometry, native RavaFit export.
+
+The old solver is not a fallback. Existing export/skin utilities are shared,
+but none of the legacy mesh deformation/recovery stages are called.
+"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import shutil
+import sys
+import numpy as np
+
+from .production_spec import complete_slots, infer_layers, native_materials
+from .ffxiv import run, _inputs
+from .native_bridge import restore_meshes
+from final_geometry_review import inspect_final_geometry
+from surface_distance import closest_surface
+
+BACKEND = "lobofit"
+
+
+def convert(spec, export):
+    src_path = Path(spec["source_glb"]).resolve()
+    out = Path(spec["output_glb"]).resolve()
+    if src_path == out:
+        raise ValueError("Conversion output cannot overwrite untouched source")
+    model_slot = spec.get("model_slot") or export._model_slot(spec.get("game_path",""))
+    source = export.GLB(src_path)
+    original = export.GLB(Path(spec.get("source_rest_glb") or src_path))
+    raw_targets = spec.get("target_body_glbs") or {}
+    targets = {slot:Path(path).resolve() for slot,path in raw_targets.items()}
+    if not targets and spec.get("target_body_glb"):
+        targets = {model_slot:Path(spec["target_body_glb"]).resolve()}
+    for path in targets.values():
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    out.parent.mkdir(parents=True,exist_ok=True)
+
+    # The existing body-pair metadata and target-native weight helpers are
+    # reused solely for export; they never determine the LoBoFit geometry.
+    export._reset_b14_runtime_caches()
+    names = export._rig_names_from_loaded_glb(source,spec.get("rig_mesh"))
+    fit_spec = complete_slots(dict(spec, model_slot=model_slot))
+    metadata_spec = dict(spec, slots=[])
+    for row in fit_spec["slots"]:
+        if row.get("temporary_support"):
+            continue
+        copy = dict(row)
+        for side in ("source","target"):
+            copy[side+"_race_code"] = row[side].get("payload_race_code",row.get(side+"_race_code"))
+        metadata_spec["slots"].append(copy)
+    try:
+        names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source)
+        cache=dict(cache)
+        target_materials={slot:set(values) for slot,values in target_materials.items()}
+        target_mesh_materials={slot:dict(values) for slot,values in target_mesh_materials.items()}
+        # The same certified redundant anatomical shells must not be reintroduced
+        # by raw target MDL transplantation. Other package adornments and baked
+        # model-view geometry remain native and are not filtered as body support.
+        omitted_overlay={}
+        for row in metadata_spec["slots"]:
+            slot=row["slot"]
+            kept,excluded=native_materials(row,target_mesh_materials[slot])
+            target_mesh_materials[slot]=kept
+            target_materials[slot]={m["normalised_material"] for m in kept.values()}
+            if excluded:omitted_overlay[slot]=excluded
+        source_contains_body=bool(spec.get("source_contains_body",bool(export._embedded_body_materials(source))))
+        fit_only,transplant,accessory_slot=export._resolve_output_policy(spec,source_contains_body)
+        body_meshes=set(export._find_body_meshes(source,source_materials)) if source_contains_body else set()
+        if transplant and not targets:
+            raise ValueError("No native target body exports were supplied")
+        mesh_filter=set(spec["mesh_filter"]) if spec.get("mesh_filter") else None
+
+        fit_spec["collision_query"]="surface"
+        fit_spec["collision_updates"]=2
+        fit_spec["steps"]=8000
+        fit_spec.pop("assembly",None)
+        fit_spec.pop("lobofit_layers",None)
+        _,src_body,tgt_body=_inputs(fit_spec)
+        layers,assembly,layer_evidence=infer_layers(original,src_body.vertices[src_body.faces],body_meshes,mesh_filter,model_slot,source_avatar=src_body)
+        fit_spec["lobofit_layers"]=layers
+        if assembly:
+            fit_spec["assembly"]=assembly
+        expected={n for r in layers for n in r["meshes"]}
+        with TemporaryDirectory(prefix="lobofit-",dir=out.parent) as d:
+            d=Path(d)
+            fit_spec["output_geometry"]=str(d/"geometry.npz")
+            def progress(layer,level,step,loss):
+                print(f"[LoBoFit] layer {layer} {level} iteration {step}: {loss}",file=sys.stderr,flush=True)
+            diagnostic=run(fit_spec,report=progress)
+            if diagnostic.get("solver") != BACKEND:
+                raise ValueError("Unexpected geometry backend")
+            with np.load(fit_spec["output_geometry"],allow_pickle=False) as arrays:
+                positions,skinning=restore_meshes(original,arrays,destination=source)
+            if set(positions)!=expected:
+                raise ValueError("Garment correspondence did not cover selected layers")
+            body=tgt_body.vertices[tgt_body.faces]
+            review=inspect_final_geometry(original,positions,body)
+            for name,coords in positions.items():
+                ids=np.unique(original.data(name)["F"])
+                _,_,signed,target_gap,_=closest_surface(coords[ids],body)
+                row=review["meshes"][name]
+                source_gap=closest_surface(original.data(name)["V"][ids],src_body.vertices[src_body.faces])[3]
+                contact=source_gap<.02
+                # Clearance alone can pass on a badly flared garment. This
+                # source-supported gap metric is diagnostic, not extra deformation.
+                row["source_contact_vertices"]=int(np.count_nonzero(contact))
+                if np.any(contact):
+                    error=np.abs(target_gap[contact]-source_gap[contact])*1000
+                    row["source_contact_gap_error_mm"]={"median":float(np.median(error)),
+                        "p95":float(np.percentile(error,95)),"max":float(np.max(error))}
+                row["inward_vertices"]=int(np.count_nonzero(signed < -1e-5))
+                if row["body_crossing_faces"] or row["inward_vertices"]:
+                    raise ValueError(f"LoBoFit body clearance failed on {name}: {row['body_crossing_faces']} crossing faces and {row['inward_vertices']} inward vertices")
+            # Preserve original game weights. Retire absent body joints only
+            # via the existing target-guided weight transfer; never use the
+            # research deformation coefficient matrix as game weights.
+            retirement={}
+            if cache.get("_ravafit_source_body_joints_absent_from_target"):
+                import adaptive_skinning
+                import target_guided_bone_retirement
+                adaptive_skinning.register_source_influence_capacities(cache,source)
+                for name,final in positions.items():
+                    skin=skinning[name]
+                    weights,report=target_guided_bone_retirement.remap_unavailable_body_bones(
+                        final,source.data(name)["V"],skin["weights"],skin["joint_names"],cache,export._target_skin_weights_at_points)
+                    if report.get("enabled"):
+                        skin["weights"]=weights
+                        skin["stage"].update(exact_source_weight_preserve=False,target_guided_unavailable_body_bones=report)
+                        retirement[name]=report
+            garment=d/"garment.glb"
+            detach=export._patch_positions_and_detach_body(src_path,garment,positions,skinning,body_meshes)
+            final=d/"final.glb"
+            if transplant:
+                # Only source-authored body regions are transplanted. Contact-
+                # only rows were excluded from metadata_spec, never exported.
+                graft=export._transplant_target_bodies(garment,src_path,targets,final,source_materials,source_by_slot,target_materials,target_mesh_materials,model_slot,set(retirement))
+            else:
+                shutil.copyfile(garment,final)
+                graft={"enabled":False}
+                export._audit_garment_integrity(src_path,final,body_meshes,set(retirement))
+            if transplant:
+                # Independently verify the actual serialized body, including any
+                # retained native adornment. No contact-only support can leak.
+                serialized=export.GLB(final)
+                body_parts=[]
+                for item in graft["inserted"]:
+                    data=serialized.data(item["name"])
+                    tri=data["V"][data["F"]]
+                    a,b,c=tri.transpose(1,0,2)
+                    tri=tri[np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10]
+                    if len(tri):body_parts.append(tri)
+                if not body_parts:raise ValueError("No actual native transplant triangles")
+                export_review=inspect_final_geometry(original,positions,np.vstack(body_parts))
+                for name,row in export_review["meshes"].items():
+                    if row["body_crossing_faces"]:
+                        raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {name}")
+                review["serialized_body"]=export_review
+            checked=export.GLBEditor(final)
+            export._validate_float_accessor_bounds(checked)
+            skin_audit=export._validate_xiv_weighted_bone_budget(checked)
+            result={"ok":True,"solver":BACKEND,"geometry_only":False,"source_glb":str(src_path),"output_glb":str(out),
+                    "target_body_glbs":{k:str(v) for k,v in targets.items()},"model_slot":model_slot,"fit_only":fit_only,
+                    "accessory_container_slot":accessory_slot,"source_contains_body":source_contains_body,
+                    "source_body_meshes":sorted(body_meshes),"transplant_target_body":transplant,"payloads":payloads,
+                    "source_body_materials":sorted(source_materials),"source_body_materials_by_slot":{k:sorted(v) for k,v in source_by_slot.items()},
+                    "target_body_materials_by_slot":{k:sorted(v) for k,v in target_materials.items()},
+                    "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
+                    "solve":{"backend":BACKEND,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
+                             "omitted_redundant_anatomical_shells":omitted_overlay,
+                             "support_slots":fit_spec["slots"],"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
+                    "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
+            result=export._strict_json_safe(result)
+            report_path=out.with_suffix(".ravafit.json")
+            result["report"]=str(report_path)
+            report_temp=d/"report.json"
+            report_temp.write_text(json.dumps(result,indent=2,allow_nan=False),encoding="utf-8")
+            final.replace(out)
+            report_temp.replace(report_path)
+            return result
+    finally:
+        export._reset_b14_runtime_caches()

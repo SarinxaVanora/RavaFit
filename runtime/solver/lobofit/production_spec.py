@@ -1,0 +1,349 @@
+"""Source-only production planning for LoBoFit.
+
+These functions select support and groups; they never move garment vertices.
+Release requires the resulting specification to match independently verified fits.
+"""
+from copy import deepcopy
+from pathlib import Path
+import re
+import numpy as np
+from scipy.spatial import cKDTree
+from rbody_v3_loader import get_cached_rbody
+
+SLOTS = ("Chest", "Hands", "Legs", "Feet")
+ADJACENT = {"Chest": ("Hands", "Legs"), "Hands": ("Chest",),
+            "Legs": ("Chest", "Feet"), "Feet": ("Legs",)}
+
+
+def reference(row, side):
+    sel = row[side]
+    if sel.get("glb"):
+        from multi_primitive_glb import ProductionGLB
+        model=ProductionGLB(sel["glb"])
+        refs=[];records=[];joints=None;vo=fo=0
+        for name in model.mesh_names():
+            data=model.data(name)
+            if joints is None:joints=list(data["joint_names"])
+            if list(data["joint_names"])!=joints:
+                raise ValueError("Conflicting literal body skin domains")
+            if data.get("UV") is None or data.get("N") is None:
+                raise ValueError("Literal body support lacks normals or UV")
+            refs.append(data)
+            records.append(dict(material=data["material"],vertex_offset=vo,vertex_count=len(data["V"]),
+                                face_offset=fo,face_count=len(data["F"])))
+            vo+=len(data["V"]);fo+=len(data["F"])
+        if not refs:raise ValueError("Missing literal body geometry")
+        return dict(V=np.vstack([x["V"] for x in refs]),N=np.vstack([x["N"] for x in refs]),
+                    UV=np.vstack([x["UV"] for x in refs]), W=np.vstack([x["W"] for x in refs]),
+                    F=np.vstack([x["F"]+r["vertex_offset"] for x,r in zip(refs,records)]),
+                    joint_names=joints,mesh_records=records)
+    return get_cached_rbody(sel["rbody"]).reference(
+        sel["body"], row["slot"], sel["variant"],
+        sel.get("payload_race_code", row.get(side+"_race_code")),
+        surface_mode=row.get(side+"_support_surface", "body"))
+
+
+def backing_materials(surface, *, shell_only=False):
+    """Discard only a redundant, consistently outward material shell.
+
+    Both directions must agree on orientation. Disjoint or ambiguous parts stay.
+    This uses the catalogue normals and actual spatial support, not filenames.
+    """
+    v, n = surface["V"], surface["N"]
+    parts, areas = {}, {}
+    for m in surface["mesh_records"]:
+        f = surface["F"][m["face_offset"]:m["face_offset"]+m["face_count"]]
+        name = m["material"]
+        parts.setdefault(name, []).append(np.unique(f))
+        a,b,c = v[f].transpose(1,0,2)
+        areas[name] = areas.get(name,0.) + float(np.linalg.norm(np.cross(b-a,c-a),axis=1).sum()/2)
+    parts = {m: np.unique(np.concatenate(ids)) for m, ids in parts.items()}
+    trees = {m: cKDTree(v[ids]) for m, ids in parts.items()}
+    def evidence(a, b):
+        ids, ref = parts[a], parts[b]
+        distance, near = trees[b].query(v[ids])
+        close = distance < .012
+        if not close.any():
+            return 0., 0., 0.
+        delta = v[ids[close]] - v[ref[near[close]]]
+        normal = n[ref[near[close]]]
+        signed = np.einsum("ij,ij->i", delta, normal)
+        return close.mean(), (signed > .0001).mean(), (signed < -.0001).mean()
+    exclude = set()
+    for a in parts:
+        for b in parts:
+            if a == b:
+                continue
+            coverage, outward, _ = evidence(a,b)
+            reverse_coverage, _, inward = evidence(b,a)
+            if coverage >= .85 and outward >= .9 and reverse_coverage >= .5 and inward >= .8:
+                exclude.add(a)
+            # Small separate material patches close to the backing are not
+            # independent anatomical volumes (e.g. duplicated surface charts).
+            if not shell_only and areas[a] <= .1*areas[b] and coverage >= .75:
+                ids, ref = parts[a], parts[b]
+                d, near = trees[b].query(v[ids])
+                normal = n[ref[near]]
+                signed = np.einsum("ij,ij->i",v[ids]-v[ref[near]],normal)
+                if (signed[d < .012] >= -.00025).mean() >= .9:
+                    exclude.add(a)
+    keep = sorted(set(parts)-exclude)
+    if not keep:
+        raise ValueError("Ambiguous anatomical material support")
+    return keep
+
+
+def native_materials(row, assignments):
+    """Native output follows the selected anatomical mode, not every raw MDL part.
+
+    Equipment e0000 meshes in a body payload are its smallclothes, not source-
+    authored garment geometry. Only an explicitly selected smallclothes support
+    mode may retain them. Other body adornments remain eligible for native graft.
+    """
+    surface=reference(row,"target")
+    all_materials={m["material"] for m in surface["mesh_records"]}
+    omitted=all_materials-set(backing_materials(surface,shell_only=True))
+    if row["target"].get("export_materials") is not None:
+        omitted=all_materials-set(row["target"]["export_materials"])
+    def smallclothes(name):
+        return re.search(r"(?:^|/)mt_c[0-9]{4}e0000_",name.casefold().replace(chr(92),"/")) is not None
+    if row.get("target_support_surface","body")=="body":
+        omitted.update(m["material"] for m in assignments.values() if smallclothes(m["material"]))
+    else:
+        omitted={m for m in omitted if not smallclothes(m)}
+    kept={i:m for i,m in assignments.items() if m["material"] not in omitted}
+    if not kept:
+        raise ValueError("Selected target contains no native body material")
+    return kept,sorted(omitted)
+
+
+def _points(surface, materials):
+    ids = np.concatenate([surface["F"][m["face_offset"]:m["face_offset"]+m["face_count"]].ravel()
+                          for m in surface["mesh_records"] if m["material"] in materials])
+    return surface["V"][np.unique(ids)]
+
+
+def _boundary(surface, materials):
+    v = _points(surface, materials)
+    # Actual welded boundary vertices, not UV seams.
+    faces = np.vstack([surface["F"][m["face_offset"]:m["face_offset"]+m["face_count"]]
+                       for m in surface["mesh_records"] if m["material"] in materials])
+    unique, inv = np.unique(surface["V"].astype(np.float32),axis=0,return_inverse=True)
+    f = inv[faces]
+    edges = np.sort(np.concatenate([f[:,[0,1]],f[:,[1,2]],f[:,[2,0]]]),axis=1)
+    edge,count = np.unique(edges,axis=0,return_counts=True)
+    boundary = unique[np.unique(edge[count==1])]
+    return boundary if len(boundary) else v
+
+
+def _seam_score(candidate, neighbor):
+    # Compare the nearest parts of two authored cut boundaries. Score actual
+    # shared border points, not overall volume or body name.
+    d = cKDTree(neighbor).query(candidate)[0]
+    reverse = cKDTree(candidate).query(neighbor)[0]
+    return float(np.quantile(d,.1)+np.quantile(reverse,.1))
+
+
+def complete_slots(spec):
+    """Preserve explicit regions and fill contact-only anatomy from the catalogue.
+
+    Require the same selected body family and a compatible race payload.
+    Cross-sex temporary male legs must use catalogue-marked smallclothes.
+    A female Lalafell foot may use the authored shared male payload; the
+    skeleton still remains the requested female skeleton.
+    """
+    out = deepcopy(spec)
+    rows = out["slots"]
+    if not rows or len({r["slot"] for r in rows}) != len(rows):
+        raise ValueError("Expected distinct selected body regions")
+    selected = {r["slot"]:r for r in rows}
+    primary = selected.get(out.get("model_slot"), rows[0])
+    modes={r.get("source_mode",out.get("source_body_mode","rbody")) for r in rows}
+    if len(modes)!=1 or not modes.issubset({"rbody","vanilla"}):
+        raise ValueError("LoBoFit requires complete literal source body support")
+    vanilla = modes=={"vanilla"}
+    vanilla_glbs=out.get("source_body_glbs") or {}
+    if vanilla:
+        if not set(SLOTS).issubset(vanilla_glbs):
+            raise ValueError("Vanilla fitting requires all four literal source body regions")
+        for row in rows:
+            row["source"]={"glb":vanilla_glbs[row["slot"]]}
+    refs = {side:{} for side in ("source","target")}
+    for side in refs:
+        for row in rows:
+            row[side+"_race_code"] = row.get(side+"_race_code",out.get(side+"_race_code"))
+            r = reference(row,side)
+            inferred=(sorted({m["material"] for m in r["mesh_records"]})
+                      if row.get(side+"_support_surface","body")=="smallclothes" else backing_materials(r))
+            row[side].setdefault("support_materials",inferred)
+            refs[side][row["slot"]] = (r, row[side]["support_materials"])
+    for slot in SLOTS:
+        if slot in selected:
+            continue
+        row = {"slot":slot,"temporary_support":True}
+        for side in refs:
+            if side=="source" and vanilla:
+                row["source"]={"glb":vanilla_glbs[slot]}
+                row["source_race_code"]=out.get("source_race_code") or primary["source_race_code"]
+                r=reference(row,side);mats=backing_materials(r)
+                row["source"]["support_materials"]=mats
+                row["source_mode"]="vanilla"
+                refs[side][slot]=(r,mats)
+                continue
+            seed = primary[side]
+            lib = get_cached_rbody(seed["rbody"])
+            body = lib.body(seed["body"])
+            race = out.get(side+"_race_code") or primary[side+"_race_code"]
+            row[side+"_race_code"] = race
+            payload_race = "1101" if slot=="Feet" and race=="1201" and not any(
+                any(x["race_code"]==race for x in e["race_payloads"]) for e in body["slots"].get(slot,[])
+            ) else race
+            candidates = []
+            neighbors = [_boundary(*refs[side][s]) for s in ADJACENT[slot] if s in refs[side]]
+            seed_entry = lib.entry(seed["body"],primary["slot"],seed["variant"])
+            seed_tokens = set(re.findall(r"[a-z0-9]+",seed_entry["display_name"].lower()))
+            other_side = "target" if side=="source" else "source"
+            other_seed = primary[other_side]
+            other_entry = (get_cached_rbody(other_seed["rbody"]).entry(other_seed["body"],primary["slot"],other_seed["variant"])
+                           if other_seed.get("rbody") else {})
+            male_cross = seed_entry.get("sexes")==["male"] and other_entry.get("sexes")==["female"]
+            for e in body["slots"].get(slot,[]):
+                if not any(x["race_code"]==payload_race for x in e["race_payloads"]):
+                    continue
+                if male_cross and slot=="Legs" and e.get("support_surface")!="smallclothes":
+                    continue
+                sel = {"rbody":seed["rbody"],"body":seed["body"],"variant":e["id"]}
+                if payload_race != race:
+                    sel["payload_race_code"] = payload_race
+                trial = dict(row, **{side:sel})
+                r = reference(trial,side)
+                mats = backing_materials(r)
+                pts = _points(r,mats)
+                boundary = _boundary(r,mats)
+                seam = sum(_seam_score(boundary,n) for n in neighbors)
+                tokens = set(re.findall(r"[a-z0-9]+",e["display_name"].lower()))
+                # Exact boundary compatibility dominates; ties favor family
+                # variant metadata and minimal protrusion on contact-only body.
+                area = float(np.prod(np.ptp(pts,axis=0)))
+                rank = (round(seam,4),-len(tokens & seed_tokens),area,e["id"])
+                candidates.append((rank,sel,r,mats))
+            if not candidates:
+                raise ValueError(f"No compatible {side} {slot} support for {body['display_name']} c{race}")
+            _,sel,r,mats = min(candidates,key=lambda x:x[0])
+            sel["support_materials"] = mats
+            row[side]=sel
+            refs[side][slot]=(r,mats)
+        rows.append(row)
+    return out
+
+
+def choose_source_focus(preferred, close, selected):
+    """Do not use a nominal focus that misses virtually all close source cloth.
+
+    The LoBoFit 'all' region is an existing research option, not a new fit
+    algorithm. Only the single-layer route calls this coverage check; the
+    validated multilayer guide policy is retained.
+    """
+    if preferred=="all" or not np.any(close):
+        return preferred
+    selected=np.asarray(selected,dtype=np.int64)
+    supported=int(np.count_nonzero(close))
+    hit=int(np.count_nonzero(close[selected]))
+    return "all" if hit < .1*supported else preferred
+
+
+def infer_layers(source, body_triangles, body_meshes, mesh_filter, slot, source_avatar=None):
+    """Group complete authored mesh domains by material, order by source gaps."""
+    from surface_distance import closest_surface
+    from .geometry import _components
+    groups={}
+    expected=set(mesh_filter) if mesh_filter is not None else None
+    for name in source.mesh_names():
+        if name in body_meshes or (expected is not None and name not in expected):
+            continue
+        data=source.data(name)
+        mat=data.get("material") or name
+        groups.setdefault(mat,[]).append((name,data))
+    if expected is not None and {n for g in groups.values() for n,_ in g}!=expected-body_meshes:
+        raise ValueError("Requested garment mesh missing from source")
+    rows=[]
+    for mat,group in groups.items():
+        vertices=[]; areas=[]; spans=[]; triangles=[]
+        for name,data in group:
+            v,f=np.asarray(data["V"]),np.asarray(data["F"])
+            used=np.unique(f)
+            vertices.append(v[used])
+            triangles.append(v[f])
+            _,ids=np.unique(v.astype(np.float32),axis=0,return_inverse=True)
+            f=ids[f]
+            unique=np.unique(v.astype(np.float32),axis=0)
+            labels=_components(len(unique),np.concatenate([f[:,[0,1]],f[:,[1,2]]]))
+            for label in np.unique(labels[f[:,0]]):
+                sub=f[labels[f[:,0]]==label]
+                a,b,c=unique[sub].transpose(1,0,2)
+                area=np.linalg.norm(np.cross(b-a,c-a),axis=1).sum()/2
+                spans.append(float(np.linalg.norm(np.ptp(unique[np.unique(sub)],axis=0))))
+                areas.append(float(area))
+        points=np.vstack(vertices)
+        gap=closest_surface(points,body_triangles)[3]
+        total=sum(areas)
+        detail_fraction=sum(a for a,s in zip(areas,spans) if s<=.035)/max(total,1e-12)
+        rows.append({"meshes":[n for n,_ in group],"gap":float(np.median(gap)),
+                     "area":total,"detail_fraction":detail_fraction,"material":mat,
+                     "_points":points,"_triangles":np.vstack(triangles)})
+    if not rows:
+        raise ValueError("No garment layers were selected")
+    # Global gap alone is not layer order: a large fishnet may sit very close
+    # to bare sleeves but lie outside a small bra at their authored overlap.
+    # Establish pairwise evidence on the overlap and topologically sort it.
+    def direction(a,b):
+        pts=a["_points"]
+        near,_,_,dist,_=closest_surface(pts,b["_triangles"])
+        _,normal,_,_,_=closest_surface(pts,body_triangles)
+        close=dist<.012
+        if close.sum()<6 or close.mean()<.035:
+            return 0.,0.
+        signed=np.einsum("ij,ij->i",pts[close]-near[close],normal[close])
+        return float((signed>.0001).mean()),float((signed<-.0001).mean())
+    edges={i:set() for i in range(len(rows))}
+    shells=[i for i,r in enumerate(rows) if r["detail_fraction"]<=.25]
+    details=[i for i in edges if i not in shells]
+    for i in shells:
+        for j in shells:
+            if i>=j:continue
+            pos,neg=direction(rows[i],rows[j]); rpos,rneg=direction(rows[j],rows[i])
+            if neg>=.68 and rpos>=.68:edges[j].add(i)
+            elif pos>=.68 and rneg>=.68:edges[i].add(j)
+    for i in details:edges[i].update(shells)
+    ordered=[];pending=set(edges)
+    while pending:
+        choices=[i for i in pending if not (edges[i]&pending)]
+        if not choices:raise ValueError("Ambiguous source garment layer order")
+        i=min(choices,key=lambda i:(rows[i]["gap"], rows[i]["material"]))
+        ordered.append(rows[i]);pending.remove(i)
+    rows=ordered
+    focus={"Chest":"torso","Legs":"waist"}.get(slot,"all")
+    if len(rows)==1 and source_avatar is not None and focus!="all":
+        import torch
+        from .reference.GarmentDeformer import abk_fit_focus
+        pts=rows[0]["_points"]
+        close=closest_surface(pts,body_triangles)[3]<.02
+        _,proj=source_avatar.verts_project_to_abk(torch.as_tensor(pts,dtype=torch.float32))
+        selected=abk_fit_focus(proj,fit_mode=focus).cpu().numpy()
+        actual=choose_source_focus(focus,close,selected)
+        rows[0]["focus_evidence"]={"nominal":focus,"chosen":actual,
+                                   "near_source_vertices":int(close.sum()),
+                                   "near_source_vertices_in_nominal_focus":int(close[selected].sum())}
+        focus=actual
+    for r in rows:
+        r.pop("_points");r.pop("_triangles")
+    layers=[{"meshes":r["meshes"],"focus":focus,"clearance":"source_gap" if i==0 else "reference"}
+            for i,r in enumerate(rows)]
+    guides=min(2,len(rows))
+    assembly={"guides":guides,"adaptive":True}
+    if len(rows)>guides and rows[-1]["detail_fraction"]>.25:
+        assembly["details"]={"layer":len(rows)-1,"max_span":.035}
+    # A single sheet may be planar, so do not force the shared affine field.
+    if len(rows)==1:
+        assembly=None
+    return layers,assembly,rows

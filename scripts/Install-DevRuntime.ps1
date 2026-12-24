@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RuntimeVersion = "1.1.9"
+$RuntimeVersion = "1.2.0"
 $PythonVersion = "3.13.5"
 $PipZipappVersion = "26.2.1"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -156,6 +156,9 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
         Copy-Item -LiteralPath $source.FullName -Force -Destination $destination
     }
 
+    $license = Join-Path $solverSource 'lobofit\reference\LICENSE'
+    Copy-Item -LiteralPath $license -Force -Destination (Join-Path $solverTarget 'lobofit\reference\LICENSE')
+
     foreach ($name in @(
         'rbody_v3_loader.py',
         'rbody_b14_adapter.py',
@@ -260,6 +263,7 @@ function Invoke-SolverHealth([string]$PythonExe, [string]$ServerPath, [string]$L
             throw "$Label does not expose required capability '$capability'."
         }
     }
+    if ($health.conversion_backend -ne "lobofit") { throw "$Label did not expose LoBoFit as the active conversion backend." }
     if (-not [string]::Equals([string]$health.production_revision, $ExpectedProductionRevision, [StringComparison]::Ordinal)) {
         throw "$Label reports production revision '$($health.production_revision)'; expected '$ExpectedProductionRevision'."
     }
@@ -271,6 +275,8 @@ function Invoke-SolverHealth([string]$PythonExe, [string]$ServerPath, [string]$L
         torch = '2.10.0'
         numba = '0.65.1'
         llvmlite = '0.47.0'
+        open3d = '0.20.0'
+        sklearn = '1.8.0'
     }
     foreach ($name in $expectedVersions.Keys) {
         $actual = [string]$health.versions.$name
@@ -327,7 +333,7 @@ try {
         '--target', $Packages,
         '--index-url', 'https://pypi.org/simple',
         '--extra-index-url', 'https://download.pytorch.org/whl/cpu',
-        'numpy==2.3.5', 'scipy==1.17.0', 'trimesh==4.11.1', 'torch==2.10.0+cpu', 'numba==0.65.1', 'llvmlite==0.47.0'
+        'numpy==2.3.5', 'scipy==1.17.0', 'trimesh==4.11.1', 'torch==2.10.0+cpu', 'numba==0.65.1', 'llvmlite==0.47.0', 'scikit-learn==1.8.0', 'open3d==0.20.0'
     )
     $pipOutput = Invoke-NativeCaptured 'private-runtime dependency installation' $PythonExe $pipInstallArgs
     $pipText = Get-NativeText $pipOutput
@@ -335,7 +341,7 @@ try {
         foreach ($line in ($pipText -split '\r?\n')) { Write-Host "[RavaFit Runtime]   $line" }
     }
 
-    foreach ($requiredInit in @('numpy\__init__.py','scipy\__init__.py','trimesh\__init__.py','torch\__init__.py','numba\__init__.py','llvmlite\__init__.py')) {
+    foreach ($requiredInit in @('numpy\__init__.py','scipy\__init__.py','trimesh\__init__.py','torch\__init__.py','numba\__init__.py','llvmlite\__init__.py','sklearn\__init__.py','open3d\__init__.py')) {
         $requiredPath = Join-Path $Packages $requiredInit
         if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
             throw "Dependency installation is incomplete; required package entry point is missing: $requiredPath"
