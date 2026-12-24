@@ -100,12 +100,27 @@ def pose_probes(glb,names):
             if not cols:continue
             for angle in angles:
                 vec=np.zeros(3);vec[axis]=np.deg2rad(angle)
-                probes.append((n,pivots[n],cols,Rotation.from_rotvec(vec).as_matrix()))
+                probes.append((n,pivots[n],cols,Rotation.from_rotvec(vec).as_matrix(),np.zeros(3)))
+    # Soft-tissue skeletal controls can translate or scale, not only rotate.
+    # Exercise both directions at modest magnitudes wherever those body
+    # controls exist; these are synthetic stress poses, not game animations.
+    for n in names:
+        if not (n.startswith("j_mune_") or n.startswith("iv_kyokin_phys_") or n.startswith("iv_shiri_") or n=="iv_fukubu_phys"):continue
+        if n not in pivots or n not in by_name:continue
+        descendant=children(by_name[n])
+        cols=[i for i,name in enumerate(names) if by_name.get(name) in descendant]
+        if not cols:continue
+        for axis in range(3):
+            for amount in (-.006,.006):
+                offset=np.zeros(3);offset[axis]=amount
+                probes.append((n,pivots[n],cols,np.eye(3),offset))
+        for scale in (.94,1.06):
+            probes.append((n,pivots[n],cols,np.eye(3)*scale,np.zeros(3)))
     return probes
 
-def posed(v,w,pivot,cols,R):
+def posed(v,w,pivot,cols,R,offset=None):
     mass=w[:,cols].sum(1)[:,None]
-    return v+mass*((v-pivot)@R.T+pivot-v)
+    return v+mass*((v-pivot)@R.T+pivot-v+(0 if offset is None else offset))
 
 def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,capacity,diagnostics=None):
     names=next(iter(skinning.values()))["joint_names"]
@@ -133,13 +148,13 @@ def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,ca
         if not np.array_equal(proposal,W):proposed[name]=proposal
     if not proposed:return {}
     stats={name:{"before":0,"after":0,"worse":False,"probes":0} for name in proposed}
-    for bone,pivot,cols,R in probes:
+    for bone,pivot,cols,R,offset in probes:
         if not np.any(tw[:,cols]>1e-7):continue
-        body=posed(tv,tw,pivot,cols,R)[tf]
+        body=posed(tv,tw,pivot,cols,R,offset)[tf]
         for name,weights in proposed.items():
             W=skinning[name]["weights"];p=positions[name];f=orig.data(name)["F"]
             if not np.any((weights[:,cols]-W[:,cols])!=0):continue
-            a=posed(p,W,pivot,cols,R)[f];b=posed(p,weights,pivot,cols,R)[f]
+            a=posed(p,W,pivot,cols,R,offset)[f];b=posed(p,weights,pivot,cols,R,offset)[f]
             before=len(np.unique(crossings(a,body)[:,0]));after=len(np.unique(crossings(b,body)[:,0]))
             st=stats[name];st["before"]+=before;st["after"]+=after;st["probes"]+=1
             if after>before:st["worse"]=True

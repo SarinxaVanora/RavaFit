@@ -59,3 +59,11 @@ def test_motion_skin_preserves_nonbody_weights():
     proposed=candidate(p,p,w,(v,f,sw),(v,f,tw),4)
     assert np.allclose(proposed[0],[.6,.4,0],atol=1/255)
     assert np.array_equal(proposed[1:],w[1:])
+
+
+def test_soft_tissue_probe_translation_and_scale_are_weighted():
+    from lobofit.motion_skin import posed
+    p=np.array([[1.,0,0],[1.,0,0]])
+    w=np.array([[0,1.],[.5,.5]])
+    out=posed(p,w,np.zeros(3),[1],np.eye(3)*1.06,np.array([.006,0,0]))
+    assert np.allclose(out[:,0],[1.066,1.033])
