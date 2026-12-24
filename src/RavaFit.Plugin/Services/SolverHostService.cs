@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Dalamud.Plugin.Services;
+using RavaFit.Core.Conversion;
 
 namespace RavaFit.Services;
 
@@ -28,6 +29,7 @@ internal sealed class SolverHostService : IDisposable
     private StreamReader? _stdout;
     private long _nextId;
     private volatile string _fitProgress = string.Empty;
+    private volatile SolverHostService? _batchPeer;
 
     public SolverHostService(Configuration config, IPluginLog log)
     {
@@ -39,7 +41,47 @@ internal sealed class SolverHostService : IDisposable
     public string Status { get; private set; } = "Offline";
     public string LastError { get; private set; } = string.Empty;
     public bool ConversionReady { get; private set; }
-    public string FitProgress => _fitProgress;
+    public string FitProgress
+    {
+        get
+        {
+            var peer = _batchPeer;
+            if (peer is null) return _fitProgress;
+            return $"CPU 1: {(_fitProgress.Length == 0 ? "preparing" : _fitProgress)} | CPU 2: {(peer._fitProgress.Length == 0 ? "preparing" : peer._fitProgress)}";
+        }
+    }
+
+    public int FitWorkerCount(int itemCount)
+    {
+        var memory = GC.GetGCMemoryInfo();
+        var available = memory.MemoryLoadBytes > 0
+            ? Math.Max(0, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes)
+            : 0;
+        return OrderedFitBatch.WorkerCount(itemCount, Environment.ProcessorCount, memory.TotalAvailableMemoryBytes, available);
+    }
+
+    public async Task<JsonElement[]> ConvertBatchAsync(IReadOnlyList<string> specs, int workers, Action<int>? completed, CancellationToken cancellationToken)
+    {
+        // The existing host remains the first worker. The optional sibling is
+        // an isolated, single-threaded CPU process using the same runtime/specs.
+        using var peer = workers > 1 && specs.Count > 1 ? new SolverHostService(_config, _log) : null;
+        _batchPeer = peer;
+        try
+        {
+            return await OrderedFitBatch.RunAsync<string, JsonElement>(
+                specs, peer is null ? 1 : 2, async (worker, _, spec, token) =>
+                {
+                    var host = worker == 0 ? this : peer!;
+                    using var reply = await host.CallAsync("convert", new { spec }, token).ConfigureAwait(false);
+                    host._fitProgress = "complete";
+                    return reply.RootElement.Clone();
+                }, completed, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _batchPeer = null;
+        }
+    }
 
     public async Task ProbeAsync()
     {
@@ -142,6 +184,12 @@ internal sealed class SolverHostService : IDisposable
                     throw new InvalidOperationException(error.GetString());
                 return JsonDocument.Parse(response.RootElement.GetRawText());
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // A canceled RPC must not remain active or answer a future request.
+            DisposeProcess();
+            throw;
         }
         finally
         {

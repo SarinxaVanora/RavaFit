@@ -23,6 +23,7 @@ internal sealed class ConversionService
     private sealed record TargetBodyArtifacts(Dictionary<string, string> Glbs, Dictionary<string, string> Mdls);
     private sealed record TargetBodyArtifact(string Glb, string Mdl);
     private sealed record VanillaSourceBodyArtifact(string Glb, string Mdl, string GamePath, string RaceCode);
+    private sealed record PreparedOutfitFit(string SpecPath, string SolvedGlb, string FileName, string BuildDetail, Func<JsonElement, Task> BuildAsync);
 
     public ConversionService(PenumbraService penumbra, IDataManager dataManager, SolverHostService solver, ModelBridgeService bridge, BodyLibraryService bodies, IPluginLog log)
     {
@@ -464,6 +465,7 @@ internal sealed class ConversionService
             var activeSettings = _penumbra.GetCurrentOptionSettings(penumbraMod);
             var appendMaps = new Dictionary<string, (string GroupKey, string SourceOptionKey, string OutputOptionName, Dictionary<string, string> Redirects)>(StringComparer.OrdinalIgnoreCase);
             var targetBodyArtifactCache = new Dictionary<string, TargetBodyArtifact>(StringComparer.Ordinal);
+            var preparedFits = new List<PreparedOutfitFit>(workItems.Length);
 
             for (var index = 0; index < workItems.Length; index++)
             {
@@ -489,7 +491,7 @@ internal sealed class ConversionService
 
                 var fractionStart = (float)index / workItems.Length;
                 var fractionEnd = (float)(index + 1) / workItems.Length;
-                float Step(float local) => 0.04f + ((fractionStart + ((fractionEnd - fractionStart) * local)) * 0.82f);
+                float Step(float local) => 0.04f + ((fractionStart + ((fractionEnd - fractionStart) * local)) * 0.20f);
                 var prefix = $"{index + 1}/{workItems.Length} {model.FileName}";
 
                 var work = CreateWorkDirectory("outfit");
@@ -541,41 +543,37 @@ internal sealed class ConversionService
                 };
                 await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
 
-                SetProgress(ConversionStage.Fitting, Step(0.40f), $"{prefix} — fitting");
-                using var reply = await _solver.CallAsync("convert", new { spec = specPath }, cancellationToken).ConfigureAwait(false);
-                RecordSolverWarnings(reply.RootElement);
-                if (!reply.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
-                    throw new InvalidOperationException($"Solver conversion did not complete successfully for {model.FileName}.");
-                if (!File.Exists(solvedGlb))
-                    throw new FileNotFoundException("Solver did not produce solved.glb.", solvedGlb);
-
-                SetProgress(ConversionStage.Building, Step(0.72f), $"{prefix} — {(transplantTargetBody ? "building model + restoring native body" : "building garment-only model")}");
-                var mdl = await _bridge.ImportAsync(new ModelImportRequest(model.GamePath, physicalMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
-                if (transplantTargetBody)
-                    mdl = await RestoreNativeTargetBodyAsync(mdl, physicalMdl, work, reply.RootElement, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
-                var generated = await _store.WriteAsync(request.ModRoot, model.GamePath, itemRequest.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
-                generatedFiles.Add(generated);
-
-                var appendKey = string.Join("|", itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName);
-                if (!appendMaps.TryGetValue(appendKey, out var append))
+                preparedFits.Add(new PreparedOutfitFit(specPath, solvedGlb, model.FileName, $"{prefix} — {(transplantTargetBody ? "building model + restoring native body" : "building garment-only model")}", async reply =>
                 {
-                    append = (itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
-                    appendMaps[appendKey] = append;
-                }
-                if (!append.Redirects.TryAdd(generated.GamePath, generated.RelativePath))
-                    throw new InvalidOperationException($"The outfit transaction attempted to generate '{generated.GamePath}' more than once.");
+                    var mdl = await _bridge.ImportAsync(new ModelImportRequest(model.GamePath, physicalMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
+                    if (transplantTargetBody)
+                        mdl = await RestoreNativeTargetBodyAsync(mdl, physicalMdl, work, reply, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
+                    var generated = await _store.WriteAsync(request.ModRoot, model.GamePath, itemRequest.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
+                    generatedFiles.Add(generated);
 
-                // Fit-only accessories do not inherit target-body option groups.
-                if (transplantTargetBody && physicalBodySlot is not null)
-                {
-                    var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
-                    var preparedBodyOptions = await _bodies.PrepareTargetBodyOptionsAsync(primarySelection.Target, modelSlot, ResolveBodyRaceCode(primarySelection.Target, modelRaceCode), request.ModRoot, cancellationToken).ConfigureAwait(false);
-                    foreach (var created in preparedBodyOptions.CreatedFiles) generatedSupportFiles.Add(created);
-                    foreach (var group in preparedBodyOptions.Groups)
-                        targetBodyGroups.Add(new V4TargetBodyGroupRequest(
-                            itemRequest.GroupKey, itemRequest.OutputOptionName, group.BodyName, group.Slot, model.GamePath, group.SourceKey, group.Group));
-                }
+                    var appendKey = string.Join("|", itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName);
+                    if (!appendMaps.TryGetValue(appendKey, out var append))
+                    {
+                        append = (itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+                        appendMaps[appendKey] = append;
+                    }
+                    if (!append.Redirects.TryAdd(generated.GamePath, generated.RelativePath))
+                        throw new InvalidOperationException($"The outfit transaction attempted to generate '{generated.GamePath}' more than once.");
+
+                    // Fit-only accessories do not inherit target-body option groups.
+                    if (transplantTargetBody && physicalBodySlot is not null)
+                    {
+                        var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
+                        var preparedBodyOptions = await _bodies.PrepareTargetBodyOptionsAsync(primarySelection.Target, modelSlot, ResolveBodyRaceCode(primarySelection.Target, modelRaceCode), request.ModRoot, cancellationToken).ConfigureAwait(false);
+                        foreach (var created in preparedBodyOptions.CreatedFiles) generatedSupportFiles.Add(created);
+                        foreach (var group in preparedBodyOptions.Groups)
+                            targetBodyGroups.Add(new V4TargetBodyGroupRequest(
+                                itemRequest.GroupKey, itemRequest.OutputOptionName, group.BodyName, group.Slot, model.GamePath, group.SourceKey, group.Group));
+                    }
+                }));
             }
+
+            await FitPreparedOutfitAsync(preparedFits, cancellationToken).ConfigureAwait(false);
 
             var conflicting = appendMaps.Values
                 .GroupBy(x => $"{x.GroupKey}\u001f{x.OutputOptionName}", StringComparer.OrdinalIgnoreCase)
@@ -674,6 +672,7 @@ internal sealed class ConversionService
             var activeSettings = _penumbra.GetCurrentOptionSettings(penumbraMod);
             var appendMaps = new Dictionary<string, (string GroupKey, string SourceOptionKey, string OutputOptionName, Dictionary<string, string> Redirects)>(StringComparer.OrdinalIgnoreCase);
             var targetBodyArtifactCache = new Dictionary<string, TargetBodyArtifact>(StringComparer.Ordinal);
+            var preparedFits = new List<PreparedOutfitFit>(workItems.Length);
 
             for (var index = 0; index < workItems.Length; index++)
             {
@@ -703,7 +702,7 @@ internal sealed class ConversionService
 
                 var fractionStart = (float)index / workItems.Length;
                 var fractionEnd = (float)(index + 1) / workItems.Length;
-                float Step(float local) => 0.04f + ((fractionStart + ((fractionEnd - fractionStart) * local)) * 0.82f);
+                float Step(float local) => 0.04f + ((fractionStart + ((fractionEnd - fractionStart) * local)) * 0.20f);
                 var prefix = $"{index + 1}/{workItems.Length} {model.FileName}";
 
                 var work = CreateWorkDirectory("race-swap");
@@ -784,42 +783,38 @@ internal sealed class ConversionService
                 };
                 await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
 
-                SetProgress(ConversionStage.Fitting, Step(0.40f), $"{prefix} — fitting");
-                using var reply = await _solver.CallAsync("convert", new { spec = specPath }, cancellationToken).ConfigureAwait(false);
-                RecordSolverWarnings(reply.RootElement);
-                if (!reply.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
-                    throw new InvalidOperationException($"Solver conversion did not complete successfully for {model.FileName}.");
-                if (!File.Exists(solvedGlb))
-                    throw new FileNotFoundException("Solver did not produce solved.glb.", solvedGlb);
-
-                SetProgress(ConversionStage.Building, Step(0.72f), $"{prefix} — rebuilding for {targetIdentity.DisplayName}");
-                var mdl = await _bridge.ImportAsync(new ModelImportRequest(targetGamePath, targetTemplateMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
-                if (transplantTargetBody)
-                    mdl = await RestoreNativeTargetBodyAsync(mdl, targetTemplateMdl, work, reply.RootElement, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
-                var generated = await _store.WriteAsync(request.ModRoot, targetGamePath, itemRequest.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
-                generatedFiles.Add(generated);
-
-                var appendKey = string.Join("|", itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName);
-                if (!appendMaps.TryGetValue(appendKey, out var append))
+                preparedFits.Add(new PreparedOutfitFit(specPath, solvedGlb, model.FileName, $"{prefix} — rebuilding for {targetIdentity.DisplayName}", async reply =>
                 {
-                    append = (itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
-                    appendMaps[appendKey] = append;
-                }
-                if (!append.Redirects.TryAdd(generated.GamePath, generated.RelativePath))
-                    throw new InvalidOperationException($"The race-swap transaction attempted to generate '{generated.GamePath}' more than once.");
+                    var mdl = await _bridge.ImportAsync(new ModelImportRequest(targetGamePath, targetTemplateMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
+                    if (transplantTargetBody)
+                        mdl = await RestoreNativeTargetBodyAsync(mdl, targetTemplateMdl, work, reply, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
+                    var generated = await _store.WriteAsync(request.ModRoot, targetGamePath, itemRequest.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
+                    generatedFiles.Add(generated);
 
-                // Accessory body slots provide fitting support only.
-                if (transplantTargetBody && physicalBodySlot is not null)
-                {
-                    var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
-                    var effectiveBodyRace = ResolveRaceSwapBodyRaceCode(primarySelection.Target, targetIdentity.Code);
-                    var preparedBodyOptions = await _bodies.PrepareTargetBodyOptionsAsync(primarySelection.Target, modelSlot, effectiveBodyRace, request.ModRoot, cancellationToken).ConfigureAwait(false);
-                    foreach (var created in preparedBodyOptions.CreatedFiles) generatedSupportFiles.Add(created);
-                    foreach (var group in preparedBodyOptions.Groups)
-                        targetBodyGroups.Add(new V4TargetBodyGroupRequest(
-                            itemRequest.GroupKey, itemRequest.OutputOptionName, group.BodyName, group.Slot, targetGamePath, group.SourceKey, group.Group));
-                }
+                    var appendKey = string.Join("|", itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName);
+                    if (!appendMaps.TryGetValue(appendKey, out var append))
+                    {
+                        append = (itemRequest.GroupKey, itemRequest.SourceOptionKey, itemRequest.OutputOptionName, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+                        appendMaps[appendKey] = append;
+                    }
+                    if (!append.Redirects.TryAdd(generated.GamePath, generated.RelativePath))
+                        throw new InvalidOperationException($"The race-swap transaction attempted to generate '{generated.GamePath}' more than once.");
+
+                    // Accessory body slots provide fitting support only.
+                    if (transplantTargetBody && physicalBodySlot is not null)
+                    {
+                        var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
+                        var effectiveBodyRace = ResolveRaceSwapBodyRaceCode(primarySelection.Target, targetIdentity.Code);
+                        var preparedBodyOptions = await _bodies.PrepareTargetBodyOptionsAsync(primarySelection.Target, modelSlot, effectiveBodyRace, request.ModRoot, cancellationToken).ConfigureAwait(false);
+                        foreach (var created in preparedBodyOptions.CreatedFiles) generatedSupportFiles.Add(created);
+                        foreach (var group in preparedBodyOptions.Groups)
+                            targetBodyGroups.Add(new V4TargetBodyGroupRequest(
+                                itemRequest.GroupKey, itemRequest.OutputOptionName, group.BodyName, group.Slot, targetGamePath, group.SourceKey, group.Group));
+                    }
+                }));
             }
+
+            await FitPreparedOutfitAsync(preparedFits, cancellationToken).ConfigureAwait(false);
 
             var conflicting = appendMaps.Values
                 .GroupBy(x => $"{x.GroupKey}\u001f{x.OutputOptionName}", StringComparer.OrdinalIgnoreCase)
@@ -1254,6 +1249,33 @@ internal sealed class ConversionService
             _log.Warning("RavaFit conversion warning: {Warning}", warning);
             if (!LastWarning.Contains(warning, StringComparison.Ordinal))
                 LastWarning = string.IsNullOrEmpty(LastWarning) ? warning : LastWarning + "\n" + warning;
+        }
+    }
+
+    private async Task FitPreparedOutfitAsync(IReadOnlyList<PreparedOutfitFit> fits, CancellationToken cancellationToken)
+    {
+        var workers = _solver.FitWorkerCount(fits.Count);
+        SetProgress(ConversionStage.Fitting, 0.25f, $"Fitting {fits.Count} model(s) on {workers} CPU worker(s)");
+        var replies = await _solver.ConvertBatchAsync(fits.Select(fit => fit.SpecPath).ToArray(), workers,
+            finished => SetProgress(ConversionStage.Fitting, 0.25f + 0.50f * finished / fits.Count,
+                $"Fitting {finished}/{fits.Count} model(s) complete"), cancellationToken).ConfigureAwait(false);
+
+        // Validate every original-input solver result before touching mod files.
+        for (var index = 0; index < fits.Count; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var reply = replies[index];
+            RecordSolverWarnings(reply);
+            if (!reply.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+                throw new InvalidOperationException($"Solver conversion did not complete successfully for {fits[index].FileName}.");
+            if (!File.Exists(fits[index].SolvedGlb))
+                throw new FileNotFoundException("Solver did not produce solved.glb.", fits[index].SolvedGlb);
+        }
+        for (var index = 0; index < fits.Count; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SetProgress(ConversionStage.Building, 0.75f + 0.13f * index / fits.Count, fits[index].BuildDetail);
+            await fits[index].BuildAsync(replies[index]).ConfigureAwait(false);
         }
     }
 
