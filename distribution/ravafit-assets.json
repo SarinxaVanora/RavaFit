@@ -3,8 +3,8 @@
   "runtime": {
     "version": "1.2.3",
     "url": "https://media.githubusercontent.com/media/SarinxaVanora/RavaFit/master/distribution/assets/RavaFit.Runtime.win-x64.1.2.3.zip",
-    "sha256": "2892ddd6a7741a438ac0aaa0a082b3df339977903517e986f9d84c22a72ec230",
-    "size": 315563949,
+    "sha256": "8b1c4e35fef493aff40c2d79da8590b48c151c83f50f97bc66ba5a7502243c82",
+    "size": 315636594,
     "productionRevision": "1.2.3-lobofit-native",
     "minimumPluginVersion": "1.1.7"
   },
