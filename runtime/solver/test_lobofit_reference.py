@@ -852,3 +852,54 @@ def test_fused_cpu_projection_is_exact_and_reference_override_works(monkeypatch)
         values.append((out.detach(),dp,dw))
     assert cpu_projection._available is True
     for a,b in zip(*values):torch.testing.assert_close(a,b,atol=0,rtol=0)
+
+
+def test_disjoint_cpu_curve_batch_preserves_exact_features_gradients_and_solve(monkeypatch):
+    from lobofit.reference.mesh_Geo import MeshTopology
+    from lobofit.reference.Loss_def import compute_chain_feats_loss
+    from lobofit.solve import solve
+
+    v,f=tube(.14)
+    topo=MeshTopology(len(v),f)
+    topo.to_tensor('cpu')
+    reference=torch.tensor(v).float()
+    gt,w,n=topo.compute_curve_adj_cos(reference,True)
+    assert n==2
+    generator=torch.Generator().manual_seed(91)
+    probe=reference+.01*torch.randn(reference.shape,generator=generator)
+    outcomes=[]
+    for mode in ('reference','fused'):
+        monkeypatch.setenv('RAVAFIT_CPU_CURVE',mode)
+        x=probe.clone().requires_grad_()
+        cs,_,count=topo.compute_curve_adj_cos(x,False)
+        loss=compute_chain_feats_loss(cs,gt,count,w)
+        grad=torch.autograd.grad(loss,x)[0]
+        outcomes.append((loss.detach(),grad))
+    assert topo._curve_probe_passed is True
+    assert all(torch.equal(a,b) for a,b in zip(*outcomes))
+    result=[]
+    for mode in ('reference','fused'):
+        monkeypatch.setenv('RAVAFIT_CPU_CURVE',mode)
+        fit=solve(build_layer(v,f,'all',1),body(),body(),steps=40,collision_updates=2)
+        result.append(fit)
+    for key in ('initial','coarse','lifted','raw','fitted','blending'):
+        assert torch.equal(getattr(result[0],key),getattr(result[1],key))
+    assert result[0].optimization==result[1].optimization
+
+
+def test_overlapping_curve_groups_use_reference_order(monkeypatch):
+    from lobofit.reference.mesh_Geo import MeshTopology
+    v,f=tube(.14)
+    topo=MeshTopology(len(v),f)
+    topo.to_tensor('cpu')
+    topo.curve_cycle_links=(2,[np.array([[0,1],[1,2],[2,0]]),np.array([[2,3],[3,4],[4,2]])])
+    topo.compute_curve_adj_cos(torch.tensor(v).float(),False)
+    assert topo._curve_probe_passed is False
+
+
+def test_fused_cpu_frame_backward_matches_reference_for_realistic_shapes(monkeypatch):
+    from lobofit.reference import cpu_projection
+    for n in (257,1060,3080,7185,16000):
+        assert cpu_projection._backward_probe(n,24)
+    monkeypatch.setenv('RAVAFIT_CPU_BACKWARD','reference')
+    assert not cpu_projection._backward_is_exact(257,24)

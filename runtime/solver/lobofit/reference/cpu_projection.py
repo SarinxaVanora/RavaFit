@@ -43,6 +43,67 @@ def _frame_gradient(gradient, scale, x, y, z):
     return out
 
 
+@njit(cache=True,fastmath=False,nogil=True)
+def _frame_backward(g,w,points,s,x,y,z):
+    """Fuse rank-one weight products, frame transpose and 3-term dot products."""
+    n,k=w.shape
+    dp=np.empty_like(points)
+    dw=np.empty_like(w)
+    for i in range(n):
+        a,b,c=g[i,0],g[i,1],g[i,2]
+        for j in range(k):
+            dw[i,j]=(a*points[i,j,0]+b*points[i,j,1])+c*points[i,j,2]
+            q,r,t=w[i,j]*a,w[i,j]*b,w[i,j]*c
+            dp[i,j,0]=((q*x[j,0]+r*x[j,1])+t*x[j,2])*s[j,0]
+            dp[i,j,1]=((q*y[j,0]+r*y[j,1])+t*y[j,2])*s[j,0]
+            dp[i,j,2]=((q*z[j,0]+r*z[j,1])+t*z[j,2])*s[j,0]
+    return dp,dw
+
+
+_backward_available={}
+
+
+def _reference_backward(gradient,points,s,x,y,z,w):
+    gradient=gradient.unsqueeze(-2)
+    dw=torch.matmul(gradient,points.transpose(-1,-2)).squeeze(-2)
+    dpoints=torch.matmul(w.unsqueeze(-1),gradient)
+    dp=torch.from_numpy(_frame_gradient(dpoints.detach().numpy(),s.numpy(),x.numpy(),y.numpy(),z.numpy()))
+    return dp,dw
+
+
+def _fast_backward(gradient,points,s,x,y,z,w):
+    dp,dw=_frame_backward(gradient.detach().contiguous().numpy(),w.detach().numpy(),points.detach().numpy(),
+                          s.numpy(),x.numpy(),y.numpy(),z.numpy())
+    return torch.from_numpy(dp),torch.from_numpy(dw)
+
+
+def _backward_probe(n,k):
+    # PyTorch can dispatch a different matrix kernel at a different shape
+    # or thread count. Test both derivatives locally for every used shape.
+    generator=torch.Generator(device='cpu').manual_seed(92)
+    points=torch.randn(n,k,3,generator=generator,dtype=torch.float32)
+    w=torch.randn(n,k,generator=generator,dtype=torch.float32)
+    g=torch.randn(n,3,generator=generator,dtype=torch.float32)
+    x,y,z=[torch.randn(k,3,generator=generator,dtype=torch.float32) for _ in range(3)]
+    s=torch.rand(k,1,generator=generator,dtype=torch.float32)
+    ref=_reference_backward(g,points,s,x,y,z,w)
+    fused=_fast_backward(g,points,s,x,y,z,w)
+    return all(torch.equal(a,b) for a,b in zip(ref,fused))
+
+
+def _backward_is_exact(n,k):
+    if os.environ.get('RAVAFIT_CPU_BACKWARD')=='reference':
+        return False
+    key=(n,k,torch.get_num_threads())
+    if key not in _backward_available:
+        try:
+            _backward_available[key]=_backward_probe(n,k)
+        except Exception as ex:
+            print(f'[LoBoFit] CPU backward probe failed; using reference gradient: {ex}',file=sys.stderr,flush=True)
+            _backward_available[key]=False
+    return _backward_available[key]
+
+
 class _FixedFrameProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx,p,j,s,x,y,z,w):
@@ -54,10 +115,10 @@ class _FixedFrameProjection(torch.autograd.Function):
     @once_differentiable
     def backward(ctx,gradient):
         points,s,x,y,z,w=ctx.saved_tensors
-        gradient=gradient.unsqueeze(-2)
-        dw=torch.matmul(gradient,points.transpose(-1,-2)).squeeze(-2)
-        dpoints=torch.matmul(w.unsqueeze(-1),gradient)
-        dp=torch.from_numpy(_frame_gradient(dpoints.detach().numpy(),s.numpy(),x.numpy(),y.numpy(),z.numpy()))
+        if _backward_is_exact(*w.shape):
+            dp,dw=_fast_backward(gradient,points,s,x,y,z,w)
+        else:
+            dp,dw=_reference_backward(gradient,points,s,x,y,z,w)
         return dp,None,None,None,None,None,dw
 
 

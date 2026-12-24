@@ -33,13 +33,15 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          lfs: true
+          lfs: false
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
 
-      - name: Ensure Git LFS content is hydrated
+      - name: Hydrate only the required unified body catalogue
         shell: pwsh
         run: |
           git lfs install --local
-          git lfs pull
+          git lfs pull --include="distribution/assets/Bodies.rbody" --exclude=""
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v6
@@ -108,8 +110,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.6") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.6)."
+          if ($manifest.runtime.version -ne "1.2.7") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.7)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."

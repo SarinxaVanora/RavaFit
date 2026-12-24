@@ -30,7 +30,7 @@ internal sealed class SolverHostService : IDisposable
     private StreamReader? _stdout;
     private long _nextId;
     private volatile string _fitProgress = string.Empty;
-    private volatile SolverHostService? _batchPeer;
+    private volatile SolverHostService[]? _batchPeers;
 
     public SolverHostService(Configuration config, IPluginLog log)
     {
@@ -46,9 +46,16 @@ internal sealed class SolverHostService : IDisposable
     {
         get
         {
-            var peer = _batchPeer;
-            if (peer is null) return _fitProgress;
-            return $"CPU 1: {(_fitProgress.Length == 0 ? "preparing" : _fitProgress)} | CPU 2: {(peer._fitProgress.Length == 0 ? "preparing" : peer._fitProgress)}";
+            var peers = _batchPeers;
+            if (peers is null || peers.Length == 0) return _fitProgress;
+            var statuses = new string[peers.Length + 1];
+            statuses[0] = $"CPU 1: {(_fitProgress.Length == 0 ? "preparing" : _fitProgress)}";
+            for (var index = 0; index < peers.Length; index++)
+            {
+                var progress = peers[index]._fitProgress;
+                statuses[index + 1] = $"CPU {index + 2}: {(progress.Length == 0 ? "preparing" : progress)}";
+            }
+            return string.Join(" | ", statuses);
         }
     }
 
@@ -103,6 +110,7 @@ internal sealed class SolverHostService : IDisposable
         }
         var processors = Environment.ProcessorCount;
         var workers = OrderedFitBatch.WorkerCount(itemCount, processors, total, available);
+        if (!live) workers = Math.Min(workers, 2);
         const double gib = 1024.0 * 1024 * 1024;
         _log.Information("RavaFit fit batch: {Models} model(s), {Workers} worker(s), {Processors} logical CPU(s), {TotalGiB:F1} GiB total, {AvailableGiB:F1} GiB available ({MemorySource}).",
             itemCount, workers, processors, total / gib, available / gib, live ? "live RAM/commit" : "GC fallback");
@@ -111,16 +119,17 @@ internal sealed class SolverHostService : IDisposable
 
     public async Task<JsonElement[]> ConvertBatchAsync(IReadOnlyList<string> specs, int workers, Action<int>? completed, CancellationToken cancellationToken)
     {
-        // The existing host remains the first worker. The optional sibling is
-        // an isolated, single-threaded CPU process using the same runtime/specs.
-        using var peer = workers > 1 && specs.Count > 1 ? new SolverHostService(_config, _log) : null;
-        _batchPeer = peer;
+        // The existing host remains the first worker. Each additional host
+        // is an isolated single-threaded CPU process; results remain ordered.
+        var count = Math.Min(Math.Clamp(workers, 1, 3), Math.Max(specs.Count, 1));
+        var peers = Enumerable.Range(0, count - 1).Select(_ => new SolverHostService(_config, _log)).ToArray();
+        _batchPeers = peers;
         try
         {
             return await OrderedFitBatch.RunAsync<string, JsonElement>(
-                specs, peer is null ? 1 : 2, async (worker, _, spec, token) =>
+                specs, count, async (worker, _, spec, token) =>
                 {
-                    var host = worker == 0 ? this : peer!;
+                    var host = worker == 0 ? this : peers[worker - 1];
                     using var reply = await host.CallAsync("convert", new { spec }, token).ConfigureAwait(false);
                     host._fitProgress = "complete";
                     return reply.RootElement.Clone();
@@ -128,7 +137,8 @@ internal sealed class SolverHostService : IDisposable
         }
         finally
         {
-            _batchPeer = null;
+            _batchPeers = null;
+            foreach (var peer in peers) peer.Dispose();
         }
     }
 

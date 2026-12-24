@@ -28,7 +28,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          lfs: true
+          lfs: false
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+      - name: Hydrate only the required unified body catalogue
+        shell: bash
+        run: |
+          git lfs install --local
+          git lfs pull --include="distribution/assets/Bodies.rbody" --exclude=""
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
@@ -54,4 +61,4 @@ jobs:
           python -u scripts/LoBoFitParallelQuality.py \
             --runtime runtime \
             --catalogue distribution/assets/Bodies.rbody \
-            --source runtime/b14_frozen/inputs/Original_outfit.glb
+            --source runtime/b14_frozen/inputs/Original_outfit.glb --workers 3

@@ -14,12 +14,16 @@ public sealed class OrderedFitBatchTests
     [InlineData(4, 8, 16, 4, 1)]
     [InlineData(4, 8, 16, 0, 1)]
     [InlineData(4, 8, 16, 6, 2)]
-    [InlineData(12, 32, 64, 40, 2)]
+    [InlineData(12, 32, 64, 40, 3)]
+    [InlineData(3, 8, 24, 10, 3)]
+    [InlineData(3, 6, 32, 20, 2)]
+    [InlineData(3, 8, 24, 9, 2)]
+    [InlineData(2, 16, 64, 40, 2)]
     public void WorkerBudgetReservesResources(int count, int cores, int total, int available, int expected)
         => Assert.Equal(expected, OrderedFitBatch.WorkerCount(count, cores, total * GiB, available * GiB));
 
     [Theory]
-    [InlineData(32, 18, 24, 18, 2)]
+    [InlineData(32, 18, 24, 18, 3)]
     [InlineData(32, 18, 4, 4, 1)]
     [InlineData(16, 4, 20, 4, 1)]
     [InlineData(16, 8, 0, 0, 1)]
@@ -48,6 +52,27 @@ public sealed class OrderedFitBatchTests
         releaseFirst.TrySetResult();
         Assert.Equal(new[] { 20, 40, 60 }, await batch.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(new[] { 1, 2, 3 }, progress);
+    }
+
+    [Fact]
+    public async Task ThreeIndependentWorkersStartConcurrentlyAndKeepResultOrder()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slots = new System.Collections.Concurrent.ConcurrentDictionary<int,int>();
+        var startedCount = 0;
+        var batch = OrderedFitBatch.RunAsync<int, int>([1, 2, 3], 3, async (worker, index, value, token) =>
+        {
+            slots.TryAdd(worker, index);
+            if (Interlocked.Increment(ref startedCount) == 3) started.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return value * 10;
+        });
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, slots.Count);
+        Assert.False(batch.IsCompleted);
+        release.TrySetResult();
+        Assert.Equal(new[] { 10, 20, 30 }, await batch.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]

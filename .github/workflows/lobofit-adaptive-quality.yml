@@ -27,7 +27,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          lfs: true
+          lfs: false
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+      - name: Hydrate only the required unified body catalogue
+        shell: bash
+        run: |
+          git lfs install --local
+          git lfs pull --include="distribution/assets/Bodies.rbody" --exclude=""
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

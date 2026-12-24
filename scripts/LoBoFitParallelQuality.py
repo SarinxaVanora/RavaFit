@@ -1,4 +1,4 @@
-"""Two independent full production fits, serial versus concurrent on the same host."""
+"""Independent full production fits, serial versus concurrent on the same host."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--catalogue", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--workers", choices=(2,3), type=int, default=2)
     args = parser.parse_args()
     harness = Path(__file__).with_name("LoBoFitAcceptance.py")
     with tempfile.TemporaryDirectory(prefix="lobofit-parallel-quality-") as root:
@@ -41,16 +42,18 @@ def main():
         serial = [convert("serial-1"), convert("serial-2")]
         serial_time = time.perf_counter() - started
         started = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            parallel = list(pool.map(convert, ["parallel-1", "parallel-2"]))
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            parallel = list(pool.map(convert, [f"parallel-{i+1}" for i in range(args.workers)]))
         parallel_time = time.perf_counter() - started
         if len(set(serial + parallel)) != 1:
             raise RuntimeError(f"Parallel fit changed full native output: {serial} vs {parallel}")
+        equivalent_serial_seconds=serial_time*args.workers/len(serial)
         print("LOBOFIT_PARALLEL_QUALITY_OK", json.dumps({
-            "serial_seconds": serial_time, "parallel_seconds": parallel_time,
-            "speedup": serial_time / parallel_time, "sha256": serial[0],
-            "parallel_jobs": 2}), flush=True)
-        if parallel_time >= serial_time * 0.95:
+            "serial_seconds": serial_time, "serial_jobs": len(serial),
+            "equivalent_serial_seconds": equivalent_serial_seconds, "parallel_seconds": parallel_time,
+            "speedup": equivalent_serial_seconds / parallel_time, "sha256": serial[0],
+            "parallel_jobs": args.workers}), flush=True)
+        if parallel_time >= equivalent_serial_seconds * 0.95:
             raise RuntimeError("Parallel fit has not demonstrated a meaningful wall-clock improvement")
 
 
