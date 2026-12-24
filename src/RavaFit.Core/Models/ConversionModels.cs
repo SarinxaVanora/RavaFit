@@ -24,6 +24,9 @@ public sealed record RoundTripRequest(
     string SourceMdlPath,
     string OutputOptionName);
 
+// Optional per-region body choices are fitting references only, not native replacements.
+public sealed record FitSupportSelection(string Slot, BodyVariantInfo? Source, BodyVariantInfo? Target);
+
 public sealed record ConversionRequest(
     string ModDirectory,
     string ModName,
@@ -35,7 +38,8 @@ public sealed record ConversionRequest(
     string OutputOptionName,
     string? PrimaryBodySlot = null,
     bool? SourceContainsBody = null,
-    bool? TransplantTargetBody = null);
+    bool? TransplantTargetBody = null,
+    IReadOnlyList<FitSupportSelection>? SupportContext = null);
 
 public sealed record GarmentCoverageSlot(
     string Slot,
@@ -68,4 +72,5 @@ public sealed record RaceSwapConversionRequest(
     string TargetRaceCode,
     string? PrimaryBodySlot = null,
     bool? SourceContainsBody = null,
-    bool? TransplantTargetBody = null);
+    bool? TransplantTargetBody = null,
+    IReadOnlyList<FitSupportSelection>? SupportContext = null);

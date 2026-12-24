@@ -342,6 +342,7 @@ internal sealed class ConversionService
                 target_body_glbs = targetBodies.Glbs,
                 output_glb = solvedGlb,
                 source_body_mode = useVanillaSourceBody ? "vanilla" : "rbody",
+                support_context = BuildSupportContext(request.SupportContext, modelRaceCode, modelRaceCode),
                 source_contains_body = sourceContainsBody,
                 transplant_target_body = transplantTargetBody,
                 fit_only = fitOnly,
@@ -527,6 +528,7 @@ internal sealed class ConversionService
                     target_body_glbs = targetBodies.Glbs,
                     output_glb = solvedGlb,
                     source_body_mode = useVanillaSourceBody ? "vanilla" : "rbody",
+                    support_context = BuildSupportContext(itemRequest.SupportContext, modelRaceCode, modelRaceCode),
                     source_contains_body = sourceContainsBody,
                     transplant_target_body = transplantTargetBody,
                     fit_only = fitOnly,
@@ -764,6 +766,7 @@ internal sealed class ConversionService
                     race_skeleton_retarget = skeletonRetarget,
                     source_race_code = sourceRaceCode,
                     target_race_code = targetIdentity.Code,
+                    support_context = BuildSupportContext(itemRequest.SupportContext, sourceRaceCode, targetIdentity.Code),
                     target_body_glbs = targetBodies.Glbs,
                     output_glb = solvedGlb,
                     source_contains_body = sourceContainsBody,
@@ -1091,6 +1094,31 @@ internal sealed class ConversionService
         var bodyCount = graftReply.RootElement.TryGetProperty("body_meshes", out var bodyMeshes) && bodyMeshes.ValueKind == JsonValueKind.Array ? bodyMeshes.GetArrayLength() : 0;
         _log.Information("RavaFit restored {BodyMeshCount} native RBODY mesh group(s) after Penumbra model import.", bodyCount);
         return await File.ReadAllBytesAsync(graftedPath, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool CompatibleTemporarySupport(BodyVariantInfo? variant, string slot, string race, string otherRace)
+    {
+        if (variant is null || !string.Equals(variant.Slot, slot, StringComparison.OrdinalIgnoreCase)) return false;
+        var identity = CharacterRaceCatalog.FromCode(race);
+        var other = CharacterRaceCatalog.FromCode(otherRace);
+        if (identity is null || !variant.SupportsGender(identity.Gender)) return false;
+        if (slot == BodySlots.Legs && identity.IsMale && other is not null && !other.IsMale && !variant.IsSmallclothesSupport) return false;
+        return variant.RaceCodes.Contains(race, StringComparer.OrdinalIgnoreCase)
+               || (slot == BodySlots.Feet && race == "1201" && variant.RaceCodes.Contains("1101", StringComparer.OrdinalIgnoreCase));
+    }
+
+    // These selections are only consulted when a partial body family lacks a
+    // temporary region. They never enter the native graft list.
+    private static object BuildSupportContext(IReadOnlyList<FitSupportSelection>? context, string sourceRace, string targetRace)
+    {
+        var rows = context ?? [];
+        return new
+        {
+            source = rows.Where(row => CompatibleTemporarySupport(row.Source, row.Slot, sourceRace, targetRace)).Select(row => new
+            { slot = row.Slot, rbody = row.Source!.RBodyPath, body = row.Source.BodyId, variant = row.Source.VariantId }).ToArray(),
+            target = rows.Where(row => CompatibleTemporarySupport(row.Target, row.Slot, targetRace, sourceRace)).Select(row => new
+            { slot = row.Slot, rbody = row.Target!.RBodyPath, body = row.Target.BodyId, variant = row.Target.VariantId }).ToArray(),
+        };
     }
 
     private static void ValidateStandardBodySelections(IEnumerable<SlotConversionSelection> slots, string modelRaceCode, bool useVanillaSourceBody = false)
