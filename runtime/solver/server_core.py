@@ -650,7 +650,8 @@ def _convert(payload):
         raise FileNotFoundError(spec_path)
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     from lobofit.production import convert
-    return convert(spec, production)
+    from lobofit.batch_seams import finalize
+    return finalize(spec_path,spec,convert(spec, production),production)
 
 
 METHODS = {

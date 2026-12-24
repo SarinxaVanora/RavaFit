@@ -1,0 +1,61 @@
+import numpy as np
+from lobofit.seams import joined_layout
+
+
+def test_join_only_reversed_unique_cross_part_edges():
+    v=np.array([[0,0,0],[1,0,0],[0,1,0],[1,0,0],[0,0,0],[0,-1,0]],dtype=np.float32)
+    f=np.array([[0,1,2],[3,4,5]])
+    a,b,m,n=joined_layout(v,f,[(0,3),(3,6)])
+    assert n==1 and len(a)==4 and m[0]==m[4] and m[1]==m[3]
+    assert np.array_equal(a[m],v)
+    a,b,m,n=joined_layout(v,f[:,::-1][[0,1]],[(0,3),(3,6)])
+    assert n==1
+    same=np.array([[0,1,2],[4,3,5]])
+    assert joined_layout(v,same,[(0,3),(3,6)])[2] is None
+    v2=np.vstack([v, v[3:]])
+    f2=np.vstack([f,[[6,7,8]]])
+    assert joined_layout(v2,f2,[(0,3),(3,6),(6,9)])[2] is None
+
+
+def test_cross_boundary_matching_and_local_relaxation():
+    from lobofit.seams import cross_domain_edges,seam_groups,relax_boundary
+    a=dict(V=np.array([[0,0,0],[.01,0,0],[0,.01,0]],np.float32),F=np.array([[0,1,2]]))
+    b=dict(V=np.array([[.01,0,0],[0,0,0],[0,-.01,0]],np.float32),F=np.array([[0,1,2]]))
+    pairs=cross_domain_edges({'a':a,'b':b})
+    assert len(pairs)==2 and len(seam_groups(pairs))==2
+    p=np.array([0,0,.001])
+    v=relax_boundary(a,a['V'],{0:p})
+    assert np.allclose(v[0],p) and 0<v[1,2]<.001
+
+def test_batch_membership_requires_shared_work_artifact(tmp_path):
+    import json
+    from lobofit.batch_seams import discover_batch
+    root=tmp_path
+    def make(name,refs,context=None):
+        folder=root/("20260101-000000-outfit-"+name);folder.mkdir()
+        d={"source_glb":str(folder/"source.glb"),"output_glb":str(folder/"solved.glb"),
+           "source_race_code":"0201","target_race_code":"0201","support_context":context or {},
+           "target_body_glbs":refs}
+        p=folder/"conversion.json";p.write_text(json.dumps(d))
+        return p,d
+    a,ad=make("a",{})
+    shared=str(a.parent/"target-body-legs.glb");ad["target_body_glbs"]={"Legs":shared};a.write_text(json.dumps(ad))
+    b,bd=make("b",{"Legs":shared})
+    c,cd=make("c",{"Legs":str(root/"20260101-000000-outfit-c"/"target-body-legs.glb")})
+    e,ed=make("d",{"Legs":shared},{"different":True})
+    assert set(discover_batch(a,ad))=={a,b}
+    assert set(discover_batch(b,bd))=={a,b}
+    assert set(discover_batch(c,cd))=={c}
+    assert set(discover_batch(e,ed))=={e}
+
+
+def test_motion_skin_preserves_nonbody_weights():
+    from lobofit.motion_skin import candidate
+    v=np.array([[0,0,0],[.05,0,0],[0,.05,0]])
+    f=np.array([[0,1,2]])
+    sw=np.tile([.8,.2,0.],(3,1));tw=np.tile([.6,.4,0.],(3,1))
+    p=np.array([[.01,.01,.001],[.02,.01,.001],[.01,.02,.03]])
+    w=np.vstack(([.8,.2,0.],[0,0,1.],[.8,.2,0.]))
+    proposed=candidate(p,p,w,(v,f,sw),(v,f,tw),4)
+    assert np.allclose(proposed[0],[.6,.4,0],atol=1/255)
+    assert np.array_equal(proposed[1:],w[1:])

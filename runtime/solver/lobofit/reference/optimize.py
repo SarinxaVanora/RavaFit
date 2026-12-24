@@ -5,6 +5,7 @@ from .mesh_Geo import LaplacianOperator, MeshTopology
 from .object_Handle import BodyMesh, GarmentMesh
 from .data_IO import float_numpy_to_tensor, int_numpy_to_tensor, float_tensor_to_numpy
 from .Loss_def import compute_feats_loss, compute_loss_collision
+from .cpu_deformer import try_deformer_regularized
 
 W_SCALE = 0.1
 
@@ -81,7 +82,15 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
                 dhits_update = False
 
         DeformerOpt.zero_grad()
-        new_inv = GDeformer(if_opt_w=if_opt_w)
+        fused=None
+        if if_opt_w and type(GDeformer) is GarmentDeformer:
+            fused=try_deformer_regularized(GDeformer.delta_abk,GDeformer.delta_weight,
+                GDeformer.src_abk,GDeformer.ini_weight,GDeformer.joints,GDeformer.joints_ls,
+                GDeformer.joints_lx,GDeformer.joints_ly,GDeformer.joints_lz,GDeformer.w_scale)
+        if fused is None:
+            new_inv = GDeformer(if_opt_w=if_opt_w)
+        else:
+            new_inv,loss_k,loss_w=fused
 
         # similarity constraints
         loss_bend = GDeformer.bend_metric(new_inv, mesh_topo, gt_bend_angle, bend_wei)
@@ -93,8 +102,9 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
         #loss_tpe = GDeformer.tangent_point_energy(new_inv, mesh_topo)
 
         # regularization
-        loss_k = GDeformer.reg_k()
-        loss_w = GDeformer.reg_w()
+        if fused is None:
+            loss_k = GDeformer.reg_k()
+            loss_w = GDeformer.reg_w()
 
         # collision penalty
         if itt < iter_update_hits:

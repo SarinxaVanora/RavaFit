@@ -272,6 +272,8 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
             if set(positions)!=expected:
                 raise ValueError("Garment correspondence did not cover selected layers")
             body=tgt_body.vertices[tgt_body.faces]
+            from .seams import reconcile_local
+            positions,seam_report=reconcile_local(original,positions,body)
             review=inspect_final_geometry(original,positions,body)
             warnings=[]
             for name,coords in positions.items():
@@ -330,6 +332,35 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                 shutil.copyfile(garment,final)
                 graft={"enabled":False}
                 export._audit_garment_integrity(src_path,final,body_meshes,set(retirement))
+            motion_report={}
+            if transplant:
+                # Source skin attachment and articulated target clearance
+                # must both justify any change to authored garment weights.
+                from .motion_skin import surface as motion_surface, audit_fit as audit_motion
+                from multi_primitive_glb import mesh_domains
+                motion_target=export.GLB(final)
+                joint_names=next(iter(skinning.values()))["joint_names"]
+                motion_src=motion_surface(original,sorted(body_meshes),joint_names)
+                motion_tgt=motion_surface(motion_target,[r["name"] for r in graft["inserted"]],joint_names)
+                if motion_src is not None and motion_tgt is not None:
+                    def capacity(name):
+                        _,domains,_=mesh_domains(source,name)
+                        return min(4*sum(j is not None for j in domain.joints_accessors) for domain in domains)
+                    checks={}
+                    corrected=audit_motion(original,positions,skinning,source,motion_target,motion_src,motion_tgt,capacity,checks)
+                    motion_report={"sampled_pose_crossings":checks,"adjusted_meshes":sorted(corrected)}
+                    if corrected:
+                        for name,val in corrected.items():
+                            skinning[name]["weights"]=val["weights"]
+                            skinning[name]["stage"].update(exact_source_weight_preserve=False,motion_pose_clearance=val["pose_audit"])
+                        corrected_path=d/"motion-checked.glb"
+                        changed={n:positions[n] for n in corrected}
+                        export._patch_positions_and_detach_body(final,corrected_path,changed,{n:skinning[n] for n in corrected},set())
+                        # No geometry, UV, topology, material or unrelated
+                        # weights may change during the motion-only pass.
+                        graft["garment_integrity"]=export._audit_garment_integrity(src_path,corrected_path,body_meshes,set(retirement)|set(corrected))
+                        corrected_path.replace(final)
+                        print(f"[LoBoFit] Motion-aware anatomical weights accepted for {len(corrected)} garment mesh(es).",file=sys.stderr,flush=True)
             if transplant:
                 # Independently verify the actual serialized body, including any
                 # retained native adornment. No contact-only support can leak.
@@ -387,7 +418,8 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),"cpu_projection":diagnostic.get("cpu_projection",{}),
                              "full_reference_retry_reason":retry_reason,"reference_schedule_complete":full_schedule,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
                              "omitted_redundant_anatomical_shells":omitted_overlay,"authored_foot_pose":foot_evidence,
-                             "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
+                             "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement,
+                             "motion_skinning":motion_report,"authored_seams":seam_report},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
             result=export._strict_json_safe(result)
             report_path=out.with_suffix(".ravafit.json")

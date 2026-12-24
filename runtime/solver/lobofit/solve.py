@@ -39,6 +39,10 @@ class Layer:
     # Source pose can differ from the pose used to derive the fit region.
     canonical: np.ndarray | None = None
     clearance: str = "reference"
+    authored_vertices: np.ndarray | None = None
+    authored_faces: np.ndarray | None = None
+    authored_to_joined: np.ndarray | None = None
+    joined_edges: int = 0
 
 
 @dataclass(frozen=True)
