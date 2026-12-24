@@ -18,7 +18,11 @@ permissions:
 
 jobs:
   reference:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -28,9 +32,11 @@ jobs:
           cache: pip
           cache-dependency-path: runtime/solver/lobofit/requirements.txt
       - name: Install CPU dependencies
+        shell: bash
         run: |
-          python -m pip install 'torch>=2.10,<3' --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -r runtime/solver/lobofit/requirements.txt pytest
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.3.5 scipy==1.17.0 trimesh==4.11.1 numba==0.65.1 llvmlite==0.47.0 scikit-learn==1.8.0 pytest
+          if [ "$RUNNER_OS" = "Linux" ]; then python -m pip install open3d-cpu==0.20.0; else python -m pip install open3d==0.20.0; fi
       - name: Exercise the optional solver with synthetic inputs
         working-directory: runtime/solver
         env:
