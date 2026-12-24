@@ -123,6 +123,10 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
     export._reset_b14_runtime_caches()
     names = export._rig_names_from_loaded_glb(source,spec.get("rig_mesh"))
     fit_spec = complete_slots(dict(spec, model_slot=model_slot))
+    omitted_support = fit_spec.get("omitted_temporary_support",[])
+    if omitted_support:
+        labels = ", ".join(f"{row['slot']} ({'/'.join(row['unavailable'])})" for row in omitted_support)
+        print(f"[LoBoFit] Optional support unavailable, fitting selected regions only: {labels}",file=sys.stderr,flush=True)
     metadata_spec = dict(spec, slots=[])
     for row in fit_spec["slots"]:
         if row.get("temporary_support"):
@@ -277,7 +281,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),"cpu_projection":diagnostic.get("cpu_projection",{}),
                              "full_reference_retry_reason":retry_reason,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
                              "omitted_redundant_anatomical_shells":omitted_overlay,
-                             "support_slots":fit_spec["slots"],"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
+                             "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
             result=export._strict_json_safe(result)
             report_path=out.with_suffix(".ravafit.json")

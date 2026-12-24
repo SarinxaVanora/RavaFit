@@ -142,6 +142,14 @@ jobs:
             --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody") `
             --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb")
           if ($LASTEXITCODE -ne 0) { throw "Installed runtime app-facing convert smoke failed." }
+          foreach ($slot in @("Chest", "Legs")) {
+              & $python -I -u ./scripts/LoBoFitRuntimeSmoke.py `
+                --runtime $installed `
+                --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody") `
+                --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb") `
+                --partial-slot $slot
+              if ($LASTEXITCODE -ne 0) { throw "Installed runtime partial $slot convert failed." }
+          }
           # Run preparation again against the existing cache, including nested
           # LoBoFit modules and the license, independently of the cold build.
           ./scripts/Prepare-DevEnvironment.ps1

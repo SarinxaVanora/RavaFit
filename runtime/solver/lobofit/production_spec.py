@@ -193,17 +193,74 @@ def _seam_score(candidate, neighbor):
     return float(np.quantile(d,.1)+np.quantile(reverse,.1))
 
 
+def _temporary_candidates(spec, rows, primary, slot, side):
+    """Resolve availability before decoding support meshes; no unselected families."""
+    seed = primary[side]
+    lib = get_cached_rbody(seed["rbody"])
+    race = spec.get(side+"_race_code") or primary[side+"_race_code"]
+    seed_entry = lib.entry(seed["body"],primary["slot"],seed["variant"])
+    seed_tokens = set(re.findall(r"[a-z0-9]+",seed_entry["display_name"].lower()))
+    other_seed = primary["target" if side=="source" else "source"]
+    other_entry = (get_cached_rbody(other_seed["rbody"]).entry(other_seed["body"],primary["slot"],other_seed["variant"])
+                   if other_seed.get("rbody") else {})
+    male_cross = seed_entry.get("sexes")==["male"] and other_entry.get("sexes")==["female"]
+
+    def entries_for(family, *, exact_variant=None, fallback=False):
+        family_lib = get_cached_rbody(family["rbody"])
+        family_body = family_lib.body(family["body"])
+        entries = family_body["slots"].get(slot,[])
+        if exact_variant is not None:
+            entries = [e for e in entries if e["id"]==exact_variant or e["display_name"]==exact_variant]
+        payload_race = "1101" if slot=="Feet" and race=="1201" and not any(
+            any(x["race_code"]==race for x in e["race_payloads"]) for e in entries
+        ) else race
+        for e in entries:
+            if not any(x["race_code"]==payload_race for x in e["race_payloads"]):
+                continue
+            if male_cross and slot=="Legs" and e.get("support_surface")!="smallclothes":
+                continue
+            sel = {"rbody":family["rbody"],"body":family["body"],"variant":e["id"]}
+            if payload_race!=race:
+                sel["payload_race_code"]=payload_race
+            mode="smallclothes" if fallback and male_cross and slot=="Legs" else "body"
+            yield sel,e,mode
+
+    entries=list(entries_for(seed))
+    if not entries:
+        # Use another explicitly chosen region of this outfit, never an
+        # unrelated library default. Only temporary references are affected.
+        context=(spec.get("support_context") or {}).get(side,[])
+        for hint in context:
+            if hint.get("slot")==slot:
+                entries.extend(entries_for(hint,exact_variant=hint["variant"],fallback=True))
+        if not entries:
+            families={}
+            for existing in rows:
+                family=existing.get(side) or {}
+                if family.get("rbody") and family.get("body"):
+                    families.setdefault((family["rbody"],family["body"]),family)
+            for hint in context:
+                families.setdefault((hint["rbody"],hint["body"]),hint)
+            families.pop((seed["rbody"],seed["body"]),None)
+            for family in families.values():
+                entries.extend(entries_for(family,fallback=True))
+    return race,seed_tokens,entries
+
+
 def complete_slots(spec):
     """Preserve explicit regions and fill contact-only anatomy from the catalogue.
 
     Prefer the selected body family and a compatible race payload. If a partial
     body has no such region, reuse the outfit's chosen support context, then
-    seam-rank only other families already chosen for this outfit.
+    seam-rank only other families already chosen for this outfit. A region
+    not requested by coverage is optional: if either side has no support,
+    omit the pair rather than inventing an unrelated body or failing.
     Cross-sex temporary male legs must use catalogue-marked smallclothes.
     A female Lalafell foot may use the authored shared male payload; the
     skeleton still remains the requested female skeleton.
     """
     out = deepcopy(spec)
+    out.pop("omitted_temporary_support",None)
     rows = out["slots"]
     if not rows or len({r["slot"] for r in rows}) != len(rows):
         raise ValueError("Expected distinct selected body regions")
@@ -228,10 +285,20 @@ def complete_slots(spec):
                       if row.get(side+"_support_surface","body")=="smallclothes" else backing_materials(r))
             row[side].setdefault("support_materials",inferred)
             refs[side][row["slot"]] = (r, row[side]["support_materials"])
+    omitted = []
     for slot in SLOTS:
         if slot in selected:
             continue
         row = {"slot":slot,"temporary_support":True}
+        plans = {side:_temporary_candidates(out,rows,primary,slot,side) for side in refs
+                 if not (side=="source" and vanilla)}
+        unavailable = [side for side,(_,_,entries) in plans.items() if not entries]
+        if unavailable:
+            # Paired surfaces only, so an absent region cannot bias the source
+            # correspondence against a nonexistent target. No mesh decoding
+            # or seam comparisons are needed for an unavailable pair.
+            omitted.append({"slot":slot,"unavailable":unavailable})
+            continue
         for side in refs:
             if side=="source" and vanilla:
                 row["source"]={"glb":vanilla_glbs[slot]}
@@ -241,85 +308,31 @@ def complete_slots(spec):
                 row["source_mode"]="vanilla"
                 refs[side][slot]=(r,mats)
                 continue
-            seed = primary[side]
-            lib = get_cached_rbody(seed["rbody"])
-            body = lib.body(seed["body"])
-            race = out.get(side+"_race_code") or primary[side+"_race_code"]
-            row[side+"_race_code"] = race
-            candidates = []
-            neighbors = [_boundary(*refs[side][s]) for s in ADJACENT[slot] if s in refs[side]]
-            seed_entry = lib.entry(seed["body"],primary["slot"],seed["variant"])
-            seed_tokens = set(re.findall(r"[a-z0-9]+",seed_entry["display_name"].lower()))
-            other_side = "target" if side=="source" else "source"
-            other_seed = primary[other_side]
-            other_entry = (get_cached_rbody(other_seed["rbody"]).entry(other_seed["body"],primary["slot"],other_seed["variant"])
-                           if other_seed.get("rbody") else {})
-            male_cross = seed_entry.get("sexes")==["male"] and other_entry.get("sexes")==["female"]
-
-            def entries_for(family, *, exact_variant=None):
-                family_lib = get_cached_rbody(family["rbody"])
-                family_body = family_lib.body(family["body"])
-                entries = family_body["slots"].get(slot,[])
-                if exact_variant is not None:
-                    entries = [e for e in entries if e["id"] == exact_variant or e["display_name"] == exact_variant]
-                payload_race = "1101" if slot=="Feet" and race=="1201" and not any(
-                    any(x["race_code"]==race for x in e["race_payloads"]) for e in entries
-                ) else race
-                for e in entries:
-                    if not any(x["race_code"]==payload_race for x in e["race_payloads"]):
-                        continue
-                    if male_cross and slot=="Legs" and e.get("support_surface")!="smallclothes":
-                        continue
-                    sel = {"rbody":family["rbody"],"body":family["body"],"variant":e["id"]}
-                    if payload_race != race:
-                        sel["payload_race_code"] = payload_race
-                    yield sel,e
-
-            def rank_entries(entries, *, fallback=False):
-                for sel,e in entries:
-                    # Only explicitly marked male cross-sex legs use smallclothes.
-                    mode = "smallclothes" if fallback and male_cross and slot=="Legs" else "body"
-                    trial = dict(row, **{side:sel,side+"_support_surface":mode})
-                    r = reference(trial,side)
-                    mats = (sorted({m["material"] for m in r["mesh_records"]}) if mode=="smallclothes" else backing_materials(r))
-                    pts = _points(r,mats)
-                    boundary = _boundary(r,mats)
-                    seam = sum(_seam_score(boundary,n) for n in neighbors)
-                    tokens = set(re.findall(r"[a-z0-9]+",e["display_name"].lower()))
-                    area = float(np.prod(np.ptp(pts,axis=0)))
-                    rank = (round(seam,4),-len(tokens & seed_tokens),area,e["id"])
-                    candidates.append((rank,sel,r,mats))
-
-            rank_entries(entries_for(seed))
-            if not candidates:
-                # An imported body can legitimately contain only a single slot.
-                # Use an explicitly chosen region of this outfit before inferring
-                # a sibling; never change the retained primary or native graft.
-                context = (out.get("support_context") or {}).get(side,[])
-                for hint in context:
-                    if hint.get("slot")==slot:
-                        rank_entries(entries_for(hint,exact_variant=hint["variant"]),fallback=True)
-                if not candidates:
-                    families = {}
-                    for existing in rows:
-                        family = existing.get(side) or {}
-                        if family.get("rbody") and family.get("body"):
-                            families.setdefault((family["rbody"],family["body"]),family)
-                    for hint in context:
-                        families.setdefault((hint["rbody"],hint["body"]),hint)
-                    families.pop((seed["rbody"],seed["body"]),None)
-                    for family in families.values():
-                        rank_entries(entries_for(family),fallback=True)
-            if not candidates:
-                raise ValueError(f"No compatible {side} {slot} support for {body['display_name']} c{race}. "
-                                 f"Choose a compatible {slot} {side} body in the outfit mapping as a fitting reference.")
-            _,sel,r,mats = min(candidates,key=lambda x:x[0])
-            sel["support_materials"] = mats
+            race,seed_tokens,entries=plans[side]
+            row[side+"_race_code"]=race
+            neighbors=[_boundary(*refs[side][s]) for s in ADJACENT[slot] if s in refs[side]]
+            candidates=[]
+            for sel,e,mode in entries:
+                trial=dict(row,**{side:sel,side+"_support_surface":mode})
+                r=reference(trial,side)
+                mats=(sorted({m["material"] for m in r["mesh_records"]}) if mode=="smallclothes" else backing_materials(r))
+                pts=_points(r,mats)
+                boundary=_boundary(r,mats)
+                seam=sum(_seam_score(boundary,n) for n in neighbors)
+                tokens=set(re.findall(r"[a-z0-9]+",e["display_name"].lower()))
+                # Existing same-family rank is unchanged.
+                area=float(np.prod(np.ptp(pts,axis=0)))
+                rank=(round(seam,4),-len(tokens & seed_tokens),area,e["id"])
+                candidates.append((rank,sel,r,mats,mode))
+            _,sel,r,mats,mode=min(candidates,key=lambda x:x[0])
+            sel["support_materials"]=mats
             row[side]=sel
-            if r.get("surface_mode")=="smallclothes":
+            if mode=="smallclothes":
                 row[side+"_support_surface"]="smallclothes"
             refs[side][slot]=(r,mats)
         rows.append(row)
+    if omitted:
+        out["omitted_temporary_support"] = omitted
     return out
 
 

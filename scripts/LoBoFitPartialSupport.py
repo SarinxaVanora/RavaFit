@@ -64,19 +64,51 @@ def main():
         # not provided a specific chest variant.
         del spec['support_context']
         assert next(r for r in complete_slots(spec)['slots'] if r['slot']=='Chest')['target']['body']=='neolithe'
-        # A custom-only selection without any compatible family must request
-        # a fitting body rather than silently picking an unrelated catalogue.
+        # With only the legs selected, missing optional chest/hands/feet
+        # do not prevent a fit and no unrelated body family is guessed.
         solo = deepcopy(spec); solo['slots'] = solo['slots'][:1]
+        isolated = complete_slots(solo)
+        assert [row['slot'] for row in isolated['slots']]==['Legs']
+        assert {row['slot'] for row in isolated['omitted_temporary_support']}=={'Chest','Hands','Feet'}
+        assert all(row['unavailable']==['target'] for row in isolated['omitted_temporary_support'])
+        inverse=deepcopy(solo)
+        inverse['slots'][0]['source']=deepcopy(solo['slots'][0]['target'])
+        inverse['slots'][0]['target']=deepcopy(solo['slots'][0]['source'])
+        isolated_inverse=complete_slots(inverse)
+        assert [row['slot'] for row in isolated_inverse['slots']]==['Legs']
+        assert all(row['unavailable']==['source'] for row in isolated_inverse['omitted_temporary_support'])
+        both=deepcopy(inverse); both['slots'][0]['target']=deepcopy(both['slots'][0]['source'])
+        assert all(row['unavailable']==['source','target'] for row in complete_slots(both)['omitted_temporary_support'])
+        # Explicitly required selections must still be valid.
+        required = deepcopy(solo)
+        required['slots'].append(dict(slot='Chest',source=selection('yab','Medium'),target=selection('fixture','fixture.legs',custom)))
         try:
-            complete_slots(solo)
-        except ValueError as ex:
-            assert 'Choose a compatible Chest target body' in str(ex)
+            complete_slots(required)
+        except KeyError:
+            pass
         else:
-            raise AssertionError('Unselected body family must not be guessed')
+            raise AssertionError('Invalid required chest support must not be silently omitted')
         solo['support_context'] = deepcopy(original['support_context'])
         solo_done = {r['slot']:r for r in complete_slots(solo)['slots']}
         assert solo_done['Chest']['target']['variant']==lib.entry('neolithe','Chest','M')['id']
         assert solo_done['Feet']['temporary_support'] and solo_done['Feet']['target']['body']=='neolithe'
+        # The same generic behavior applies to chest, hands and feet-only
+        # imports; no garment slot is privileged in support completion.
+        for slot,name in [('Chest','Medium'),('Hands','Short Nails'),('Feet','Default')]:
+            part=deepcopy(lib.entry('yab',slot,name))
+            part['race_payloads']=[p for p in part['race_payloads'] if p['race_code']==race]
+            payload=part['race_payloads'][0]['solver_payload_id']
+            path=str(Path(temp)/f'{slot}.rbody')
+            with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('manifest.json',json.dumps(dict(format='RBODY',version=4)))
+                archive.writestr('catalogue.json',json.dumps(dict(bodies=[dict(id='fixture',display_name=f'Fixture {slot} only',collection='Custom',slots={slot:[part]})])))
+                archive.writestr('payload_index.json',json.dumps({payload:lib.payload_meta(payload)}))
+                archive.writestr(f'payloads/{payload}.mdl',lib.raw_mdl(payload))
+            isolated_spec=dict(model_slot=slot,source_race_code=race,target_race_code=race,
+                               slots=[dict(slot=slot,source=selection('yab',name),target=selection('fixture',name,path))])
+            isolated_result=complete_slots(isolated_spec)
+            assert [row['slot'] for row in isolated_result['slots']]==[slot]
+            assert {row['slot'] for row in isolated_result['omitted_temporary_support']}=={'Chest','Legs','Hands','Feet'}-{slot}
         print('LOBOFIT_PARTIAL_BODY_SUPPORT_OK',json.dumps({k:v['target']['body'] for k,v in by_slot.items()},sort_keys=True))
 
 
