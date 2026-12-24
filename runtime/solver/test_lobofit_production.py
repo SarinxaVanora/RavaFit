@@ -70,3 +70,13 @@ def test_native_export_respects_selected_anatomy_mode(monkeypatch):
     assert removed==["/mt_c0901e0000_top_e.mtrl"]
     keep,removed=production_spec.native_materials({"target":{},"target_support_surface":"smallclothes"},assignments)
     assert set(keep)=={0,1,2}
+
+
+def test_single_layer_focus_fallback_uses_source_contact_coverage():
+    import numpy as np
+    from lobofit.production_spec import choose_source_focus
+
+    close=np.ones(100,dtype=bool)
+    assert choose_source_focus("torso",close,np.arange(3))=="all"
+    assert choose_source_focus("torso",close,np.arange(18))=="torso"
+    assert choose_source_focus("waist",np.zeros(100,dtype=bool),np.array([],dtype=int))=="waist"

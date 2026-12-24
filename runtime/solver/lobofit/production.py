@@ -77,7 +77,7 @@ def convert(spec, export):
         fit_spec.pop("assembly",None)
         fit_spec.pop("lobofit_layers",None)
         _,src_body,tgt_body=_inputs(fit_spec)
-        layers,assembly,layer_evidence=infer_layers(original,src_body.vertices[src_body.faces],body_meshes,mesh_filter,model_slot)
+        layers,assembly,layer_evidence=infer_layers(original,src_body.vertices[src_body.faces],body_meshes,mesh_filter,model_slot,source_avatar=src_body)
         fit_spec["lobofit_layers"]=layers
         if assembly:
             fit_spec["assembly"]=assembly
@@ -98,8 +98,17 @@ def convert(spec, export):
             review=inspect_final_geometry(original,positions,body)
             for name,coords in positions.items():
                 ids=np.unique(original.data(name)["F"])
-                signed=closest_surface(coords[ids],body)[2]
+                _,_,signed,target_gap,_=closest_surface(coords[ids],body)
                 row=review["meshes"][name]
+                source_gap=closest_surface(original.data(name)["V"][ids],src_body.vertices[src_body.faces])[3]
+                contact=source_gap<.02
+                # Clearance alone can pass on a badly flared garment. This
+                # source-supported gap metric is diagnostic, not extra deformation.
+                row["source_contact_vertices"]=int(np.count_nonzero(contact))
+                if np.any(contact):
+                    error=np.abs(target_gap[contact]-source_gap[contact])*1000
+                    row["source_contact_gap_error_mm"]={"median":float(np.median(error)),
+                        "p95":float(np.percentile(error,95)),"max":float(np.max(error))}
                 row["inward_vertices"]=int(np.count_nonzero(signed < -1e-5))
                 if row["body_crossing_faces"] or row["inward_vertices"]:
                     raise ValueError(f"LoBoFit body clearance failed on {name}: {row['body_crossing_faces']} crossing faces and {row['inward_vertices']} inward vertices")

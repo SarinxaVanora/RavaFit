@@ -237,7 +237,22 @@ def complete_slots(spec):
     return out
 
 
-def infer_layers(source, body_triangles, body_meshes, mesh_filter, slot):
+def choose_source_focus(preferred, close, selected):
+    """Do not use a nominal focus that misses virtually all close source cloth.
+
+    The LoBoFit 'all' region is an existing research option, not a new fit
+    algorithm. Only the single-layer route calls this coverage check; the
+    validated multilayer guide policy is retained.
+    """
+    if preferred=="all" or not np.any(close):
+        return preferred
+    selected=np.asarray(selected,dtype=np.int64)
+    supported=int(np.count_nonzero(close))
+    hit=int(np.count_nonzero(close[selected]))
+    return "all" if hit < .1*supported else preferred
+
+
+def infer_layers(source, body_triangles, body_meshes, mesh_filter, slot, source_avatar=None):
     """Group complete authored mesh domains by material, order by source gaps."""
     from surface_distance import closest_surface
     from .geometry import _components
@@ -307,9 +322,21 @@ def infer_layers(source, body_triangles, body_meshes, mesh_filter, slot):
         i=min(choices,key=lambda i:(rows[i]["gap"], rows[i]["material"]))
         ordered.append(rows[i]);pending.remove(i)
     rows=ordered
+    focus={"Chest":"torso","Legs":"waist"}.get(slot,"all")
+    if len(rows)==1 and source_avatar is not None and focus!="all":
+        import torch
+        from .reference.GarmentDeformer import abk_fit_focus
+        pts=rows[0]["_points"]
+        close=closest_surface(pts,body_triangles)[3]<.02
+        _,proj=source_avatar.verts_project_to_abk(torch.as_tensor(pts,dtype=torch.float32))
+        selected=abk_fit_focus(proj,fit_mode=focus).cpu().numpy()
+        actual=choose_source_focus(focus,close,selected)
+        rows[0]["focus_evidence"]={"nominal":focus,"chosen":actual,
+                                   "near_source_vertices":int(close.sum()),
+                                   "near_source_vertices_in_nominal_focus":int(close[selected].sum())}
+        focus=actual
     for r in rows:
         r.pop("_points");r.pop("_triangles")
-    focus={"Chest":"torso","Legs":"waist"}.get(slot,"all")
     layers=[{"meshes":r["meshes"],"focus":focus,"clearance":"source_gap" if i==0 else "reference"}
             for i,r in enumerate(rows)]
     guides=min(2,len(rows))
