@@ -6,6 +6,7 @@ from .Loss_def import compute_feats_loss, compute_chain_feats_loss, compute_reg_
 from .bone_projection import Inverse_Relative_Projection, Relative_Vector_Projection
 from .mesh_utils import compute_face_normals, triangle_centroids, compute_face_centers, compute_mesh_areas
 from .bone_projection import BonesID_dict
+from .cpu_projection import fixed_frame_projection
 
 def filter_hits_by_normal_lbsweights(normals, base_normals, norm_thred=0.2, *,
                                      lbsweights=None, base_lbsweights=None, lbswei_thred=0.1):
@@ -219,7 +220,7 @@ class GarmentDeformer(nn.Module):
             new_w = new_w/sw
         else:
             new_w = self.ini_weight
-        new_inv = Inverse_Relative_Projection(proj_abk=new_abk, joints=self.joints,
+        new_inv = fixed_frame_projection(proj_abk=new_abk, joints=self.joints,
                                               bones_s=self.joints_ls,
                                               bones_x=self.joints_lx, bones_y=self.joints_ly,
                                               bones_z=self.joints_lz, bones_w=new_w)
@@ -277,7 +278,7 @@ class SemanticWGarmentDeformer(GarmentDeformer):
             # train_w = train_w / train_sw
             # new_w[:, self.w_train_id_list] = train_w
 
-            new_inv = Inverse_Relative_Projection(proj_abk=new_abk, joints=self.joints,
+            new_inv = fixed_frame_projection(proj_abk=new_abk, joints=self.joints,
                                                   bones_s=self.joints_ls,
                                                   bones_x=self.joints_lx, bones_y=self.joints_ly,
                                                   bones_z=self.joints_lz, bones_w=new_w)

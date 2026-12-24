@@ -125,3 +125,20 @@ def test_native_jewellery_is_reported_but_anatomy_crossing_still_detected(monkey
     review,warnings,native,suppression=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
     assert review['meshes']['fabric']['body_crossing_faces']==1
     assert not warnings and len(native)==2
+
+
+def test_adaptive_clearance_retry_uses_same_untouched_spec(monkeypatch):
+    from lobofit import production
+    spec=dict(source_glb='untouched.glb',output_glb='result.glb')
+    calls=[]
+    def candidate(specification,export,*,adaptive_optimizer,retry_reason=None):
+        assert specification is spec
+        calls.append((adaptive_optimizer,retry_reason))
+        if adaptive_optimizer:raise production.FitClearanceError('candidate skin crossing')
+        return {'ok':True}
+    monkeypatch.setattr(production,'_convert',candidate)
+    assert production.convert(spec,object())=={'ok':True}
+    assert calls==[(True,None),(False,'candidate skin crossing')]
+    monkeypatch.setattr(production,'_convert',lambda *a,**kw: (_ for _ in ()).throw(ValueError('invalid input')))
+    with pytest.raises(ValueError,match='invalid input'):
+        production.convert(spec,object())

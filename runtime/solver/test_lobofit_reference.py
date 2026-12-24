@@ -786,3 +786,69 @@ def test_carried_assembly_layers_skip_unused_uv_proxy(monkeypatch):
         np.testing.assert_array_equal(a.faces, b.faces)
     np.testing.assert_array_equal(ordinary[0].coarse_faces, assembled[0].coarse_faces)
     np.testing.assert_array_equal(ordinary[0].up.weights, assembled[0].up.weights)
+
+
+def test_adaptive_optimizer_preserves_every_collision_phase(monkeypatch):
+    from types import SimpleNamespace
+    from lobofit.reference import optimize
+
+    class StaticDeformer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p=torch.nn.Parameter(torch.zeros((3,3)))
+        def forward(self,**kw):return self.p
+        def bend_metric(self,*args):return self.p.sum()*0
+        laplacian_metric=curve_metric=bend_metric
+        def reg_k(self):return self.p.sum()*0
+        reg_w=reg_k
+        def get_new_abk(self):return self.p
+        def get_new_w(self,**kw):return self.p
+
+    class Avatar:
+        LBS_weight=np.ones((3,1))
+        def __init__(self):self.refreshes=0
+        def bone_related_search_nearest_body_verts(self,**kwargs):
+            return np.arange(3,dtype=np.int32),torch.zeros((3,3)),torch.zeros((3,3)),np.empty((0,3)),torch.ones(3)
+        def compute_verts_sign_distance(self,points):return np.zeros(len(points))
+        def query_pontential_collision(self,positions):
+            self.refreshes+=1
+            return None,torch.zeros_like(positions),torch.zeros_like(positions),torch.ones(len(positions))
+        def query_nn(self,positions):return torch.zeros_like(positions),torch.zeros_like(positions)
+
+    class Metrics:
+        def __init__(self,**kwargs):pass
+        def compute_curve_adj_cos(self,**kwargs):return [],[],0
+        def compute_dihedral_angle(self,**kwargs):return torch.empty(0),torch.empty(0)
+        def compute_norm_laplacian_delta(self,**kwargs):return torch.zeros((3,3))
+    monkeypatch.setattr(optimize,'GarmentMesh',Metrics)
+    model=StaticDeformer();optimizer=torch.optim.SGD(model.parameters(),lr=.005)
+    source=Avatar();target=Avatar();stats={};v=torch.zeros((3,3));focus=torch.arange(3)
+    result=optimize.optimize_garment_deformer(model,optimizer,torch.ones((3,1)),v,v,
+        SimpleNamespace(faces=torch.tensor([[0,1,2]])),None,focus,source,target,
+        iterations=4000,iter_update_hits=2000,update_factor=2,adaptive=True,statistics=stats)
+    assert target.refreshes==2
+    assert stats['executed']==2250 and stats['maximum']==4000
+    assert [(p['start'],p['end'],p['executed']) for p in stats['phases']]==[(0,2000,750),(2000,3000,750),(3000,4000,750)]
+    torch.testing.assert_close(result[0],v,atol=0,rtol=0)
+
+
+def test_fused_cpu_projection_is_exact_and_reference_override_works(monkeypatch):
+    from lobofit.reference import cpu_projection
+    from lobofit.reference.bone_projection import Inverse_Relative_Projection
+    assert cpu_projection._exact_local_probe()
+    generator=torch.Generator().manual_seed(123)
+    n,k=3193,24
+    p=torch.randn(n,k,3,generator=generator)
+    w=torch.randn(n,k,generator=generator)
+    j,x,y,z=[torch.randn(k,3,generator=generator) for _ in range(4)]
+    s=torch.rand(k,1,generator=generator)
+    upstream=torch.randn(n,3,generator=generator)
+    values=[]
+    for mode in ('reference','fused'):
+        monkeypatch.setenv('RAVAFIT_CPU_PROJECTION',mode)
+        coords=p.clone().requires_grad_();weights=w.clone().requires_grad_()
+        out=cpu_projection.fixed_frame_projection(coords,j,s,x,y,z,weights)
+        dp,dw=torch.autograd.grad(out,(coords,weights),upstream)
+        values.append((out.detach(),dp,dw))
+    assert cpu_projection._available is True
+    for a,b in zip(*values):torch.testing.assert_close(a,b,atol=0,rtol=0)

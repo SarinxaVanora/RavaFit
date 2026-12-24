@@ -14,7 +14,7 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
                               mesh_topo: MeshTopology, lap_opt: LaplacianOperator, fit_parts: torch.Tensor,
                               src_body: BodyMesh, tar_body: BodyMesh,
                               iterations: int, iter_update_hits: int, update_factor: int=3, if_opt_w:bool=True,
-                              *, connection=None, report=None):
+                              *, connection=None, report=None, adaptive=False, statistics=None):
     device = src_verts.device
 
     if iter_update_hits > iterations or iter_update_hits < 0:
@@ -65,7 +65,17 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
     garment_faces = mesh_topo.faces
 
     num_cc = (iterations - iter_update_hits) // update_factor
-    for itt in range(iterations):
+    # Each original collision phase still executes. Only advance to its next
+    # scheduled collision refresh after two stable position/loss windows.
+    # The diagnostic/reference route remains fixed-step by default.
+    itt=0; actual=0; phase_start=0; previous=None; previous_loss=None; stable=0
+    phases=[]; phase_actual=0
+    window=250
+    minimum_phase=750
+    while itt < iterations:
+        phase_end=iter_update_hits if itt<iter_update_hits else min(iterations,iter_update_hits+((itt-iter_update_hits)//num_cc+1)*num_cc)
+        if itt==phase_start:
+            previous=None;previous_loss=None;stable=0;phase_actual=0
         if itt >= iter_update_hits:
             if (itt - iter_update_hits) % num_cc == 0:
                 dhits_update = False
@@ -113,6 +123,24 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
             report(itt, loss.detach().item())
         loss.backward()
         DeformerOpt.step()
+        actual+=1;phase_actual+=1
+        if adaptive and ((itt-phase_start+1)%window==0 or itt+1==phase_end):
+            current=new_inv.detach().clone();current_loss=float(loss.detach())
+            if previous is not None:
+                movement=torch.linalg.vector_norm(current-previous,dim=1)
+                p95=float(torch.quantile(movement,.95));maximum=float(movement.max())
+                relative=abs(current_loss-previous_loss)/max(abs(previous_loss),abs(current_loss),1e-9)
+                stable=stable+1 if p95<=.00015 and maximum<=.001 and relative<=.05 else 0
+            previous=current;previous_loss=current_loss
+            if stable>=2 and itt-phase_start+1>=minimum_phase and itt+1<phase_end:
+                phases.append(dict(start=phase_start,end=phase_end,executed=phase_actual,converged=True))
+                itt=phase_end;phase_start=phase_end;continue
+        itt+=1
+        if itt==phase_end:
+            phases.append(dict(start=phase_start,end=phase_end,executed=phase_actual,converged=False))
+            phase_start=itt
+    if statistics is not None:
+        statistics.update(executed=actual,maximum=iterations,adaptive=adaptive,phases=phases)
 
     new_inv = GDeformer(if_opt_w=if_opt_w).detach()
     new_abk = GDeformer.get_new_abk().detach()
