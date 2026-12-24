@@ -194,9 +194,12 @@ def run(spec, report=None):
     guides, mask = assembly_options(spec, dst)
     if guides and (any(stitches[guides:]) or any(layer.clearance != 'reference' for layer in layers[guides:])):
         raise ValueError("Carried layers cannot request stitches or individual clearance")
+    from .reference.cpu_projection import projection_stats
+    projection_before=projection_stats()
     results = fit_layers(layers[:guides], getattr(src, 'guide_body', src), getattr(dst, 'guide_body', dst),
                          stitches=stitches[:guides], steps=steps,
                          device=spec.get('device', 'cpu'), report=report, collision_updates=updates, adaptive_optimizer=adaptive_optimizer)
+    projection={key:value-projection_before[key] for key,value in projection_stats().items()}
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):
         for field in ('region_slots','region_retained','region_vertex_ranges','region_face_ranges'):
@@ -206,6 +209,7 @@ def run(spec, report=None):
     arrays['adaptive_optimizer']=np.array(adaptive_optimizer)
     optimization=[r.optimization for r in results]
     arrays['optimization']=np.asarray(json.dumps(optimization,sort_keys=True))
+    arrays['cpu_projection']=np.asarray(json.dumps(projection,sort_keys=True))
     arrays['collision_query'] = np.asarray(spec.get('collision_query', 'reference'))
     summary = []
     if guides:
@@ -258,7 +262,7 @@ def run(spec, report=None):
         partial.unlink(missing_ok=True)
     return dict(ok=True, solver='lobofit', geometry_only=True, steps_per_level=steps,
                 output_geometry=str(path), layers=summary, collision_query=str(arrays['collision_query']),
-                collision_updates=updates,optimization=optimization,adaptive_optimizer=adaptive_optimizer)
+                collision_updates=updates,optimization=optimization,adaptive_optimizer=adaptive_optimizer,cpu_projection=projection)
 
 
 def from_spec(filename, report=None):

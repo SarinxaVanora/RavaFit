@@ -274,7 +274,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     "source_body_materials":sorted(source_materials),"source_body_materials_by_slot":{k:sorted(v) for k,v in source_by_slot.items()},
                     "target_body_materials_by_slot":{k:sorted(v) for k,v in target_materials.items()},
                     "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
-                    "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),
+                    "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),"cpu_projection":diagnostic.get("cpu_projection",{}),
                              "full_reference_retry_reason":retry_reason,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
                              "omitted_redundant_anatomical_shells":omitted_overlay,
                              "support_slots":fit_spec["slots"],"assembly":assembly,"target_guided_unavailable_body_bones":retirement},

@@ -830,3 +830,25 @@ def test_adaptive_optimizer_preserves_every_collision_phase(monkeypatch):
     assert stats['executed']==2250 and stats['maximum']==4000
     assert [(p['start'],p['end'],p['executed']) for p in stats['phases']]==[(0,2000,750),(2000,3000,750),(3000,4000,750)]
     torch.testing.assert_close(result[0],v,atol=0,rtol=0)
+
+
+def test_fused_cpu_projection_is_exact_and_reference_override_works(monkeypatch):
+    from lobofit.reference import cpu_projection
+    from lobofit.reference.bone_projection import Inverse_Relative_Projection
+    assert cpu_projection._exact_local_probe()
+    generator=torch.Generator().manual_seed(123)
+    n,k=3193,24
+    p=torch.randn(n,k,3,generator=generator)
+    w=torch.randn(n,k,generator=generator)
+    j,x,y,z=[torch.randn(k,3,generator=generator) for _ in range(4)]
+    s=torch.rand(k,1,generator=generator)
+    upstream=torch.randn(n,3,generator=generator)
+    values=[]
+    for mode in ('reference','fused'):
+        monkeypatch.setenv('RAVAFIT_CPU_PROJECTION',mode)
+        coords=p.clone().requires_grad_();weights=w.clone().requires_grad_()
+        out=cpu_projection.fixed_frame_projection(coords,j,s,x,y,z,weights)
+        dp,dw=torch.autograd.grad(out,(coords,weights),upstream)
+        values.append((out.detach(),dp,dw))
+    assert cpu_projection._available is True
+    for a,b in zip(*values):torch.testing.assert_close(a,b,atol=0,rtol=0)
