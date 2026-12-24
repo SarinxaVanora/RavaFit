@@ -9,7 +9,7 @@ $DevAssets = Join-Path $RepoRoot "DevAssets"
 $BodiesDir = Join-Path $DevAssets "Bodies"
 $RuntimeDir = Join-Path $DevAssets "Runtime"
 $IncomingDir = Join-Path $DevAssets "Incoming"
-$ExpectedRuntimeVersion = "1.1.9"
+$ExpectedRuntimeVersion = "1.2.0"
 $productionSource = Get-Content -LiteralPath (Join-Path $RepoRoot 'runtime\solver\production_b14.py') -Raw
 $revisionMatch = [regex]::Match($productionSource, 'PRODUCTION_REVISION\s*=\s*["''](?<revision>[^"'']+)["'']')
 if (-not $revisionMatch.Success) { throw 'Could not read the production solver revision from source.' }
@@ -72,9 +72,18 @@ function Sync-RavaFitRuntimeCode([string]$Target) {
 
     New-Item -ItemType Directory -Force -Path $solverTarget, $rbodyTarget, $b14Target | Out-Null
 
-    Get-ChildItem -LiteralPath $solverSource -File -Filter "*.py" | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $solverTarget $_.Name) -Force
-    }
+    # Replace the nested research package to avoid stale deleted modules in a cached runtime.
+    $lobofitTarget = Join-Path $solverTarget 'lobofit'
+    if (Test-Path -LiteralPath $lobofitTarget) { Remove-Item -LiteralPath $lobofitTarget -Recurse -Force }
+    Get-ChildItem -LiteralPath $solverSource -Recurse -Force -File -Filter "*.py" |
+        Where-Object { $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]' } |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($solverSource.Length).TrimStart('\', '/')
+            $destination = Join-Path $solverTarget $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $destination -Force
+        }
+    Copy-Item -LiteralPath (Join-Path $solverSource 'lobofit\reference\LICENSE') -Destination (Join-Path $solverTarget 'lobofit\reference\LICENSE') -Force
 
     foreach ($name in @(
         'rbody_v3_loader.py',
@@ -220,6 +229,7 @@ if (-not $SkipRuntime) {
                     throw "SolverHost production self-test is missing required capability '$capability'."
                 }
             }
+            if ($health.conversion_backend -ne "lobofit") { throw "Cached runtime does not expose LoBoFit as the active conversion backend." }
             if (-not [string]::Equals([string]$health.production_revision, $ExpectedProductionRevision, [StringComparison]::Ordinal)) {
                 throw "Cached SolverHost production revision is '$($health.production_revision)', expected '$ExpectedProductionRevision'."
             }
@@ -231,6 +241,8 @@ if (-not $SkipRuntime) {
                 torch = '2.10.0'
                 numba = '0.65.1'
                 llvmlite = '0.47.0'
+                open3d = '0.20.0'
+                sklearn = '1.8.0'
             }
             foreach ($name in $expectedVersions.Keys) {
                 $actual = [string]$health.versions.$name

@@ -918,14 +918,14 @@ internal sealed class ConversionService
             throw new InvalidOperationException($"Vanilla body context contains the {duplicate.Key} slot more than once.");
 
         var output = new Dictionary<string, VanillaSourceBodyArtifact>(StringComparer.OrdinalIgnoreCase);
-        foreach (var selection in slots)
+        foreach (var slot in new[] { BodySlots.Chest, BodySlots.Hands, BodySlots.Legs, BodySlots.Feet })
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var (gamePath, sourceRaceCode) = ResolveVanillaBodyGamePath(modelRaceCode, selection.Slot);
+            var (gamePath, sourceRaceCode) = ResolveVanillaBodyGamePath(modelRaceCode, slot);
             var resource = _dataManager.GetFile(gamePath)
-                ?? throw new FileNotFoundException($"XIV game data did not return the vanilla {selection.Slot} body model '{gamePath}'.");
+                ?? throw new FileNotFoundException($"XIV game data did not return the vanilla {slot} body model '{gamePath}'.");
 
-            var safeSlot = selection.Slot.ToLowerInvariant();
+            var safeSlot = slot.ToLowerInvariant();
             var sourceBodyMdl = Path.Combine(work, $"vanilla-source-body-{safeSlot}.mdl");
             var sourceBodyGlb = Path.Combine(work, $"vanilla-source-body-{safeSlot}.glb");
             await File.WriteAllBytesAsync(sourceBodyMdl, resource.Data, cancellationToken).ConfigureAwait(false);
@@ -933,9 +933,9 @@ internal sealed class ConversionService
             // Use complete XIV body support for fitting; outfit fragments only control replacement.
             await _bridge.ExportAsync(new ModelExportRequest(gamePath, sourceBodyMdl, sourceBodyGlb, estOverrides, skeletonPaths), cancellationToken).ConfigureAwait(false);
             if (!File.Exists(sourceBodyGlb) || new FileInfo(sourceBodyGlb).Length == 0)
-                throw new InvalidDataException($"Model bridge did not produce the vanilla {selection.Slot} source-body GLB.");
+                throw new InvalidDataException($"Model bridge did not produce the vanilla {slot} source-body GLB.");
 
-            output.Add(selection.Slot, new VanillaSourceBodyArtifact(sourceBodyGlb, sourceBodyMdl, gamePath, sourceRaceCode));
+            output.Add(slot, new VanillaSourceBodyArtifact(sourceBodyGlb, sourceBodyMdl, gamePath, sourceRaceCode));
         }
         return output;
     }

@@ -35,7 +35,12 @@ def tube(radius):
 
 def body():
     v, f = tube(.13)
-    return rig.avatar(points(), [dict(V=v, F=f, W=np.ones((len(v), 1)), joint_names=['j_sebo_b'])])
+    result = rig.avatar(points(), [dict(V=v, F=f, W=np.ones((len(v), 1)), joint_names=['j_sebo_b'])])
+    result.region_slots = np.array(['Chest'])
+    result.region_retained = np.array([True])
+    result.region_vertex_ranges = np.array([[0,len(v)]])
+    result.region_face_ranges = np.array([[0,len(f)]])
+    return result
 
 
 def test_complete_local_frame_round_trip():
@@ -637,7 +642,7 @@ def test_assembly_extra_slots_are_measured_without_moving_the_guides(monkeypatch
     parts = dict(Chest='torso', Hands='wrist')
     class Library:
         def reference(self, name, slot, *args, **kwargs):
-            return dict(mesh_records=[dict(material=parts[slot], face_count=1)])
+            return dict(mesh_records=[dict(material=parts[slot], face_count=1)], V=np.zeros((3,3)), F=np.array([[0,1,2]]))
 
     monkeypatch.setattr(ffxiv, 'get_cached_rbody', lambda _: Library())
     monkeypatch.setattr(ffxiv, 'avatar', lambda points, surfaces, **kw: SimpleNamespace(parts=surfaces))

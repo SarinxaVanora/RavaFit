@@ -19,15 +19,41 @@ def _body(spec, side, points):
     surfaces = []
     for row in spec['slots']:
         selection = row[side]
-        library = get_cached_rbody(selection['rbody'])
-        code = row.get(side + '_race_code', spec.get(side + '_race_code'))
-        surface = library.reference(selection['body'], row['slot'], selection['variant'],
-                                    code, surface_mode=row.get(side + '_support_surface', 'body'))
+        if selection.get('glb'):
+            from .production_spec import reference
+            surface = reference(row, side)
+        else:
+            library = get_cached_rbody(selection['rbody'])
+            code = selection.get('payload_race_code', row.get(side + '_race_code', spec.get(side + '_race_code')))
+            surface = library.reference(selection['body'], row['slot'], selection['variant'],
+                                        code, surface_mode=row.get(side + '_support_surface', 'body'))
+        materials = selection.get('support_materials')
+        if materials is not None:
+            chosen = [m for m in surface['mesh_records'] if m['material'] in materials]
+            if not chosen or set(materials) != {m['material'] for m in chosen}:
+                raise ValueError('Unknown support material')
+            chunks, records, vertices = [], [], []
+            vo = fo = 0
+            for m in chosen:
+                faces = surface['F'][m['face_offset']:m['face_offset']+m['face_count']]
+                used, inverse = np.unique(faces, return_inverse=True)
+                chunks.append(inverse.reshape(-1,3)+vo)
+                vertices.append(used)
+                records.append(dict(m, vertex_offset=vo, vertex_count=len(used), face_offset=fo))
+                vo += len(used)
+                fo += len(faces)
+            surface = dict(surface, F=np.vstack(chunks), mesh_records=records)
+            for key in ('V','N','UV','W'):
+                surface[key] = surface[key][np.concatenate(vertices)]
         surfaces.append(surface)
     if not surfaces:
         raise ValueError("No catalogue body selected")
     query = spec.get("collision_query", "reference") if side == "target" else "reference"
     body = avatar(points, surfaces, collision_query=query)
+    body.region_slots = np.asarray([row['slot'] for row in spec['slots']])
+    body.region_retained = np.asarray([not row.get('temporary_support', False) for row in spec['slots']])
+    body.region_vertex_ranges = np.asarray([(sum(len(x['V']) for x in surfaces[:i]), sum(len(x['V']) for x in surfaces[:i+1])) for i in range(len(surfaces))])
+    body.region_face_ranges = np.asarray([(sum(len(x['F']) for x in surfaces[:i]), sum(len(x['F']) for x in surfaces[:i+1])) for i in range(len(surfaces))])
     config = spec.get('assembly')
     if isinstance(config, dict) and 'guide_slots' in config:
         slots = config['guide_slots']
@@ -161,6 +187,8 @@ def run(spec, report=None):
                          device=spec.get('device', 'cpu'), report=report, collision_updates=updates)
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):
+        for field in ('region_slots','region_retained','region_vertex_ranges','region_face_ranges'):
+            arrays[side + '_' + field] = getattr(body, field)
         arrays[side + '_frames'] = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
     arrays['collision_updates'] = np.array(updates)
     arrays['collision_query'] = np.asarray(spec.get('collision_query', 'reference'))

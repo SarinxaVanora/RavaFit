@@ -12,6 +12,10 @@ $required = @(
     ".ravafit-runtime.json",
     "solver\server.py",
     "solver\production_b14.py",
+    "solver\lobofit\production.py",
+    "solver\lobofit\production_spec.py",
+    "solver\lobofit\native_bridge.py",
+    "solver\lobofit\reference\LICENSE",
     "solver\coverage_analysis.py",
     "solver\customise_mod.py",
     "rbody\rbody_v3_loader.py",
@@ -19,7 +23,9 @@ $required = @(
     "packages\scipy\__init__.py",
     "packages\torch\__init__.py",
     "packages\numba\__init__.py",
-    "packages\llvmlite\__init__.py"
+    "packages\llvmlite\__init__.py",
+    "packages\open3d\__init__.py",
+    "packages\sklearn\__init__.py"
 )
 foreach ($relative in $required) {
     $path = Join-Path $Runtime $relative
