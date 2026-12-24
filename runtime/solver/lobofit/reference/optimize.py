@@ -4,7 +4,6 @@ from .GarmentDeformer import GarmentDeformer
 from .mesh_Geo import LaplacianOperator, MeshTopology
 from .object_Handle import BodyMesh, GarmentMesh
 from .data_IO import float_numpy_to_tensor, int_numpy_to_tensor, float_tensor_to_numpy
-from .mesh_utils import compute_mesh_areas, compute_face_normals
 from .Loss_def import compute_feats_loss, compute_loss_collision
 
 W_SCALE = 0.1
@@ -43,10 +42,6 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
     gt_delta = tar_frame_garments.compute_norm_laplacian_delta(verts=src_verts,
                                                                lap_opt=lap_opt, if_norm=True)
 
-    gt_normals = compute_face_normals(src_verts, mesh_topo.faces)
-    gt_area = compute_mesh_areas(src_verts, mesh_topo.faces)
-    gt_area_w = gt_area / gt_area.sum().clamp_min(1e-8)
-
     gt_body_fit_sdf = \
         src_body.compute_verts_sign_distance(
             float_tensor_to_numpy(src_verts[fit_parts, :]))
@@ -82,7 +77,8 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
         loss_bend = GDeformer.bend_metric(new_inv, mesh_topo, gt_bend_angle, bend_wei)
         loss_laplacian = GDeformer.laplacian_metric(new_inv, lap_opt, gt_delta)
         loss_curve = GDeformer.curve_metric(new_inv, mesh_topo, gt_adj_cos, adj_wei)
-        loss_normal = GDeformer.normal_metric(new_inv, mesh_topo, gt_normals, gt_area_w)
+        # The reference normal metric is not in the objective. Avoid an
+        # unused face-normal autograd graph on every step.
         #loss_selfnn = GDeformer.selfnn_metric(new_inv, mesh_topo, selfnn_f0, selfnn_f1, thred=0.001)
         #loss_tpe = GDeformer.tangent_point_energy(new_inv, mesh_topo)
 

@@ -1,0 +1,48 @@
+name: LoBoFit exact-output performance
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'runtime/solver/**'
+      - 'scripts/LoBoFitPerformance.py'
+      - 'scripts/LoBoFitAcceptance.py'
+      - '.github/workflows/lobofit-performance.yml'
+permissions:
+  contents: read
+jobs:
+  exact-output:
+    if: startsWith(github.head_ref, 'perf/lobofit-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          lfs: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgomp1
+      - name: Install release-pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.3.5 scipy==1.17.0 trimesh==4.11.1 numba==0.65.1 llvmlite==0.47.0 open3d-cpu==0.20.0 scikit-learn==1.8.0
+      - name: Compare full actual convert RPC against the PR base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir "$RUNNER_TEMP/baseline"
+          git archive "$BASE_SHA" runtime | tar -x -C "$RUNNER_TEMP/baseline"
+          python -u scripts/LoBoFitPerformance.py \
+            --baseline-runtime "$RUNNER_TEMP/baseline/runtime" \
+            --candidate-runtime runtime \
+            --catalogue distribution/assets/Bodies.rbody \
+            --source runtime/b14_frozen/inputs/Original_outfit.glb

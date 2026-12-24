@@ -14,7 +14,7 @@ from .production_spec import complete_slots, infer_layers, native_materials
 from .ffxiv import run, _inputs
 from .native_bridge import restore_meshes
 from final_geometry_review import inspect_final_geometry
-from surface_distance import closest_surface
+from surface_distance import closest_surface, crossings
 
 BACKEND = "lobofit"
 
@@ -50,7 +50,7 @@ def convert(spec, export):
             copy[side+"_race_code"] = row[side].get("payload_race_code",row.get(side+"_race_code"))
         metadata_spec["slots"].append(copy)
     try:
-        names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source)
+        names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source,export_only=True)
         cache=dict(cache)
         target_materials={slot:set(values) for slot,values in target_materials.items()}
         target_mesh_materials={slot:dict(values) for slot,values in target_mesh_materials.items()}
@@ -144,18 +144,40 @@ def convert(spec, export):
                 # retained native adornment. No contact-only support can leak.
                 serialized=export.GLB(final)
                 body_parts=[]
+                native_parts=[]
                 for item in graft["inserted"]:
                     data=serialized.data(item["name"])
                     tri=data["V"][data["F"]]
                     a,b,c=tri.transpose(1,0,2)
                     tri=tri[np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10]
-                    if len(tri):body_parts.append(tri)
+                    if len(tri):
+                        body_parts.append(tri)
+                        native_parts.append((item,tri))
                 if not body_parts:raise ValueError("No actual native transplant triangles")
                 export_review=inspect_final_geometry(original,positions,np.vstack(body_parts))
-                for name,row in export_review["meshes"].items():
-                    if row["body_crossing_faces"]:
-                        raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {name}")
                 review["serialized_body"]=export_review
+                failed={name:row for name,row in export_review["meshes"].items() if row["body_crossing_faces"]}
+                if failed:
+                    # Do not publish a failed fit, but retain its exact geometry
+                    # and witnesses for diagnosis rather than losing a long solve.
+                    witnesses=[]
+                    for name,row in failed.items():
+                        garment_tri=positions[name][original.data(name)["F"]]
+                        for item,tri in native_parts:
+                            hit=crossings(garment_tri,tri)
+                            if len(hit):
+                                witnesses.append(dict(garment=name,body=item["name"],material=item["material"],
+                                    slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
+                    preview=out.with_suffix(".failed-native.glb")
+                    report=out.with_suffix(".failed-native.ravafit.json")
+                    if preview.exists() or report.exists():
+                        raise FileExistsError("Native failure diagnostic already exists; choose a fresh conversion output")
+                    data=export._strict_json_safe(dict(ok=False,solver=BACKEND,preview=str(preview),review=review,witnesses=witnesses))
+                    (d/"failed-native.json").write_text(json.dumps(data,indent=2,allow_nan=False),encoding="utf-8")
+                    final.replace(preview)
+                    (d/"failed-native.json").replace(report)
+                    first, row = next(iter(failed.items()))
+                    raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {first}; diagnostic {report}")
             checked=export.GLBEditor(final)
             export._validate_float_accessor_bounds(checked)
             skin_audit=export._validate_xiv_weighted_bone_budget(checked)

@@ -126,19 +126,25 @@ class MeshTopology(object):
         self.curve_edges = None
         self.create_edge_info()
         self.curve_cycle_links = None
+        self._curve_tensor_device = None
+        self._curve_tensors = None
 
     def create_edge_info(self):
         self.edges, \
             self.face_adjacency, self.face_adjacency_edges, self.curve_edges = faces_to_edges_and_adjacency(self.faces)
 
     def to_tensor(self, device):
-        self.faces = int_numpy_to_tensor(self.faces, device)
-        self.face_adjacency = int_numpy_to_tensor(self.face_adjacency, device)
-        self.face_adjacency_edges = int_numpy_to_tensor(self.face_adjacency_edges, device)
-        self.edges = int_numpy_to_tensor(self.edges, device)
+        # Keep long indices on the solve device instead of repeatedly converting
+        # NumPy/int32 arrays in the thousands of advanced-indexing operations.
+        self.faces = torch.as_tensor(self.faces, dtype=torch.long, device=device)
+        self.face_adjacency = torch.as_tensor(self.face_adjacency, dtype=torch.long, device=device)
+        self.face_adjacency_edges = torch.as_tensor(self.face_adjacency_edges, dtype=torch.long, device=device)
+        self.edges = torch.as_tensor(self.edges, dtype=torch.long, device=device)
 
     def create_curve_links(self, check_degree2=True):
         self.curve_cycle_links = extract_cycle_edge_chains(self.curve_edges, check_degree2)
+        self._curve_tensor_device = None
+        self._curve_tensors = None
 
     def compute_curve_adj_cos(self, verts, if_need_wei: bool, eps: float = EPS):
         if self.curve_cycle_links is None:
@@ -146,10 +152,12 @@ class MeshTopology(object):
         num_chains, c_chains = self.curve_cycle_links
 
         device = verts.device
+        if self._curve_tensor_device != device:
+            self._curve_tensors = [torch.as_tensor(ch, device=device, dtype=torch.long) for ch in c_chains]
+            self._curve_tensor_device = device
         chain_adj_cos = []
         chain_adj_wei = []
-        for i in range(num_chains):
-            ch = torch.as_tensor(c_chains[i], device=device, dtype=torch.long)
+        for ch in self._curve_tensors:
 
             e = verts[ch[:, 0]] - verts[ch[:, 1]]  # [E,3]
             e_len = e.norm(dim=-1)  # [E]

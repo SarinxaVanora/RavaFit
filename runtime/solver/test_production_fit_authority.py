@@ -30,6 +30,13 @@ def test_selected_rbody_is_not_reshaped_by_embedded_outfit_body(monkeypatch):
     np.testing.assert_array_equal(cache["pairs"][0][0]["V"],canonical)
     assert materials=={"/outfit-body.mtrl"}
     assert reports[0]["embedded_source_authority"]["mode"]=="rbody_source_authority"
+    # Export-only lookup must preserve all native material authority while
+    # skipping the unused historical mapping, even with a warm full cache.
+    monkeypatch.setattr(p,"collect_body_pairs",lambda *args:pytest.fail("Export-only should not build a body mapping"))
+    _,lean,lean_materials,_,_,_,lean_reports=p._load_pairs(spec,["root"],object(),export_only=True)
+    assert lean["_ravafit_source_body_joints_absent_from_target"]==[]
+    assert "pairs" not in lean
+    assert lean_materials==materials and lean_reports==reports
 
 
 def test_body_visibility_cutout_does_not_become_fit_collision_surface():

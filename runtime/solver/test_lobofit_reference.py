@@ -720,3 +720,69 @@ def test_overlay_falls_back_when_a_backing_surface_is_breached(monkeypatch):
     result = assembly.assemble([vertices], [faces], [vertices], triangles, triangles, overlay=layer)
     assert calls == [layer, assembly.closest_surface]
     np.testing.assert_allclose(result[0], vertices, atol=1e-7)
+
+
+def test_broadcast_bone_frames_matches_repeated_frames_exactly():
+    from lobofit.reference.bone_projection import Inverse_Relative_Projection
+    generator = torch.Generator().manual_seed(71)
+    n, k = 129, 24
+    src = torch.randn(n, k, 3, generator=generator)
+    weight = torch.randn(n, k, generator=generator)
+    joints, x, y, z = [torch.randn(k, 3, generator=generator) for _ in range(4)]
+    scale = torch.rand(k, 1, generator=generator)
+    outputs = []
+    for optimized in (False, True):
+        coords = src.clone().requires_grad_()
+        w = weight.clone().requires_grad_()
+        if optimized:
+            result = Inverse_Relative_Projection(coords, joints, scale, x, y, z, w)
+        else:
+            p = coords * scale.unsqueeze(0).repeat(n, 1, 1)
+            vec = (p[:, :, 0:1] * x.unsqueeze(0).repeat(n, 1, 1)
+                   + p[:, :, 1:2] * y.unsqueeze(0).repeat(n, 1, 1)
+                   + p[:, :, 2:3] * z.unsqueeze(0).repeat(n, 1, 1))
+            result = torch.matmul(w.unsqueeze(-2), joints.unsqueeze(0).repeat(n, 1, 1) + vec).squeeze(-2)
+        result.square().sum().backward()
+        outputs.append((result.detach(), coords.grad, w.grad))
+    for old, new in zip(*outputs):
+        torch.testing.assert_close(old, new, atol=0, rtol=0)
+
+
+def test_cached_curve_indices_preserve_values_and_gradients():
+    from lobofit.reference.mesh_Geo import MeshTopology
+    vertices, faces = tube(.14)
+    topo = MeshTopology(len(vertices), faces)
+    base = torch.as_tensor(vertices)
+    outputs = []
+    for _ in range(2):
+        v = base.clone().requires_grad_()
+        c, w, num = topo.compute_curve_adj_cos(v, True)
+        loss = sum((a * b).sum() for a, b in zip(c, w))
+        loss.backward()
+        outputs.append((num, loss.detach(), v.grad))
+    assert outputs[0][0] == outputs[1][0]
+    for old, new in zip(outputs[0][1:], outputs[1][1:]):
+        torch.testing.assert_close(old, new, atol=0, rtol=0)
+
+
+def test_carried_assembly_layers_skip_unused_uv_proxy(monkeypatch):
+    class Garment:
+        def mesh_names(self):
+            return ['guide', 'carried']
+
+        def data(self, name):
+            v, f = grid(9)
+            return dict(V=v, F=f, UV=v[:, :2])
+
+    monkeypatch.setattr(ffxiv, '_inputs', lambda spec: (Garment(), body(), body()))
+    spec = dict(lobofit_layers=[dict(meshes=[m], focus='all', coarse_ratio=.25)
+                               for m in ['guide', 'carried']])
+    *_, ordinary, _, _ = ffxiv.prepare(spec)
+    *_, assembled, _, _ = ffxiv.prepare(dict(spec, assembly=dict(guides=1)))
+    assert len(ordinary[1].coarse_faces) < len(ordinary[1].faces)
+    assert len(assembled[1].coarse_faces) == len(assembled[1].faces)
+    for a, b in zip(ordinary, assembled):
+        np.testing.assert_array_equal(a.vertices, b.vertices)
+        np.testing.assert_array_equal(a.faces, b.faces)
+    np.testing.assert_array_equal(ordinary[0].coarse_faces, assembled[0].coarse_faces)
+    np.testing.assert_array_equal(ordinary[0].up.weights, assembled[0].up.weights)
