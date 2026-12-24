@@ -205,3 +205,37 @@ def test_native_body_graft_restores_native_mesh_parts_after_importer_consolidati
     assert graft._index_block(parsed_output, 2) == graft._index_block(parsed_imported, 2)
     assert parsed_output["infos"][0][0]["parts"][0]["attribute_mask"] == 0x11
     assert parsed_output["infos"][0][2]["parts"][0]["attribute_mask"] == 0x22
+
+
+def test_authored_foot_pose_graft_keeps_native_topology_and_garment(tmp_path):
+    import numpy as np
+    import pytest
+    from lobofit.foot_pose import FootPose
+    # Use a smooth bounded synthetic mapping; the native fixture carries
+    # only position streams, allowing exact comparisons of the graft bytes.
+    rng=np.random.default_rng(7)
+    samples=rng.uniform([.07,.03,-.05],[.11,.14,.12],(40,3))
+    samples=np.vstack([samples,samples*np.array([-1,1,1])])
+    dis=np.zeros_like(samples);dis[:,2]=-.03*(.15-samples[:,1])/.12
+    pose=FootPose(samples,dis,.15)
+    garment={"vcount":3,"icount":3,"mat":0,"positions":[(0,0,0),(1,0,0),(0,1,0)],"indices":[0,1,2]}
+    body={"vcount":3,"icount":3,"mat":0,"positions":[(.09,.04,.10),(.10,.04,.10),(.09,.05,.09)],"indices":[0,1,2]}
+    native=tmp_path/"native.mdl";imported=tmp_path/"imported.mdl";output=tmp_path/"output.mdl";report=tmp_path/"report.json"
+    _write_mdl(native,[body],["/body.mtrl"])
+    _write_mdl(imported,[garment,dict(body,mat=1)],["/garment.mtrl","/body.mtrl"])
+    original_native=native.read_bytes()
+    model=graft._pose_native_foot(graft._parse(native),pose,{0})
+    hashes={"0":[graft._sha(graft._stream_block(model,0,k)) for k in range(3)]}
+    payload=dict(pose.report(),native_sha256=graft._sha(original_native),mesh_stream_sha256=hashes)
+    report.write_text(json.dumps({"transplant":{"authored_foot_pose":payload,"inserted":[{"slot":"Feet","name":"mesh 1","target_xiv_mesh_index":0}]}}))
+    reply=graft.graft_native_body(imported,output,report,{"Feet":str(native)})
+    final=graft._parse(output)
+    assert native.read_bytes()==original_native
+    assert reply["body_checks"]["1"]["authored_foot_pose"]
+    assert np.array_equal(graft._position_array(final,1),graft._position_array(model,0))
+    assert graft._stream_block(final,0,0)==graft._stream_block(graft._parse(imported),0,0)
+    assert graft._index_block(final,1)==graft._index_block(model,0)
+    payload["native_sha256"]="0"*64
+    report.write_text(json.dumps({"transplant":{"authored_foot_pose":payload,"inserted":[{"slot":"Feet","name":"mesh 1","target_xiv_mesh_index":0}]}}))
+    with pytest.raises(ValueError,match="does not match supplied native"):
+        graft.graft_native_body(imported,tmp_path/"rejected.mdl",report,{"Feet":str(native)})

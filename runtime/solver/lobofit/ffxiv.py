@@ -45,6 +45,11 @@ def _body(spec, side, points):
             surface = dict(surface, F=np.vstack(chunks), mesh_records=records)
             for key in ('V','N','UV','W'):
                 surface[key] = surface[key][np.concatenate(vertices)]
+        foot_pose=spec.get('_authored_foot_pose')
+        if foot_pose is not None and row['slot']=='Feet':
+            # Quantize to the actual game coordinate precision before the
+            # shared source/target surface queries, just like unposed support.
+            surface=dict(surface,V=foot_pose.transform(surface['V'].astype(np.float32)).astype(np.float32))
         surfaces.append(surface)
     if not surfaces:
         raise ValueError("No catalogue body selected")

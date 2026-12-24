@@ -13,6 +13,7 @@ import numpy as np
 from .production_spec import complete_slots, infer_layers, native_materials, optional_piercing_part, target_option_groups
 from .ffxiv import run, _inputs
 from .native_bridge import restore_meshes
+from .foot_pose import detect as detect_foot_pose, pose_glb
 from final_geometry_review import inspect_final_geometry
 from surface_distance import closest_surface, crossings
 from piercing_coverage import covered_components, triangle_keys, is_body_hair_material, attached_body_hair
@@ -230,6 +231,13 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
         fit_spec["adaptive_optimizer"]=adaptive_optimizer
         fit_spec.pop("assembly",None)
         fit_spec.pop("lobofit_layers",None)
+        fit_spec.pop("_authored_foot_pose",None)
+        foot_pose,foot_evidence=detect_foot_pose(fit_spec,original,body_meshes) if transplant else (None,None)
+        if foot_pose is not None:
+            if "Feet" not in targets:
+                raise ValueError("Authored heel pose requires the selected native foot body")
+            fit_spec["_authored_foot_pose"]=foot_pose
+            print("[LoBoFit] Authored heeled-foot pose recovered from source skin UV and bone correspondence.",file=sys.stderr,flush=True)
         _,src_body,tgt_body=_inputs(fit_spec)
         layers,assembly,layer_evidence=infer_layers(original,src_body.vertices[src_body.faces],body_meshes,mesh_filter,model_slot,source_avatar=src_body)
         fit_spec["lobofit_layers"]=layers
@@ -238,6 +246,16 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
         expected={n for r in layers for n in r["meshes"]}
         with TemporaryDirectory(prefix="lobofit-",dir=out.parent) as d:
             d=Path(d)
+            export_targets=dict(targets)
+            pose_report=None
+            if foot_pose is not None:
+                from native_body_graft import prepare_posed_native_foot
+                posed_glb=d/"posed-target-feet.glb"
+                foot_evidence["native_glb"]=pose_glb(targets["Feet"],posed_glb,foot_pose)
+                pose_report,posed_native_triangles=prepare_posed_native_foot(
+                    targets["Feet"].with_suffix(".mdl"),posed_glb,foot_pose,
+                    set(target_mesh_materials["Feet"]))
+                export_targets["Feet"]=posed_glb
             fit_spec["output_geometry"]=str(d/"geometry.npz")
             def progress(layer,level,step,loss):
                 print(f"[LoBoFit] layer {layer} {level} iteration {step}: {loss}",file=sys.stderr,flush=True)
@@ -274,6 +292,17 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                 if warning:
                     warnings.append(warning)
                     print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
+            if foot_pose is not None:
+                # The actual native stream bytes, not an approximate reference
+                # surface, must pass the same clearance test before export.
+                native_review=inspect_final_geometry(original,positions,posed_native_triangles)
+                for name,coords in positions.items():
+                    ids=np.unique(original.data(name)["F"])
+                    nr=native_review["meshes"][name]
+                    nr["inward_vertices"]=int(np.count_nonzero(closest_surface(coords[ids],posed_native_triangles)[2]<-1e-5))
+                    if nr["body_crossing_faces"] or nr["inward_vertices"]:
+                        raise FitClearanceError(f"LoBoFit posed native feet clearance failed on {name}: {nr['body_crossing_faces']} crossing faces and {nr['inward_vertices']} inward vertices",retry_reference=retry_reference)
+                foot_evidence["native_clearance"]=native_review
             # Preserve original game weights. Retire absent body joints only
             # via the existing target-guided weight transfer; never use the
             # research deformation coefficient matrix as game weights.
@@ -296,7 +325,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
             if transplant:
                 # Only source-authored body regions are transplanted. Contact-
                 # only rows were excluded from metadata_spec, never exported.
-                graft=export._transplant_target_bodies(garment,src_path,targets,final,source_materials,source_by_slot,target_materials,target_mesh_materials,model_slot,set(retirement))
+                graft=export._transplant_target_bodies(garment,src_path,export_targets,final,source_materials,source_by_slot,target_materials,target_mesh_materials,model_slot,set(retirement))
             else:
                 shutil.copyfile(garment,final)
                 graft={"enabled":False}
@@ -307,6 +336,8 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                 serialized=export.GLB(final)
                 export_review,optional_contacts,native_parts,suppression=review_native_clearance(
                     original,positions,serialized,graft["inserted"],metadata_spec["slots"],payloads,suppress_covered=True)
+                if pose_report is not None:
+                    graft["authored_foot_pose"]=pose_report
                 graft["piercing_suppression"]=[r for r in suppression if r["kind"]=="piercing"]
                 graft["body_hair_suppression"]=[r for r in suppression if r["kind"]=="body_hair"]
                 for kind,key in (("piercing","piercing_suppression"),("body hair","body_hair_suppression")):
@@ -355,7 +386,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
                     "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),"cpu_projection":diagnostic.get("cpu_projection",{}),
                              "full_reference_retry_reason":retry_reason,"reference_schedule_complete":full_schedule,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
-                             "omitted_redundant_anatomical_shells":omitted_overlay,
+                             "omitted_redundant_anatomical_shells":omitted_overlay,"authored_foot_pose":foot_evidence,
                              "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
             result=export._strict_json_safe(result)
