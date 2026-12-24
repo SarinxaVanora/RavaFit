@@ -1,0 +1,32 @@
+name: RavaFit plugin core tests
+on:
+  pull_request:
+    paths:
+      - 'src/RavaFit.Core/**'
+      - 'src/RavaFit.Core.Tests/**'
+      - 'src/RavaFit.Plugin/**'
+      - '.github/workflows/plugin-core-tests.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'src/RavaFit.Core/**'
+      - 'src/RavaFit.Core.Tests/**'
+      - 'src/RavaFit.Plugin/**'
+      - '.github/workflows/plugin-core-tests.yml'
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Test core model, redirect and conversion contracts
+        run: dotnet test src/RavaFit.Core.Tests/RavaFit.Core.Tests.csproj --configuration Release

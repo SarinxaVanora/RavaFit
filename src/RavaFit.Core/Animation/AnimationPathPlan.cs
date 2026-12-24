@@ -1,0 +1,155 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using RavaFit.Core.Models;
+
+namespace RavaFit.Core.Animation;
+
+/// <summary>Plan exact, race-specific PAP redirects without guessing a fallback actor or animation.</summary>
+public static partial class AnimationPathPlan
+{
+    [GeneratedRegex(@"^chara/human/c(?<race>\d{4})/animation/a0001/(?<relative>.+\.pap)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PlayerPapRegex();
+
+    public static string Normalize(string path) => path.Trim().Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+
+    public static string? RaceCode(string path)
+    {
+        var normalized = Normalize(path);
+        var match = PlayerPapRegex().Match(normalized);
+        return match.Success && !normalized.Contains("/mt_", StringComparison.Ordinal)
+            && !match.Groups["relative"].Value.Split('/').Any(segment => segment is "." or ".." or "")
+            && CharacterRaceCatalog.FromCode(match.Groups["race"].Value) is not null
+            ? match.Groups["race"].Value : null;
+    }
+
+    public static string RewriteRace(string source, string targetRace)
+    {
+        if (RaceCode(source) is null || CharacterRaceCatalog.FromCode(targetRace) is null)
+            throw new InvalidDataException($"Cannot rewrite unsupported player animation '{source}' to c{targetRace}.");
+        var normalized = Normalize(source);
+        var match = PlayerPapRegex().Match(normalized);
+        return normalized[..match.Groups["race"].Index] + targetRace + normalized[(match.Groups["race"].Index + 4)..];
+    }
+
+    /// <summary>Default to the same PAP family on the exact target race. Explicit alternatives must have one
+    /// unambiguous corresponding phase per source; never silently replace a different path or race.</summary>
+    public static IReadOnlyDictionary<string, string> Build(
+        IEnumerable<string> sourcePaths, string sourceRace, string targetRace,
+        IEnumerable<string>? explicitTargetPaths = null, Func<string, bool>? exists = null)
+    {
+        if (CharacterRaceCatalog.FromCode(sourceRace) is null || CharacterRaceCatalog.FromCode(targetRace) is null)
+            throw new InvalidDataException("The source or target player race is unsupported.");
+        var sources = sourcePaths.Select(Normalize).Distinct(StringComparer.Ordinal).ToArray();
+        if (sources.Length == 0 || sources.Any(path => RaceCode(path) != sourceRace))
+            throw new InvalidDataException("The selected source animations do not all belong to the selected source race.");
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (explicitTargetPaths is null)
+        {
+            foreach (var path in sources) result.Add(path, RewriteRace(path, targetRace));
+        }
+        else
+        {
+            var targets = explicitTargetPaths.Select(Normalize).Distinct(StringComparer.Ordinal).ToArray();
+            if (targets.Length == 0 || targets.Any(path => RaceCode(path) != targetRace))
+                throw new InvalidDataException("The chosen target animation family has no exact variant for the selected target race.");
+            // Selecting the same family may contain multiple PAPs per phase (e.g. movement families).
+            var targetSet = targets.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (sources.Length == targets.Length && sources.All(source => targetSet.Contains(RewriteRace(source, targetRace))))
+            {
+                foreach (var path in sources) result.Add(path, RewriteRace(path, targetRace));
+            }
+            else if (sources.Length == 1 && targets.Length == 1)
+            {
+                // A mod with one mapped animation can deliberately replace one chosen target animation.
+                result.Add(sources[0], targets[0]);
+            }
+            else
+            {
+                var byPhase = targets.GroupBy(Phase).ToDictionary(group => group.Key, group => group.ToArray());
+                if (sources.Length != targets.Length || sources.GroupBy(Phase).Any(group => group.Count() != 1)
+                    || byPhase.Values.Any(group => group.Length != 1) || sources.Any(path => !byPhase.ContainsKey(Phase(path))))
+                    throw new InvalidDataException("Source and target animations have different or ambiguous PAP phases. Choose a matching start/loop/end family so each redirect is explicit.");
+                foreach (var source in sources) result.Add(source, byPhase[Phase(source)][0]);
+            }
+        }
+        if (result.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count() != result.Count)
+            throw new InvalidDataException("More than one source animation would replace the same target PAP.");
+        if (exists is not null)
+        {
+            var missing = result.Values.Where(path => !exists(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (missing.Length != 0)
+                throw new FileNotFoundException("The selected target race does not have these exact PAPs in game data. Select a target animation with an available variant; no shared-race fallback will be modified: " + string.Join(", ", missing));
+        }
+        return result;
+    }
+
+    private static string Phase(string path)
+    {
+        // XIV emotes may have a full-body PAP and its upper-body u_ companion.
+        // Keep those roles distinct, even when both are unphased motion files.
+        var role = Path.GetFileName(path).StartsWith("u_", StringComparison.OrdinalIgnoreCase) ? "upper:" : "full:";
+        foreach (var phase in new[] { "start", "loop", "end", "stop" })
+            if (path.EndsWith("_" + phase + ".pap", StringComparison.Ordinal)) return role + phase;
+        return role + "single";
+    }
+
+    public static void ReplaceMappings(JsonObject mappings, IEnumerable<(string OldKey, string? NewKey, JsonNode? Value)> changes)
+    {
+        var snapshot = changes.ToArray();
+        // Remove ALL selected/obsolete keys before adding any target. Otherwise a pre-existing
+        // target-race mapping will collide with or erase the newly converted source mapping.
+        foreach (var change in snapshot) mappings.Remove(change.OldKey);
+        foreach (var change in snapshot)
+            if (change.NewKey is not null && change.Value is not null) SetMapping(mappings, change.NewKey, change.Value);
+    }
+
+    public static void ValidateGeneratedMappings(JsonNode metadata, IEnumerable<string> expectedTargets, Func<string, bool> convertedFileExists)
+    {
+        var expected = expectedTargets.Select(Normalize).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Visit(JsonNode node)
+        {
+            if (node is JsonArray array)
+            {
+                foreach (var child in array) if (child is not null) Visit(child);
+                return;
+            }
+            if (node is not JsonObject obj) return;
+            foreach (var property in obj)
+            {
+                if (property.Value is JsonObject mappings && (property.Key.Equals("Files", StringComparison.OrdinalIgnoreCase)
+                    || property.Key.Equals("FileSwaps", StringComparison.OrdinalIgnoreCase)))
+                {
+                    foreach (var pair in mappings)
+                    {
+                        if (RaceCode(pair.Key) is null) continue;
+                        var key = Normalize(pair.Key);
+                        if (!property.Key.Equals("Files", StringComparison.OrdinalIgnoreCase) || !expected.Contains(key)
+                            || pair.Value is not JsonValue value || !value.TryGetValue<string>(out var relative)
+                            || !Normalize(relative).StartsWith("ravafit/animationport/" + RaceCode(key) + "/", StringComparison.Ordinal)
+                            || !convertedFileExists(relative))
+                            throw new InvalidDataException($"Generated animation metadata does not redirect the exact selected target PAP '{key}' to a converted file.");
+                        found.Add(key);
+                    }
+                }
+                else if (property.Value is not null) Visit(property.Value);
+            }
+        }
+        Visit(metadata);
+        if (!expected.SetEquals(found))
+            throw new InvalidDataException("Generated animation metadata is missing one or more selected target PAP redirects.");
+    }
+
+    public static void SetMapping(JsonObject mappings, string key, JsonNode value)
+    {
+        var existingKey = mappings.Select(pair => pair.Key).FirstOrDefault(candidate =>
+            string.Equals(Normalize(candidate), Normalize(key), StringComparison.OrdinalIgnoreCase));
+        if (existingKey is not null)
+        {
+            if (mappings[existingKey] is { } existing && !string.Equals(existing.ToJsonString(), value.ToJsonString(), StringComparison.Ordinal))
+                throw new InvalidDataException($"Two source animation mappings would both become '{key}'. Choose a different source animation set.");
+            mappings.Remove(existingKey);
+        }
+        mappings[key] = value;
+    }
+}

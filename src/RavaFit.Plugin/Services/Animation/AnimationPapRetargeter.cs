@@ -2,6 +2,8 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Numerics;
+using RavaFit.Core.Animation;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.Havok.Animation;
 using FFXIVClientStructs.Havok.Animation.Animation;
@@ -37,20 +39,18 @@ internal sealed class AnimationPapRetargeter
             _log.Warning("RavaFit animation porting could not resolve the compressed Havok conversion constructor. Interleaved PAPs can still be ported; compressed PAPs requiring track removal will fail closed.");
     }
 
-    public async Task<AnimationPapRewriteResult> RewriteFileAsync(string sourcePath, string destinationPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, CancellationToken token)
+    public async Task<AnimationPapRewriteResult> RewriteFileAsync(string sourcePath, string destinationPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, PapTargetHeader targetHeader, string targetRaceCode, CancellationToken token)
     {
         if (!File.Exists(sourcePath)) throw new FileNotFoundException("Animation PAP was not found.", sourcePath);
         if (sourceSkeletons is null || sourceSkeletons.Count == 0) throw new InvalidOperationException("Source skeleton was unavailable.");
         if (targetSkeletons is null || targetSkeletons.Count == 0) throw new InvalidOperationException("Target skeleton was unavailable.");
 
+        // Source and destination file identities are independent of their redirected paths.
+        var sourceHeader = PapTargetHeader.Read(File.ReadAllBytes(sourcePath));
+        sourceHeader.ValidateSelectedTarget(targetHeader, targetRaceCode);
         var preparation = PreparePapRewrite(sourcePath);
         if (preparation.ImmediateResult is { } immediate)
         {
-            if (immediate.Status == PapOutcomeStatus.OriginalSafe)
-            {
-                CopyFileAtomic(sourcePath, destinationPath);
-                return new AnimationPapRewriteResult(AnimationPapRewriteStatus.OriginalSafe, 0, 0, immediate.BindingCount, immediate.Reason);
-            }
             return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, immediate.BindingCount, immediate.Reason);
         }
 
@@ -69,8 +69,8 @@ internal sealed class AnimationPapRetargeter
             {
                 if (terminal.Status == PapOutcomeStatus.OriginalSafe)
                 {
-                    CopyFileAtomic(sourcePath, destinationPath);
-                    return new AnimationPapRewriteResult(AnimationPapRewriteStatus.OriginalSafe, 0, 0, terminal.BindingCount, terminal.Reason);
+                    return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, terminal.BindingCount,
+                        $"No verified target transform payload was rebuilt: {terminal.Reason}");
                 }
                 return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, terminal.BindingCount, terminal.Reason);
             }
@@ -79,6 +79,11 @@ internal sealed class AnimationPapRetargeter
                 return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, frameworkResult.BindingCount, "Animation conversion produced no Havok payload.");
 
             var rewrittenPap = BuildPapFromRewrittenHkx(prepared.PapContainer, frameworkResult.RewrittenHkx);
+            sourceHeader.ApplySelectedTarget(rewrittenPap.AsSpan(0, prepared.PapContainer.HavokOffset), targetHeader, targetRaceCode);
+            var emittedHeader = PapTargetHeader.Read(rewrittenPap);
+            if (emittedHeader.RaceCode != targetRaceCode || !emittedHeader.Names.SequenceEqual(targetHeader.Names, StringComparer.Ordinal)
+                || !emittedHeader.HavokIndices.SequenceEqual(sourceHeader.HavokIndices))
+                throw new InvalidDataException("Rebuilt PAP no longer advertises the selected target animation and source Havok indices.");
             Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? throw new InvalidOperationException("Animation output path has no parent directory."));
             var temp = destinationPath + $".ravafit-{Guid.NewGuid():N}.tmp";
             await File.WriteAllBytesAsync(temp, rewrittenPap, token).ConfigureAwait(false);
@@ -87,7 +92,7 @@ internal sealed class AnimationPapRetargeter
                 await NativeHavokGate.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    var verification = await RunOnFrameworkThread(() => TryVerifyMaterializedPap(temp, targetSkeletons, frameworkResult.BindingCount, out var failure) ? (true, string.Empty) : (false, failure)).ConfigureAwait(false);
+                    var verification = await RunOnFrameworkThread(() => TryVerifyMaterializedPap(temp, targetSkeletons, emittedHeader, frameworkResult.BindingCount, out var failure) ? (true, string.Empty) : (false, failure)).ConfigureAwait(false);
                     if (!verification.Item1)
                         return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, frameworkResult.BindingCount, verification.Item2);
                 }
@@ -126,7 +131,7 @@ internal sealed class AnimationPapRetargeter
             if (status == PapContainerReadStatus.PassThroughOriginal)
                 return new PapRewritePreparation(null, PapRewriteOutcome.Blocked(string.IsNullOrWhiteSpace(readFailure) ? "Animation Havok format could not be verified for the selected target skeleton." : readFailure));
             if (!papContainer.IsHumanPap)
-                return new PapRewritePreparation(null, PapRewriteOutcome.Original(0, "Animation does not use the human PAP container and was copied unchanged."));
+                return new PapRewritePreparation(null, PapRewriteOutcome.Blocked("Animation does not use a human PAP container."));
 
             var tempHkxPath = Path.Combine(Path.GetTempPath(), $"ravafit-animation-{Guid.NewGuid():N}.hkx");
             File.WriteAllBytes(tempHkxPath, papContainer.HavokBytes);
@@ -139,9 +144,10 @@ internal sealed class AnimationPapRetargeter
         }
     }
 
-    private PapRewriteFrameworkResult RewritePapForTargetFramework(PapRewritePreparedContext prepared, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons)
+    private unsafe PapRewriteFrameworkResult RewritePapForTargetFramework(PapRewritePreparedContext prepared, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons)
     {
         var tempHkxPathAnsi = Marshal.StringToHGlobalAnsi(prepared.TempHkxPath);
+        hkResource* resource = null;
 
         try
         {
@@ -155,7 +161,7 @@ internal sealed class AnimationPapRetargeter
                     Storage = (int)hkSerializeUtil.LoadOptionBits.Default
                 };
 
-                var resource = hkSerializeUtil.LoadFromFile((byte*)tempHkxPathAnsi, null, loadOptions);
+                resource = hkSerializeUtil.LoadFromFile((byte*)tempHkxPathAnsi, null, loadOptions);
                 if (resource == null)
                 {
                     return PapRewriteFrameworkResult.FromTerminal(
@@ -192,6 +198,16 @@ internal sealed class AnimationPapRetargeter
                             return PapRewriteFrameworkResult.FromTerminal(PapRewriteOutcome.Original(prepared.OriginalHash, prepared.SourcePath, analysis.BindingCount, analysis.Reason));
                         }
 
+                        // Preserve the loaded native resource's original ownership before
+                        // temporarily redirecting it at our managed/unmanaged rebuild buffers.
+                        var originalSkeletons = animationContainer->Skeletons;
+                        var originalAnimations = AsSpan(animationContainer->Animations).ToArray();
+                        var originalBindings = new List<(nint Address, hkaAnimationBinding Value)>();
+                        for (var i = 0; i < animationContainer->Bindings.Length; i++)
+                        {
+                            var binding = animationContainer->Bindings[i].ptr;
+                            if (binding != null) originalBindings.Add(((nint)binding, *binding));
+                        }
                         var allocatedPatchBuffers = new List<nint>();
                         try
                         {
@@ -208,6 +224,13 @@ internal sealed class AnimationPapRetargeter
                         }
                         finally
                         {
+                            // The serializer has finished: restore borrowed native pointers
+                            // before freeing temporary arrays and releasing the loaded resource.
+                            foreach (var (address, original) in originalBindings)
+                                *(hkaAnimationBinding*)address = original;
+                            for (var i = 0; i < originalAnimations.Length; i++)
+                                animationContainer->Animations.Data[i] = originalAnimations[i];
+                            animationContainer->Skeletons = originalSkeletons;
                             foreach (var buffer in allocatedPatchBuffers)
                             {
                                 if (buffer != 0)
@@ -226,6 +249,8 @@ internal sealed class AnimationPapRetargeter
         }
         finally
         {
+            if (resource != null)
+                ((hkReferencedObject*)resource)->RemoveReference();
             Marshal.FreeHGlobal(tempHkxPathAnsi);
         }
     }
@@ -265,7 +290,7 @@ internal sealed class AnimationPapRetargeter
         public static PapRewriteFrameworkResult FromSanitized(byte[] rewrittenHkx, int remappedTracks, int droppedTracks, int bindingCount, string reason)
             => new(null, rewrittenHkx, remappedTracks, droppedTracks, bindingCount, reason);
     }
-    private sealed record BindingPatchPlan(int BindingIndex, nint AnimationAddress, string SourceSkeletonKey, string TargetSkeletonKey, AnimationTargetSkeletonSnapshot SourceSkeleton, AnimationTargetSkeletonSnapshot TargetSkeleton, short[] OriginalTracks, short[] PatchedTracks, int[] KeptTrackIndices, int NewTrackCount);
+    private sealed record BindingPatchPlan(int BindingIndex, nint AnimationAddress, string SourceSkeletonKey, string TargetSkeletonKey, AnimationTargetSkeletonSnapshot SourceSkeleton, AnimationTargetSkeletonSnapshot TargetSkeleton, short[] OriginalTracks, short[] PatchedTracks, int[] KeptTrackIndices, int NewTrackCount, bool Additive);
     private readonly record struct RebuildCacheKey(nint AnimationAddress, string PlanKey, string SourceSkeletonKey, string TargetSkeletonKey);
     private sealed record AnalysisOutcome(bool Changed, bool Blocked, int RemappedTracks, int DroppedTracks, int BindingCount, string Reason, IReadOnlyList<BindingPatchPlan> BindingPatches);
     [StructLayout(LayoutKind.Sequential)]
@@ -316,91 +341,24 @@ internal sealed class AnimationPapRetargeter
             + targetSkeleton.BoneCount;
     }
 
-    private unsafe bool TryDetectAlreadySafePap(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, string sourcePath, out int bindingCount, out string reason)
-    {
-        bindingCount = 0;
-        reason = "PAP already matched target skeleton";
-
-        if (animationContainer == null)
-            return false;
-
-        bindingCount = animationContainer->Bindings.Length;
-        if (bindingCount <= 0 || bindingCount > 256)
-            return false;
-
-        var targetLookup = BuildTargetLookup(targetSkeletons);
-        var unionMaxIndex = targetSkeletons.Count == 0 ? -1 : targetSkeletons.Max(static s => s.BoneCount - 1);
-
-        for (int bindingIndex = 0; bindingIndex < bindingCount; bindingIndex++)
-        {
-            var binding = animationContainer->Bindings[bindingIndex].ptr;
-            if (binding == null)
-                continue;
-
-            var transformTracks = binding->TransformTrackToBoneIndices;
-            if (transformTracks.Length <= 0 || transformTracks.Length > 8192)
-                return false;
-
-            short maxAnimIndex = -1;
-            for (int trackIndex = 0; trackIndex < transformTracks.Length; trackIndex++)
-            {
-                var boneIndex = transformTracks[trackIndex];
-                if (boneIndex > maxAnimIndex)
-                    maxAnimIndex = boneIndex;
-            }
-
-            var originalSkeletonName = binding->OriginalSkeletonName.String ?? string.Empty;
-            var normalizedOriginalSkeleton = XivAnimationSkeletonIdentity.NormalizeSkeletonKey(originalSkeletonName);
-            var targetSkeleton = ResolveTargetSkeleton(originalSkeletonName, normalizedOriginalSkeleton, targetLookup, targetSkeletons, maxAnimIndex);
-            if (targetSkeleton == null)
-            {
-                if (maxAnimIndex > unionMaxIndex)
-                {
-                    _log.Debug(
-                        "PAP {path} fast safety scan could not match binding {bindingIndex} to a target skeleton for referenced bone index {maxAnimIndex}",
-                        sourcePath,
-                        bindingIndex,
-                        maxAnimIndex);
-                }
-
-                return false;
-            }
-
-            var animation = (hkaAnimation*)binding->Animation.ptr;
-            if (animation == null)
-                return false;
-
-            if (animation->NumberOfTransformTracks > 0 && animation->NumberOfTransformTracks != transformTracks.Length)
-                return false;
-
-            if (animation->Type == hkaAnimation.AnimationType.InterleavedAnimation
-                && !TryValidateInterleavedFrameLayout(animation, bindingIndex, out _))
-            {
-                return false;
-            }
-
-            if (!TryValidateBindingSideArrayCounts(binding, animation, bindingIndex, out _))
-                return false;
-
-            for (int trackIndex = 0; trackIndex < transformTracks.Length; trackIndex++)
-            {
-                short originalBoneIndex = transformTracks[trackIndex];
-                if (originalBoneIndex >= 0 && originalBoneIndex >= targetSkeleton.BoneCount)
-                    return false;
-            }
-        }
-
-        reason = "PAP already matched target skeleton (sender-side fast scan)";
-        return true;
-    }
-
     private unsafe AnalysisOutcome AnalyzeAnimationBindings(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, string sourcePath)
     {
+        if (animationContainer->Animations.Length <= 0 || animationContainer->Animations.Length > 8192 || animationContainer->Animations.Data == null)
+            return new AnalysisOutcome(false, true, 0, 0, 0, "PAP has no valid indexed animation table.", Array.Empty<BindingPatchPlan>());
         var bindingCount = animationContainer->Bindings.Length;
         if (bindingCount <= 0 || bindingCount > 256)
             return new AnalysisOutcome(false, false, 0, 0, 0, "PAP had no animation bindings", Array.Empty<BindingPatchPlan>());
 
-        var sourceLookup = BuildTargetLookup(sourceSkeletons);
+        var sourceCandidates = sourceSkeletons.ToList();
+        if (animationContainer->Skeletons.Length is > 0 and <= 64)
+        {
+            for (int i = 0; i < animationContainer->Skeletons.Length; i++)
+            {
+                var snapshot = CaptureEmbeddedSourceSkeleton(animationContainer->Skeletons[i].ptr);
+                if (snapshot is not null) sourceCandidates.Insert(0, snapshot);
+            }
+        }
+        var sourceLookup = BuildTargetLookup(sourceCandidates);
         var targetLookup = BuildTargetLookup(targetSkeletons);
         var bindingPatches = new List<BindingPatchPlan>(bindingCount);
         int remappedTracks = 0;
@@ -410,11 +368,11 @@ internal sealed class AnimationPapRetargeter
         {
             var binding = animationContainer->Bindings[bindingIndex].ptr;
             if (binding == null)
-                continue;
+                return new AnalysisOutcome(false, true, 0, 0, bindingCount, "PAP has a null animation binding.", Array.Empty<BindingPatchPlan>());
 
             var transformTracks = binding->TransformTrackToBoneIndices;
             if (transformTracks.Length <= 0 || transformTracks.Length > 8192)
-                continue;
+                return new AnalysisOutcome(false, true, 0, 0, bindingCount, "PAP has an empty or invalid transform binding.", Array.Empty<BindingPatchPlan>());
 
             var originalTracks = new short[transformTracks.Length];
             short maxAnimIndex = -1;
@@ -426,9 +384,15 @@ internal sealed class AnimationPapRetargeter
                     maxAnimIndex = boneIndex;
             }
 
+            var animation = binding->Animation.ptr;
+            if (animation == null)
+                return new AnalysisOutcome(false, true, 0, 0, bindingCount, "PAP binding did not reference an animation object.", Array.Empty<BindingPatchPlan>());
             var originalSkeletonName = binding->OriginalSkeletonName.String ?? string.Empty;
             var normalizedOriginalSkeleton = XivAnimationSkeletonIdentity.NormalizeSkeletonKey(originalSkeletonName);
-            var sourceSkeleton = ResolveTargetSkeleton(originalSkeletonName, normalizedOriginalSkeleton, sourceLookup, sourceSkeletons, maxAnimIndex);
+            var compressedSkeleton = GetCompressedAnimationSkeletonField(animation);
+            var sourceSkeleton = compressedSkeleton != null && *compressedSkeleton != null
+                ? CaptureEmbeddedSourceSkeleton(*compressedSkeleton)
+                : ResolveTargetSkeleton(originalSkeletonName, normalizedOriginalSkeleton, sourceLookup, sourceCandidates, maxAnimIndex);
             if (sourceSkeleton == null)
             {
                 var why = string.IsNullOrWhiteSpace(originalSkeletonName)
@@ -446,9 +410,6 @@ internal sealed class AnimationPapRetargeter
                 return new AnalysisOutcome(false, true, 0, 0, bindingCount, why, Array.Empty<BindingPatchPlan>());
             }
 
-            var animation = (hkaAnimation*)binding->Animation.ptr;
-            if (animation == null)
-                return new AnalysisOutcome(false, true, 0, 0, bindingCount, $"Animation binding skeleton '{originalSkeletonName}' did not reference an animation object", Array.Empty<BindingPatchPlan>());
             if (!TryValidateBindingSideArrayCounts(binding, animation, bindingIndex, out var sideArrayFailure))
                 return new AnalysisOutcome(false, true, 0, 0, bindingCount, sideArrayFailure, Array.Empty<BindingPatchPlan>());
             if (animation->NumberOfTransformTracks > 0 && animation->NumberOfTransformTracks != originalTracks.Length)
@@ -461,16 +422,13 @@ internal sealed class AnimationPapRetargeter
                 var sourceBoneIndex = originalTracks[trackIndex];
                 if (sourceBoneIndex < 0)
                 {
-                    patchedTracks.Add(sourceBoneIndex);
-                    keptTrackIndices.Add(trackIndex);
+                    droppedTracks++;
                     continue;
                 }
 
                 if (sourceBoneIndex >= sourceSkeleton.BoneCount)
-                {
-                    droppedTracks++;
-                    continue;
-                }
+                    return new AnalysisOutcome(false, true, 0, 0, bindingCount,
+                        $"Animation references source bone {sourceBoneIndex} outside the authored skeleton '{sourceSkeleton.SkeletonName}'.", Array.Empty<BindingPatchPlan>());
 
                 var boneName = sourceSkeleton.BoneNamesByIndex[sourceBoneIndex];
                 if (string.IsNullOrWhiteSpace(boneName) || !targetSkeleton.BoneNameToIndex.TryGetValue(boneName, out var targetBoneIndex))
@@ -485,6 +443,9 @@ internal sealed class AnimationPapRetargeter
                         $"Animation bone '{boneName}' had no complete source/target reference pose, so a proportion-safe retarget could not be proven.", Array.Empty<BindingPatchPlan>());
                 }
 
+                var scale = targetSkeleton.ReferencePoseByIndex[targetBoneIndex].Scale;
+                if (!float.IsFinite(scale.X) || !float.IsFinite(scale.Y) || !float.IsFinite(scale.Z))
+                    return new AnalysisOutcome(false, true, 0, 0, bindingCount, $"Target bone '{boneName}' has a non-finite bind scale.", Array.Empty<BindingPatchPlan>());
                 patchedTracks.Add(targetBoneIndex);
                 keptTrackIndices.Add(trackIndex);
                 remappedTracks++;
@@ -498,6 +459,10 @@ internal sealed class AnimationPapRetargeter
                 return new AnalysisOutcome(false, true, 0, 0, bindingCount,
                     $"Animation binding skeleton '{originalSkeletonName}' requires true retargeting, but Havok animation type '{animation->Type}' is not supported by the sender-side rebuild path", Array.Empty<BindingPatchPlan>());
 
+            var blendHint = binding->BlendHint.Storage;
+            if (blendHint is not 0 and not 2)
+                return new AnalysisOutcome(false, true, 0, 0, bindingCount,
+                    $"Animation binding uses unsupported blend mode {blendHint}; no unverified additive transform will be written.", Array.Empty<BindingPatchPlan>());
             var keptTrackIndexArray = keptTrackIndices.ToArray();
             bindingPatches.Add(new BindingPatchPlan(
                 bindingIndex,
@@ -509,7 +474,8 @@ internal sealed class AnimationPapRetargeter
                 originalTracks,
                 patchedTracks.ToArray(),
                 keptTrackIndexArray,
-                keptTrackIndexArray.Length));
+                keptTrackIndexArray.Length,
+                blendHint == 2));
         }
 
         if (bindingPatches.Count == 0)
@@ -521,10 +487,32 @@ internal sealed class AnimationPapRetargeter
         return new AnalysisOutcome(true, false, remappedTracks, droppedTracks, bindingCount, reason, bindingPatches);
     }
 
+    private static unsafe AnimationTargetSkeletonSnapshot? CaptureEmbeddedSourceSkeleton(hkaSkeleton* skeleton)
+    {
+        if (skeleton == null || skeleton->Bones.Length <= 0 || skeleton->Bones.Length > 4096
+            || skeleton->Bones.Data == null || skeleton->ReferencePose.Length != skeleton->Bones.Length
+            || skeleton->ReferencePose.Data == null)
+            return null;
+        var name = skeleton->Name.String;
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var boneNames = new string?[skeleton->Bones.Length];
+        var lookup = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
+        for (short i = 0; i < boneNames.Length; i++)
+        {
+            var bone = skeleton->Bones[i].Name.String;
+            if (string.IsNullOrWhiteSpace(bone)) continue;
+            boneNames[i] = bone;
+            lookup.TryAdd(bone, i);
+        }
+        var pose = AsSpan(skeleton->ReferencePose).ToArray();
+        return new AnimationTargetSkeletonSnapshot("embedded/" + name, name, boneNames, lookup, pose);
+    }
+
     private unsafe bool ApplyBindingPatchesInMemory(hkaAnimationContainer* animationContainer, IReadOnlyList<BindingPatchPlan> bindingPatches, List<nint> allocatedBuffers, out string failure)
     {
         failure = string.Empty;
         var rebuiltAnimationLookup = new Dictionary<RebuildCacheKey, nint>();
+        var rebuiltByOriginal = new Dictionary<nint, nint>();
 
         foreach (var patch in bindingPatches)
         {
@@ -537,7 +525,7 @@ internal sealed class AnimationPapRetargeter
 
             var rebuildCacheKey = new RebuildCacheKey(
                 patch.AnimationAddress,
-                CreateTrackPlanKey(patch.KeptTrackIndices) + ">" + string.Join(",", patch.PatchedTracks),
+                CreateTrackPlanKey(patch.KeptTrackIndices) + ">" + string.Join(",", patch.PatchedTracks) + (patch.Additive ? "|add" : "|normal"),
                 patch.SourceSkeletonKey,
                 patch.TargetSkeletonKey);
 
@@ -574,8 +562,48 @@ internal sealed class AnimationPapRetargeter
                 return false;
 
             binding->TransformTrackToBoneIndices = CreateOwnedArray<short>(patch.PatchedTracks, allocatedBuffers);
+            var nameBytes = Encoding.UTF8.GetBytes(patch.TargetSkeleton.SkeletonName + "\0");
+            var skeletonName = Marshal.AllocHGlobal(nameBytes.Length);
+            Marshal.Copy(nameBytes, 0, skeletonName, nameBytes.Length);
+            allocatedBuffers.Add(skeletonName);
+            binding->OriginalSkeletonName.StringAndFlag = (byte*)skeletonName;
+
+            if (rebuiltByOriginal.TryGetValue(patch.AnimationAddress, out var prior) && prior != (nint)animation)
+            {
+                failure = "One PAP animation index would require conflicting target transforms across its bindings.";
+                return false;
+            }
+            rebuiltByOriginal[patch.AnimationAddress] = (nint)animation;
         }
 
+        // PAP info records index the container's Animations table, not just the bindings.
+        // Preserve those indices and replace the corresponding original animation objects.
+        if (animationContainer->Animations.Length <= 0 || animationContainer->Animations.Length > 8192)
+        {
+            failure = "PAP had no valid indexed animation table to rebuild.";
+            return false;
+        }
+        var replaced = new HashSet<nint>();
+        for (var slot = 0; slot < animationContainer->Animations.Length; slot++)
+        {
+            var original = (nint)animationContainer->Animations[slot].ptr;
+            if (!rebuiltByOriginal.TryGetValue(original, out var replacement))
+            {
+                failure = $"PAP animation table entry {slot} was not bound to a verified target transform.";
+                return false;
+            }
+            animationContainer->Animations.Data[slot].ptr = (hkaAnimation*)replacement;
+            replaced.Add(original);
+        }
+        if (replaced.Count != rebuiltByOriginal.Count)
+        {
+            failure = "A patched binding did not correspond to an indexed PAP animation.";
+            return false;
+        }
+        // Interleaved transforms use the selected external game skeleton. An embedded source
+        // skeleton must never accompany the target binding; its source reference pose would
+        // otherwise take precedence. Rebuilt interleaved animations no longer depend on it.
+        animationContainer->Skeletons = default;
         return true;
     }
 
@@ -806,7 +834,7 @@ internal sealed class AnimationPapRetargeter
                     var targetBoneIndex = patch.PatchedTracks[i];
                     compactedTransforms[compactedTransformIndex++] = sourceBoneIndex < 0 || targetBoneIndex < 0
                         ? transform
-                        : RetargetTransform(transform, patch.SourceSkeleton.ReferencePoseByIndex[sourceBoneIndex], patch.TargetSkeleton.ReferencePoseByIndex[targetBoneIndex]);
+                        : RetargetTransform(transform, patch.SourceSkeleton.ReferencePoseByIndex[sourceBoneIndex], patch.TargetSkeleton.ReferencePoseByIndex[targetBoneIndex], patch.Additive);
                 }
             }
 
@@ -824,79 +852,22 @@ internal sealed class AnimationPapRetargeter
         }
     }
 
-    private static hkQsTransformf RetargetTransform(hkQsTransformf animated, hkQsTransformf sourceReference, hkQsTransformf targetReference)
+    private static hkQsTransformf RetargetTransform(hkQsTransformf animated, hkQsTransformf sourceReference, hkQsTransformf targetReference, bool additive)
     {
-        var sourceRotation = NormalizeQuaternion(sourceReference.Rotation);
-        var targetRotation = NormalizeQuaternion(targetReference.Rotation);
-        var animatedRotation = NormalizeQuaternion(animated.Rotation);
-        var rotationDelta = MultiplyQuaternion(targetRotation, InverseQuaternion(sourceRotation));
-        var retargetedRotation = NormalizeQuaternion(MultiplyQuaternion(rotationDelta, animatedRotation));
+        static AnimationRetargetMath.Pose Convert(hkQsTransformf transform) => new(
+            new Vector3(transform.Translation.X, transform.Translation.Y, transform.Translation.Z),
+            new Quaternion(transform.Rotation.X, transform.Rotation.Y, transform.Rotation.Z, transform.Rotation.W),
+            new Vector3(transform.Scale.X, transform.Scale.Y, transform.Scale.Z));
 
-        var dx = animated.Translation.X - sourceReference.Translation.X;
-        var dy = animated.Translation.Y - sourceReference.Translation.Y;
-        var dz = animated.Translation.Z - sourceReference.Translation.Z;
-        var sourceLength = MathF.Sqrt((sourceReference.Translation.X * sourceReference.Translation.X) + (sourceReference.Translation.Y * sourceReference.Translation.Y) + (sourceReference.Translation.Z * sourceReference.Translation.Z));
-        var targetLength = MathF.Sqrt((targetReference.Translation.X * targetReference.Translation.X) + (targetReference.Translation.Y * targetReference.Translation.Y) + (targetReference.Translation.Z * targetReference.Translation.Z));
-        var lengthRatio = sourceLength > 1e-5f && targetLength > 1e-5f ? Math.Clamp(targetLength / sourceLength, 0.20f, 5.00f) : 1f;
-        RotateVector(rotationDelta, dx * lengthRatio, dy * lengthRatio, dz * lengthRatio, out var rx, out var ry, out var rz);
-
+        var output = AnimationRetargetMath.Retarget(Convert(animated), Convert(sourceReference), Convert(targetReference), additive);
         return new hkQsTransformf
         {
-            Translation = new hkVector4f
-            {
-                X = targetReference.Translation.X + rx,
-                Y = targetReference.Translation.Y + ry,
-                Z = targetReference.Translation.Z + rz,
-                W = animated.Translation.W,
-            },
-            Rotation = retargetedRotation,
-            Scale = new hkVector4f
-            {
-                X = SafeScale(animated.Scale.X, sourceReference.Scale.X, targetReference.Scale.X),
-                Y = SafeScale(animated.Scale.Y, sourceReference.Scale.Y, targetReference.Scale.Y),
-                Z = SafeScale(animated.Scale.Z, sourceReference.Scale.Z, targetReference.Scale.Z),
-                W = animated.Scale.W,
-            },
+            Translation = new hkVector4f { X = output.Translation.X, Y = output.Translation.Y, Z = output.Translation.Z, W = animated.Translation.W },
+            Rotation = new hkQuaternionf { X = output.Rotation.X, Y = output.Rotation.Y, Z = output.Rotation.Z, W = output.Rotation.W },
+            Scale = new hkVector4f { X = output.Scale.X, Y = output.Scale.Y, Z = output.Scale.Z, W = additive ? 0f : targetReference.Scale.W },
         };
     }
 
-    private static float SafeScale(float animated, float sourceReference, float targetReference)
-        => MathF.Abs(sourceReference) > 1e-6f ? targetReference * (animated / sourceReference) : animated;
-
-    private static hkQuaternionf NormalizeQuaternion(hkQuaternionf value)
-    {
-        var length = MathF.Sqrt((value.X * value.X) + (value.Y * value.Y) + (value.Z * value.Z) + (value.W * value.W));
-        if (length <= 1e-8f)
-            return new hkQuaternionf { X = 0f, Y = 0f, Z = 0f, W = 1f };
-        var inv = 1f / length;
-        return new hkQuaternionf { X = value.X * inv, Y = value.Y * inv, Z = value.Z * inv, W = value.W * inv };
-    }
-
-    private static hkQuaternionf InverseQuaternion(hkQuaternionf value)
-    {
-        var normalized = NormalizeQuaternion(value);
-        return new hkQuaternionf { X = -normalized.X, Y = -normalized.Y, Z = -normalized.Z, W = normalized.W };
-    }
-
-    private static hkQuaternionf MultiplyQuaternion(hkQuaternionf left, hkQuaternionf right)
-        => new()
-        {
-            X = (left.W * right.X) + (left.X * right.W) + (left.Y * right.Z) - (left.Z * right.Y),
-            Y = (left.W * right.Y) - (left.X * right.Z) + (left.Y * right.W) + (left.Z * right.X),
-            Z = (left.W * right.Z) + (left.X * right.Y) - (left.Y * right.X) + (left.Z * right.W),
-            W = (left.W * right.W) - (left.X * right.X) - (left.Y * right.Y) - (left.Z * right.Z),
-        };
-
-    private static void RotateVector(hkQuaternionf q, float x, float y, float z, out float rx, out float ry, out float rz)
-    {
-        q = NormalizeQuaternion(q);
-        var tx = 2f * ((q.Y * z) - (q.Z * y));
-        var ty = 2f * ((q.Z * x) - (q.X * z));
-        var tz = 2f * ((q.X * y) - (q.Y * x));
-        rx = x + (q.W * tx) + ((q.Y * tz) - (q.Z * ty));
-        ry = y + (q.W * ty) + ((q.Z * tx) - (q.X * tz));
-        rz = z + (q.W * tz) + ((q.X * ty) - (q.Y * tx));
-    }
 
     private static unsafe bool TryValidateInterleavedFrameLayout(hkaAnimation* animation, int bindingIndex, out string failure)
     {
@@ -1435,7 +1406,7 @@ internal sealed class AnimationPapRetargeter
         return output;
     }
 
-    private unsafe bool TryVerifyMaterializedPap(string rewrittenPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, int expectedBindingCount, out string failure)
+    private unsafe bool TryVerifyMaterializedPap(string rewrittenPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, PapTargetHeader header, int expectedBindingCount, out string failure)
     {
         failure = string.Empty;
         var readStatus = TryReadPapContainer(rewrittenPath, out var papContainer, out var readFailure);
@@ -1450,6 +1421,7 @@ internal sealed class AnimationPapRetargeter
         var tempHkxPath = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()) + ".hkx";
         File.WriteAllBytes(tempHkxPath, papContainer.HavokBytes);
         var tempHkxPathAnsi = Marshal.StringToHGlobalAnsi(tempHkxPath);
+        hkResource* resource = null;
         try
         {
             var loadOptions = stackalloc hkSerializeUtil.LoadOptions[1];
@@ -1460,7 +1432,7 @@ internal sealed class AnimationPapRetargeter
                 Storage = (int)hkSerializeUtil.LoadOptionBits.Default
             };
 
-            var resource = hkSerializeUtil.LoadFromFile((byte*)tempHkxPathAnsi, null, loadOptions);
+            resource = hkSerializeUtil.LoadFromFile((byte*)tempHkxPathAnsi, null, loadOptions);
             if (resource == null)
             {
                 failure = "Rewritten PAP verification could not reload the emitted Havok payload";
@@ -1487,6 +1459,11 @@ internal sealed class AnimationPapRetargeter
                         return false;
                     }
 
+                    if (header.HavokIndices.Any(index => index >= animationContainer->Animations.Length))
+                    {
+                        failure = "The selected target PAP lookup names reference an absent Havok animation index.";
+                        return false;
+                    }
                     if (!TryValidatePatchedBindingsInMemory(animationContainer, targetSkeletons, expectedBindingCount, out failure))
                         return false;
                 }
@@ -1496,6 +1473,8 @@ internal sealed class AnimationPapRetargeter
         }
         finally
         {
+            if (resource != null)
+                ((hkReferencedObject*)resource)->RemoveReference();
             Marshal.FreeHGlobal(tempHkxPathAnsi);
             try { File.Delete(tempHkxPath); } catch { }
         }
@@ -1587,6 +1566,23 @@ internal sealed class AnimationPapRetargeter
             return false;
         }
 
+        var indexedAnimations = new HashSet<nint>();
+        for (var i = 0; i < animationContainer->Animations.Length; i++)
+        {
+            var item = animationContainer->Animations[i].ptr;
+            if (item == null || item->Type != hkaAnimation.AnimationType.InterleavedAnimation)
+            {
+                failure = $"PAP animation table entry {i} did not contain a rebuilt target motion.";
+                return false;
+            }
+            indexedAnimations.Add((nint)item);
+        }
+        if (indexedAnimations.Count == 0 || animationContainer->Skeletons.Length != 0)
+        {
+            failure = "Patched PAP has no indexed target animation or still embeds the source skeleton.";
+            return false;
+        }
+
         var actualBindingCount = animationContainer->Bindings.Length;
         if (expectedBindingCount > 0 && actualBindingCount != expectedBindingCount)
         {
@@ -1601,9 +1597,9 @@ internal sealed class AnimationPapRetargeter
                 continue;
 
             var animation = (hkaAnimation*)binding->Animation.ptr;
-            if (animation == null)
+            if (animation == null || !indexedAnimations.Contains((nint)animation))
             {
-                failure = $"Patched PAP binding {bindingIndex} lost its animation reference";
+                failure = $"Patched PAP binding {bindingIndex} does not reference a rebuilt indexed animation";
                 return false;
             }
 
@@ -1635,11 +1631,12 @@ internal sealed class AnimationPapRetargeter
                 if (tracks[i] > maxIndex) maxIndex = tracks[i];
             var originalSkeletonName = binding->OriginalSkeletonName.String ?? string.Empty;
             var targetSkeleton = ResolveTargetSkeleton(originalSkeletonName, XivAnimationSkeletonIdentity.NormalizeSkeletonKey(originalSkeletonName), targetLookup, targetSkeletons, maxIndex);
-            if (targetSkeleton == null)
+            if (targetSkeleton == null || !string.Equals(originalSkeletonName, targetSkeleton.SkeletonName, StringComparison.Ordinal))
             {
-                failure = $"Patched PAP binding {bindingIndex} could not be matched to a target skeleton during verification";
+                failure = $"Patched PAP binding {bindingIndex} did not name the selected target skeleton during verification";
                 return false;
             }
+            var motion = (HkaInterleavedUncompressedAnimation*)binding->Animation.ptr;
             for (int i = 0; i < tracks.Length; i++)
             {
                 var boneIndex = tracks[i];
@@ -1647,6 +1644,23 @@ internal sealed class AnimationPapRetargeter
                 {
                     failure = $"Patched PAP binding {bindingIndex} still referenced target bone index {boneIndex} outside skeleton '{targetSkeleton.SkeletonName}'";
                     return false;
+                }
+                if (boneIndex < 0) continue;
+                if (boneIndex >= targetSkeleton.ReferencePoseByIndex.Count)
+                {
+                    failure = $"Patched PAP binding {bindingIndex} has no target reference scale for bone {boneIndex}.";
+                    return false;
+                }
+                var expected = targetSkeleton.ReferencePoseByIndex[boneIndex].Scale;
+                bool additive = binding->BlendHint.Storage == 2;
+                for (var frameIndex = i; frameIndex < motion->Transforms.Length; frameIndex += tracks.Length)
+                {
+                    var scale = motion->Transforms[frameIndex].Scale;
+                    if (scale.X != (additive ? 1f : expected.X) || scale.Y != (additive ? 1f : expected.Y) || scale.Z != (additive ? 1f : expected.Z))
+                    {
+                        failure = $"Patched PAP binding {bindingIndex} still contains unintended source scale keys for target bone {boneIndex}.";
+                        return false;
+                    }
                 }
             }
         }

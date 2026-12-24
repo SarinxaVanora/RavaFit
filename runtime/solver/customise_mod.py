@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import base64
 import re
 import struct
 from pathlib import Path
@@ -114,7 +115,40 @@ def _preview_geometry(parsed: dict[str, Any], parts: list[dict[str, Any]]) -> tu
     return triangles,edges
 
 
-def inspect_mdl_parts(path: str | Path) -> dict[str, Any]:
+def _full_preview_meshes(parsed: dict[str, Any], parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Indexed LOD0 geometry; preserve positions, hard normals and UV seams exactly."""
+    positions=np.asarray(parsed['positions'],dtype=np.float32)
+    normals=np.asarray(parsed['normals'],dtype=np.float32)
+    uv0=np.asarray(parsed['uv0'],dtype=np.float32)
+    indices=np.asarray(parsed['indices'],dtype=np.uint32)
+    meshes={int(m['mesh_index']):m for m in parsed['mesh_records']}
+    def encode(a,dtype):
+        return base64.b64encode(np.ascontiguousarray(a,dtype=dtype).tobytes()).decode('ascii')
+    output=[]
+    for part in parts:
+        mesh=meshes[int(part['mesh_index'])]
+        start=int(mesh['index_offset'])+int(part['local_index_offset'])
+        count=int(part['index_count'])
+        hi=min(len(indices),start+count)
+        faces=indices[start:hi-(hi-start)%3].reshape(-1,3)
+        # Hidden parts are represented by repeated/degenerate indices. Never
+        # reconstruct those faces; discard invalid indices before dereferencing.
+        valid=(faces[:,0]!=faces[:,1])&(faces[:,1]!=faces[:,2])&(faces[:,2]!=faces[:,0])&(faces.max(axis=1)<len(positions))
+        faces=faces[valid]
+        if not len(faces):continue
+        used,remap=np.unique(faces.reshape(-1),return_inverse=True)
+        output.append({'part_index':int(part['part_index']),
+                       'positions':encode(positions[used],'<f4'),
+                       'normals':encode(normals[used],'<f4'),
+                       'uv0':encode(uv0[used],'<f4'),
+                       'indices':encode(remap,'<u4'),
+                       'vertex_count':len(used),'triangle_count':len(faces),
+                       'has_normal':bool(mesh.get('has_normal',False)),
+                       'has_uv0':bool(mesh.get('has_uv0',False))})
+    return output
+
+
+def inspect_mdl_parts(path: str | Path, full_preview: bool = False) -> dict[str, Any]:
     source=Path(path).resolve()
     data=source.read_bytes()
     parsed=_rbody_core()(data)
@@ -160,10 +194,15 @@ def inspect_mdl_parts(path: str | Path) -> dict[str, Any]:
             })
     bounds_min=[float(x) for x in parsed.get('bounds_min',[0,0,0])]
     bounds_max=[float(x) for x in parsed.get('bounds_max',[0,0,0])]
-    triangles,edges=_preview_geometry(parsed,parts)
+    preview={'bounds_min':bounds_min,'bounds_max':bounds_max}
+    if full_preview:
+        preview['meshes']=_full_preview_meshes(parsed,parts)
+    else:
+        triangles,edges=_preview_geometry(parsed,parts)
+        preview.update(triangles=triangles,edges=edges)
     return {
         'ok':True,'path':str(source),'parts':parts,'part_count':len(parts),
-        'preview':{'bounds_min':bounds_min,'bounds_max':bounds_max,'triangles':triangles,'edges':edges},
+        'preview':preview,
     }
 
 

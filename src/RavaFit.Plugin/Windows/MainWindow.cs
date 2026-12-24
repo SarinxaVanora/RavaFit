@@ -7,6 +7,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RavaFit.Core.Models;
+using RavaFit.Core.Preview;
 using RavaFit.Core.Penumbra;
 using RavaFit.Services;
 using RavaFit.Services.Animation;
@@ -126,6 +127,8 @@ internal sealed class MainWindow : Window, IDisposable
     private string? _animationSourceRaceOverride;
     private string? _animationTargetRaceOverride;
     private string _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
+    private VanillaAnimationAsset? _animationTargetFamily;
+    private string _animationTargetFamilyFilter = string.Empty;
     private readonly Dictionary<string, List<OutfitModelChoice>> _outfitChoices = BodySlots.All.ToDictionary(slot => slot, _ => new List<OutfitModelChoice>(), StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<OutfitModelChoice>> _accessoryChoices = AccessoryModelSlots.All.ToDictionary(slot => slot, _ => new List<OutfitModelChoice>(), StringComparer.OrdinalIgnoreCase);
     private string _selectionFilter = string.Empty;
@@ -141,8 +144,12 @@ internal sealed class MainWindow : Window, IDisposable
     private bool _customisePiercingBodiesLoading;
     private string _customisePiercingBodiesKey = string.Empty;
     private IReadOnlyList<CustomiseModelPart> _customiseParts = [];
-    private IReadOnlyList<CustomisePreviewTriangle> _customisePreviewTriangles = [];
-    private IReadOnlyList<CustomisePreviewEdge> _customisePreviewEdges = [];
+    private IReadOnlyList<PreviewMesh> _customisePreviewMeshes = [];
+    private IReadOnlyDictionary<int, PreviewMaterial> _customiseMaterials = new Dictionary<int, PreviewMaterial>();
+    private readonly ModelPreviewFrameCache _customiseFrame = new();
+    private int _customisePreviewRevision;
+    private CancellationTokenSource? _customisePreviewCts;
+    private bool _customiseMaterialLoading;
     private Vector3 _customisePreviewMin = Vector3.Zero;
     private Vector3 _customisePreviewMax = Vector3.One;
     private readonly HashSet<int> _customiseSelectedParts = [];
@@ -211,6 +218,8 @@ internal sealed class MainWindow : Window, IDisposable
 
     public void Dispose()
     {
+        ResetCustomisePreviewData();
+        _customiseFrame.Dispose();
         foreach (var row in _outfitRows.Values.Concat(_swapRows.Values))
         {
             row.Cancellation?.Cancel(); row.Cancellation?.Dispose(); row.Cancellation = null;
@@ -894,8 +903,7 @@ internal sealed class MainWindow : Window, IDisposable
         _customisePiercingBodiesLoading = false;
         _customisePiercingBodiesKey = string.Empty;
         _customiseParts = [];
-        _customisePreviewTriangles = [];
-        _customisePreviewEdges = [];
+        ResetCustomisePreviewData();
         _customisePreviewMin = Vector3.Zero;
         _customisePreviewMax = Vector3.One;
         _customiseSelectedParts.Clear();
@@ -917,35 +925,70 @@ internal sealed class MainWindow : Window, IDisposable
             EnsureCustomiseInspection();
     }
 
+    private void ResetCustomisePreviewData()
+    {
+        _customisePreviewCts?.Cancel();
+        _customisePreviewCts?.Dispose();
+        _customisePreviewCts = null;
+        _customisePreviewMeshes = [];
+        _customiseMaterials = new Dictionary<int, PreviewMaterial>();
+        _customiseMaterialLoading = false;
+        _customisePreviewRevision++;
+        _customiseFrame.Reset();
+    }
+
     private void EnsureCustomiseInspection()
     {
-        if (_customiseSelection is null || _selectedMod is null || _customiseInspecting || _customiseInspectionComplete) return;
+        if (_customiseSelection is null || _selectedMod is null || _document is null || _customiseInspecting || _customiseInspectionComplete) return;
         var choice = _customiseSelection;
         var mod = _selectedMod;
+        var document = _document;
+        var settings = _plugin.Penumbra.GetCurrentOptionSettings(mod);
+        _customisePreviewCts?.Cancel();
+        _customisePreviewCts?.Dispose();
+        _customisePreviewCts = new CancellationTokenSource();
+        var token = _customisePreviewCts.Token;
         _customiseInspecting = true;
+        _customiseMaterialLoading = true;
         _ = RunUiTask(async () =>
         {
             try
             {
-                var inspection = await _plugin.Customise.InspectPartsAsync(mod, choice.Group.StableKey, choice.Option.StableKey, choice.Model).ConfigureAwait(false);
+                var inspection = await _plugin.Customise.InspectPartsAsync(mod, choice.Group.StableKey, choice.Option.StableKey, choice.Model, token).ConfigureAwait(false);
                 _uiActions.Enqueue(() =>
                 {
-                    if (!string.Equals(_customiseSelection?.Identity, choice.Identity, StringComparison.OrdinalIgnoreCase)) return;
+                    if (token.IsCancellationRequested || !string.Equals(_customiseSelection?.Identity, choice.Identity, StringComparison.OrdinalIgnoreCase)) return;
                     _customiseParts = inspection.Parts;
-                    _customisePreviewTriangles = inspection.Triangles;
-                    _customisePreviewEdges = inspection.Edges;
+                    _customisePreviewMeshes = inspection.Meshes;
                     _customisePreviewMin = inspection.BoundsMin;
                     _customisePreviewMax = inspection.BoundsMax;
+                    _customisePreviewRevision++;
                     _customiseInspecting = false;
                     _customiseInspectionComplete = true;
                 });
+                if (inspection.Meshes.Count == 0)
+                {
+                    _uiActions.Enqueue(() => { if (!token.IsCancellationRequested) _customiseMaterialLoading = false; });
+                    return;
+                }
+                var materials = await Task.Run(() => _plugin.PreviewTextures.LoadMaterials(document,
+                    choice.Group.StableKey, choice.Option.StableKey, choice.Model, inspection.Parts, settings, token), token).ConfigureAwait(false);
+                _uiActions.Enqueue(() =>
+                {
+                    if (token.IsCancellationRequested || !string.Equals(_customiseSelection?.Identity, choice.Identity, StringComparison.OrdinalIgnoreCase)) return;
+                    _customiseMaterials = materials;
+                    _customiseMaterialLoading = false;
+                    _customisePreviewRevision++;
+                });
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch
             {
                 _uiActions.Enqueue(() =>
                 {
-                    if (!string.Equals(_customiseSelection?.Identity, choice.Identity, StringComparison.OrdinalIgnoreCase)) return;
+                    if (token.IsCancellationRequested || !string.Equals(_customiseSelection?.Identity, choice.Identity, StringComparison.OrdinalIgnoreCase)) return;
                     _customiseInspecting = false;
+                    _customiseMaterialLoading = false;
                     _customiseInspectionComplete = true;
                 });
                 throw;
@@ -1057,7 +1100,7 @@ internal sealed class MainWindow : Window, IDisposable
             DrawCustomisePartPreview(previewHeight);
             ImGui.EndTable();
         }
-        RavaFitUiChrome.DrawMutedText("Pick any regions you like. The preview uses the mod's materials and textures. Drag to rotate, middle-drag to pan, wheel to zoom.");
+        RavaFitUiChrome.DrawMutedText("Selected model in rest pose; native materials with preview lighting (not the game's full shader or live dyes). Drag to rotate, middle-drag to pan, wheel to zoom.");
     }
 
     private void DrawCustomisePartList(float height)
@@ -1135,6 +1178,8 @@ internal sealed class MainWindow : Window, IDisposable
                 {
                     ImGui.TextUnformatted($"Mesh {part.MeshIndex + 1} · part {part.SubmeshIndex + 1}");
                     if (!string.IsNullOrWhiteSpace(part.Material)) ImGui.TextWrapped(part.Material);
+                    if (_customiseMaterials.TryGetValue(part.PartIndex, out var previewMaterial) && previewMaterial.Warning is { } warning)
+                        ImGui.TextWrapped(warning);
                     if (part.Attributes.Count > 0) ImGui.TextWrapped("Existing attributes: " + string.Join(", ", part.Attributes));
                     ImGui.TextUnformatted($"{part.VertexCount:N0} vertices · {part.IndexCount / 3:N0} triangles");
                     if (!part.AttributeCapable) ImGui.TextWrapped("This part can be viewed here, but it cannot have its own toggle.");
@@ -1208,9 +1253,9 @@ internal sealed class MainWindow : Window, IDisposable
         var draw = ImGui.GetWindowDrawList();
         draw.AddRectFilled(min, max, ImGui.GetColorU32(new Vector4(0.045f, 0.045f, 0.055f, 1f)), 7f * scaleUi);
         draw.AddRect(min, max, ImGui.GetColorU32(new Vector4(0.28f, 0.25f, 0.34f, 0.9f)), 7f * scaleUi);
-        if (_customisePreviewTriangles.Count == 0)
+        if (_customisePreviewMeshes.Count == 0)
         {
-            var text = "Preview unavailable";
+            var text = _customiseInspecting ? "Loading model..." : "Full-fidelity preview requires runtime 1.2.4 — refresh assets";
             var textSize = ImGui.CalcTextSize(text);
             draw.AddText((min + max - textSize) * 0.5f, ImGui.GetColorU32(new Vector4(0.65f, 0.65f, 0.7f, 1f)), text);
             return;
@@ -1218,92 +1263,47 @@ internal sealed class MainWindow : Window, IDisposable
 
         var centre3 = _customisePreviewFocusCentre ?? ((_customisePreviewMin + _customisePreviewMax) * 0.5f);
         var extent = _customisePreviewMax - _customisePreviewMin;
-        var defaultRadius = MathF.Max(0.0001f, MathF.Max(extent.X, MathF.Max(extent.Y, extent.Z)) * 0.5f);
-        var radius = MathF.Max(0.0001f, _customisePreviewFocusRadius ?? defaultRadius);
-        var screenCentre = ((min + max) * 0.5f) + _customisePreviewPan;
-        var screenScale = MathF.Min(max.X - min.X, max.Y - min.Y) * 0.43f * _customisePreviewZoom / radius;
-        var cy = MathF.Cos(_customisePreviewYaw); var sy = MathF.Sin(_customisePreviewYaw);
-        var cp = MathF.Cos(_customisePreviewPitch); var sp = MathF.Sin(_customisePreviewPitch);
-
-        (Vector2 Screen, float Depth) Project(Vector3 point)
+        // A bounding sphere fits every orientation, even at a diagonal view.
+        var radius = MathF.Max(0.0001f, _customisePreviewFocusRadius ?? extent.Length() * 0.5f);
+        var interacting = (hovered && (ImGui.IsMouseDragging(ImGuiMouseButton.Left) ||
+            ImGui.IsMouseDragging(ImGuiMouseButton.Middle) || MathF.Abs(ImGui.GetIO().MouseWheel) > .001f));
+        // Responsive drag, then supersample at rest for cleaner fine mesh and
+        // texture details. Geometry is never simplified in either mode.
+        var resolutionScale = interacting
+            ? Math.Min(1f, 480f / Math.Max(size.X, size.Y))
+            : Math.Min(1.5f, 1280f / Math.Max(size.X, size.Y));
+        var renderWidth = Math.Max(1, (int)MathF.Round(size.X * resolutionScale));
+        var renderHeight = Math.Max(1, (int)MathF.Round(size.Y * resolutionScale));
+        var camera = new PreviewCamera(centre3, radius, _customisePreviewYaw, _customisePreviewPitch,
+            _customisePreviewZoom, _customisePreviewPan * resolutionScale);
+        var renderMode = _customisePreviewMode switch
         {
-            var p = point - centre3;
-            var x = (cy * p.X) + (sy * p.Z);
-            var z = (-sy * p.X) + (cy * p.Z);
-            var y = (cp * p.Y) - (sp * z);
-            var z2 = (sp * p.Y) + (cp * z);
-            return (new Vector2(screenCentre.X + (x * screenScale), screenCentre.Y - (y * screenScale)), z2);
-        }
-
-        Vector3 RotateNormal(Vector3 normal)
-        {
-            var x = (cy * normal.X) + (sy * normal.Z);
-            var z = (-sy * normal.X) + (cy * normal.Z);
-            var y = (cp * normal.Y) - (sp * z);
-            var z2 = (sp * normal.Y) + (cp * z);
-            var result = new Vector3(x, y, z2);
-            return result.LengthSquared() > 1e-8f ? Vector3.Normalize(result) : Vector3.UnitZ;
-        }
-
-        var partById = _customiseParts.ToDictionary(part => part.PartIndex);
-        var textureWraps = new Dictionary<int, IDalamudTextureWrap>();
-        if (_customisePreviewMode == PreviewDisplayMode.Textured && _customiseSelection is not null)
-        {
-            foreach (var part in _customiseParts)
-            {
-                var shared = _plugin.PreviewTextures.GetBaseTexture(_document, _customiseSelection.Group.StableKey, _customiseSelection.Option.StableKey, _customiseSelection.Model, part.Material);
-                var wrap = shared?.GetWrapOrDefault();
-                if (wrap is not null) textureWraps[part.PartIndex] = wrap;
-            }
-        }
-
-        var projected = _customisePreviewTriangles.Select(triangle =>
-        {
-            var a = Project(triangle.A); var b = Project(triangle.B); var c = Project(triangle.C);
-            return (Triangle: triangle, A: a.Screen, B: b.Screen, C: c.Screen, Depth: (a.Depth + b.Depth + c.Depth) / 3f, Normal: RotateNormal(triangle.Normal));
-        }).Where(item => !_customisePreviewOnlySelected || _customiseSelectedParts.Contains(item.Triangle.PartIndex) || item.Triangle.PartIndex == _customiseHoveredPart)
-          .OrderBy(item => item.Depth).ToArray();
-
+            PreviewDisplayMode.Textured => PreviewMode.Materials,
+            PreviewDisplayMode.Shaded => PreviewMode.Shaded,
+            PreviewDisplayMode.Flat => PreviewMode.Solid,
+            _ => PreviewMode.Wireframe
+        };
+        var key = new ModelPreviewFrameCache.Key(_customisePreviewRevision, camera, renderMode, renderWidth, renderHeight,
+            string.Join(",", _customiseSelectedParts.Order()), _customiseHoveredPart, _customisePreviewDimOthers, _customisePreviewOnlySelected);
+        var texture = _customiseFrame.Get(Plugin.TextureProvider, key, _customisePreviewMeshes, _customiseMaterials, _customiseSelectedParts);
         draw.PushClipRect(min, max, true);
-        var light = Vector3.Normalize(new Vector3(-0.35f, 0.45f, 0.82f));
-        foreach (var item in projected)
+        if (texture is not null)
+            draw.AddImage(texture.Handle, min, max);
+        else
         {
-            var selected = _customiseSelectedParts.Contains(item.Triangle.PartIndex);
-            var hot = item.Triangle.PartIndex == _customiseHoveredPart;
-            var diffuse = Math.Clamp(0.34f + (0.66f * MathF.Abs(Vector3.Dot(item.Normal, light))), 0.25f, 1f);
-            var baseAlpha = selected || hot ? 1f : (_customisePreviewDimOthers ? 0.28f : 1f);
-            var shaded = new Vector4(0.72f * diffuse, 0.74f * diffuse, 0.80f * diffuse, baseAlpha);
-
-            if (_customisePreviewMode == PreviewDisplayMode.Wireframe)
-            {
-                draw.AddTriangle(item.A, item.B, item.C, ImGui.GetColorU32(shaded), 1f * scaleUi);
-            }
-            else
-            {
-                var textured = false;
-                if (_customisePreviewMode == PreviewDisplayMode.Textured && textureWraps.TryGetValue(item.Triangle.PartIndex, out var textureWrap))
-                {
-                    var materialLight = 0.78f + (0.22f * diffuse);
-                    var tint = new Vector4(materialLight, materialLight, materialLight, baseAlpha);
-                    draw.AddImageQuad(textureWrap.Handle, item.A, item.B, item.C, item.C, item.Triangle.UvA, item.Triangle.UvB, item.Triangle.UvC, item.Triangle.UvC, ImGui.GetColorU32(tint));
-                    textured = true;
-                }
-                if (!textured)
-                {
-                    var colour = _customisePreviewMode == PreviewDisplayMode.Flat && partById.TryGetValue(item.Triangle.PartIndex, out var flatPart)
-                        ? GetPreviewMaterialColour(flatPart.Material, baseAlpha)
-                        : shaded;
-                    draw.AddTriangleFilled(item.A, item.B, item.C, ImGui.GetColorU32(colour));
-                }
-
-                if (selected || hot)
-                {
-                    var outline = selected ? GetCustomisePartColour(item.Triangle.PartIndex, 1f) : new Vector4(1f, 0.88f, 0.36f, 1f);
-                    draw.AddTriangle(item.A, item.B, item.C, ImGui.GetColorU32(outline), 1.45f * scaleUi);
-                }
-            }
+            var text = _customiseFrame.Error ?? "Rendering full model...";
+            draw.AddText(min + new Vector2(8f), ImGui.GetColorU32(new Vector4(.75f, .75f, .80f, 1f)), text);
         }
-
+        if (renderMode == PreviewMode.Materials)
+        {
+            var unresolved = _customiseParts.Count(part => !_customiseMaterials.TryGetValue(part.PartIndex, out var material) || !material.IsResolved);
+            var status = _customiseMaterialLoading ? "Loading native materials..." :
+                unresolved > 0 ? $"{unresolved} part(s): material unavailable (shaded fallback)" : "Native materials · preview lighting";
+            var position = min + new Vector2(8f * scaleUi);
+            var textSize = ImGui.CalcTextSize(status);
+            draw.AddRectFilled(position - new Vector2(4f), position + textSize + new Vector2(4f), ImGui.GetColorU32(new Vector4(.03f, .03f, .04f, .84f)), 3f);
+            draw.AddText(position, ImGui.GetColorU32(new Vector4(.76f, .77f, .82f, 1f)), status);
+        }
         draw.PopClipRect();
     }
 
@@ -1326,7 +1326,7 @@ internal sealed class MainWindow : Window, IDisposable
 
     private void FocusCustomisePreviewSelection()
     {
-        var selected = _customisePreviewTriangles.Where(triangle => _customiseSelectedParts.Contains(triangle.PartIndex)).ToArray();
+        var selected = _customisePreviewMeshes.Where(mesh => _customiseSelectedParts.Contains(mesh.PartIndex)).ToArray();
         if (selected.Length == 0)
         {
             _customisePreviewFocusCentre = null;
@@ -1334,23 +1334,14 @@ internal sealed class MainWindow : Window, IDisposable
             _customisePreviewPan = Vector2.Zero;
             return;
         }
-        var points = selected.SelectMany(triangle => new[] { triangle.A, triangle.B, triangle.C }).ToArray();
+        var points = selected.SelectMany(mesh => mesh.Positions).ToArray();
         var min = new Vector3(points.Min(point => point.X), points.Min(point => point.Y), points.Min(point => point.Z));
         var max = new Vector3(points.Max(point => point.X), points.Max(point => point.Y), points.Max(point => point.Z));
         _customisePreviewFocusCentre = (min + max) * 0.5f;
         var extent = max - min;
-        _customisePreviewFocusRadius = MathF.Max(0.001f, MathF.Max(extent.X, MathF.Max(extent.Y, extent.Z)) * 0.58f);
+        _customisePreviewFocusRadius = MathF.Max(0.001f, extent.Length() * 0.5f);
         _customisePreviewPan = Vector2.Zero;
         _customisePreviewZoom = 1f;
-    }
-
-    private static Vector4 GetPreviewMaterialColour(string material, float alpha)
-    {
-        var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(material ?? string.Empty);
-        var r = 0.42f + (((hash >> 0) & 0xFF) / 255f * 0.34f);
-        var g = 0.42f + (((hash >> 8) & 0xFF) / 255f * 0.34f);
-        var b = 0.42f + (((hash >> 16) & 0xFF) / 255f * 0.34f);
-        return new Vector4(r, g, b, alpha);
     }
 
     private Vector4 GetCustomisePartColour(int partIndex, float alpha)
@@ -1648,9 +1639,12 @@ internal sealed class MainWindow : Window, IDisposable
                     if (sourceCharacters.Length > 1) DrawFieldRow("Source", DrawAnimationSourcePicker);
                 }
                 DrawFieldRow("Target race / gender", DrawAnimationTargetPicker);
+                DrawFieldRow("Replace animation", DrawAnimationTargetFamilyPicker);
                 DrawFieldRow("Skeleton", DrawAnimationSkeletonPicker);
                 ImGui.EndTable();
             }
+            DrawAnimationRedirectPreview();
+            RavaFitUiChrome.DrawMutedWrappedText("Scale keys are normalized to the selected target skeleton; rotation and translation motion are retargeted.");
             if (!_animationUseVanilla) DrawCreatorPermissionsNotice();
             if (LalafellContentGuard.IsLalafell(GetAnimationTargetIdentity()))
             {
@@ -1843,6 +1837,7 @@ internal sealed class MainWindow : Window, IDisposable
             if (SelectComboOption($"Current character - {current.DisplayName}", _animationTargetRaceOverride is null))
             {
                 _animationTargetRaceOverride = null;
+                _animationTargetFamily = null;
                 _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
             }
             ImGui.Separator();
@@ -1852,8 +1847,73 @@ internal sealed class MainWindow : Window, IDisposable
         {
             if (!SelectComboOption(identity.DisplayName, string.Equals(_animationTargetRaceOverride, identity.Code, StringComparison.OrdinalIgnoreCase))) continue;
             _animationTargetRaceOverride = identity.Code;
+            _animationTargetFamily = null;
             _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
         }
+    }
+
+    private IReadOnlyList<string>? GetExplicitAnimationTargetPaths()
+    {
+        var family = _animationTargetFamily ?? (_animationUseVanilla ? _vanillaAnimation : null);
+        return family is null ? null
+            : family.Variants.FirstOrDefault(variant => string.Equals(variant.SourceRaceCode, GetAnimationTargetIdentity().Code, StringComparison.OrdinalIgnoreCase))?.GamePaths ?? [];
+    }
+
+    private IReadOnlyList<string> GetAnimationSourceGamePaths(CharacterRaceIdentity source)
+        => _animationUseVanilla ? GetSelectedVanillaAnimationVariant()?.GamePaths ?? []
+            : _plugin.AnimationPort.GetSourceGamePaths(_selectedMod, source.Code);
+
+    private void DrawAnimationTargetFamilyPicker()
+    {
+        var race = GetAnimationTargetIdentity();
+        var preview = _animationTargetFamily?.DisplayName ?? "Same animation on target race";
+        ImGui.SetNextItemWidth(-1);
+        using var combo = ImRaii.Combo("##RavaFitAnimationTargetFamily", preview);
+        if (!combo.Success) return;
+        if (SelectComboOption("Same animation on target race", _animationTargetFamily is null))
+        {
+            _animationTargetFamily = null;
+            _animationTargetFamilyFilter = string.Empty;
+        }
+        StartLoadVanillaAnimationCatalogue();
+        if (_vanillaAnimationLoading)
+        {
+            RavaFitUiChrome.DrawMutedText("Loading exact target race animation variants...");
+            return;
+        }
+        ImGui.SetNextItemWidth(-1);
+        ImGui.InputTextWithHint("##RavaFitAnimationTargetFamilyFilter", "Search target emote / idle / movement...", ref _animationTargetFamilyFilter, 128);
+        var available = _vanillaAnimationAssets.Where(asset => asset.Variants.Any(variant => string.Equals(variant.SourceRaceCode, race.Code, StringComparison.OrdinalIgnoreCase))
+            && (string.IsNullOrWhiteSpace(_animationTargetFamilyFilter) || asset.Name.Contains(_animationTargetFamilyFilter, StringComparison.CurrentCultureIgnoreCase)
+                || asset.SearchText.Contains(_animationTargetFamilyFilter, StringComparison.CurrentCultureIgnoreCase))).ToArray();
+        DrawPinnedSearchResults("##RavaFitAnimationTargetFamilyResults", available.Length, () =>
+        {
+            foreach (var asset in available)
+            {
+                if (!SelectComboOption($"{asset.DisplayName}##replace-animation-{asset.Id}", string.Equals(asset.Id, _animationTargetFamily?.Id, StringComparison.Ordinal))) continue;
+                _animationTargetFamily = asset;
+                _animationTargetFamilyFilter = string.Empty;
+            }
+        });
+    }
+
+    private void DrawAnimationRedirectPreview()
+    {
+        if (GetAnimationSourceIdentity() is not { } source) return;
+        try
+        {
+            var target = GetAnimationTargetIdentity();
+            var mappings = _plugin.AnimationPort.PlanTargetMappings(GetAnimationSourceGamePaths(source), source.Code, target.Code, GetExplicitAnimationTargetPaths());
+            RavaFitUiChrome.DrawMutedWrappedText($"Output will replace {mappings.Count} exact {target.DisplayName} game PAP path(s):");
+            foreach (var path in mappings.Values.Take(3)) RavaFitUiChrome.DrawMutedWrappedText(path);
+            if (mappings.Count > 3)
+            {
+                RavaFitUiChrome.DrawMutedText($"… and {mappings.Count - 3} more (hover to review)");
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", mappings.Values));
+            }
+        }
+        catch (Exception ex) { RavaFitUiChrome.DrawMutedWrappedText(ex.Message); }
+        ImGuiHelpers.ScaledDummy(5f);
     }
 
     private void DrawAnimationSkeletonPicker()
@@ -1937,6 +1997,16 @@ internal sealed class MainWindow : Window, IDisposable
             reason = "Choose a target skeleton.";
             return false;
         }
+        try
+        {
+            var source = GetAnimationSourceIdentity()!;
+            _plugin.AnimationPort.PlanTargetMappings(GetAnimationSourceGamePaths(source), source.Code, target.Code, GetExplicitAnimationTargetPaths());
+        }
+        catch (Exception ex)
+        {
+            reason = ex.Message;
+            return false;
+        }
         reason = string.Empty;
         return true;
     }
@@ -1946,6 +2016,7 @@ internal sealed class MainWindow : Window, IDisposable
         if (GetAnimationSourceIdentity() is not { } source) return;
         var target = GetAnimationTargetIdentity();
         var skeleton = _animationSkeletonChoiceId;
+        var targetPaths = GetExplicitAnimationTargetPaths()?.ToArray();
         if (_animationUseVanilla)
         {
             if (_vanillaAnimation is null || GetSelectedVanillaAnimationVariant() is not { } variant) return;
@@ -1953,7 +2024,7 @@ internal sealed class MainWindow : Window, IDisposable
             var familyName = _vanillaAnimation.Name;
             _ = RunUiTask(async () =>
             {
-                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName).ConfigureAwait(false);
+                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName, targetPaths).ConfigureAwait(false);
                 _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'.", false));
             });
             return;
@@ -1962,7 +2033,7 @@ internal sealed class MainWindow : Window, IDisposable
         var mod = _selectedMod;
         _ = RunUiTask(async () =>
         {
-            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton).ConfigureAwait(false);
+            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton, targetPaths).ConfigureAwait(false);
             _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'.", false));
         });
     }
@@ -3695,8 +3766,7 @@ internal sealed class MainWindow : Window, IDisposable
         _customiseSelection = null;
         _customisePiercingBody = null;
         _customiseParts = [];
-        _customisePreviewTriangles = [];
-        _customisePreviewEdges = [];
+        ResetCustomisePreviewData();
         _customiseSelectedParts.Clear();
         _cleanupCandidates = [];
         _customiseCleanupSelected.Clear();
@@ -3736,8 +3806,7 @@ internal sealed class MainWindow : Window, IDisposable
         _customisePiercingBodiesLoading = false;
         _customisePiercingBodiesKey = string.Empty;
         _customiseParts = [];
-        _customisePreviewTriangles = [];
-        _customisePreviewEdges = [];
+        ResetCustomisePreviewData();
         _customisePreviewMin = Vector3.Zero;
         _customisePreviewMax = Vector3.One;
         _customiseSelectedParts.Clear();
