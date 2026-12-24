@@ -83,6 +83,28 @@ public static partial class AnimationPathPlan
         return result;
     }
 
+    /// <summary>Use the same redirect and optional PAP compatibility rules when presenting choices
+    /// and when converting. An incompatible candidate is not an exceptional UI event.</summary>
+    public static IReadOnlyDictionary<string, string>? TryBuildCompatible(
+        IEnumerable<string> sourcePaths, string sourceRace, string targetRace,
+        IEnumerable<string>? explicitTargetPaths, out string reason,
+        Func<string, bool>? exists = null, Action<string, string>? validatePair = null)
+    {
+        try
+        {
+            var plan = Build(sourcePaths, sourceRace, targetRace, explicitTargetPaths, exists);
+            if (validatePair is not null)
+                foreach (var pair in plan) validatePair(pair.Key, pair.Value);
+            reason = string.Empty;
+            return plan;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            reason = ex.Message;
+            return null;
+        }
+    }
+
     private static string Phase(string path)
     {
         // XIV emotes may have a full-body PAP and its upper-body u_ companion.
