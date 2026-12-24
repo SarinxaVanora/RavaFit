@@ -196,7 +196,9 @@ def _seam_score(candidate, neighbor):
 def complete_slots(spec):
     """Preserve explicit regions and fill contact-only anatomy from the catalogue.
 
-    Require the same selected body family and a compatible race payload.
+    Prefer the selected body family and a compatible race payload. If a partial
+    body has no such region, reuse the outfit's chosen support context, then
+    seam-rank only other families already chosen for this outfit.
     Cross-sex temporary male legs must use catalogue-marked smallclothes.
     A female Lalafell foot may use the authored shared male payload; the
     skeleton still remains the requested female skeleton.
@@ -244,9 +246,6 @@ def complete_slots(spec):
             body = lib.body(seed["body"])
             race = out.get(side+"_race_code") or primary[side+"_race_code"]
             row[side+"_race_code"] = race
-            payload_race = "1101" if slot=="Feet" and race=="1201" and not any(
-                any(x["race_code"]==race for x in e["race_payloads"]) for e in body["slots"].get(slot,[])
-            ) else race
             candidates = []
             neighbors = [_boundary(*refs[side][s]) for s in ADJACENT[slot] if s in refs[side]]
             seed_entry = lib.entry(seed["body"],primary["slot"],seed["variant"])
@@ -256,31 +255,69 @@ def complete_slots(spec):
             other_entry = (get_cached_rbody(other_seed["rbody"]).entry(other_seed["body"],primary["slot"],other_seed["variant"])
                            if other_seed.get("rbody") else {})
             male_cross = seed_entry.get("sexes")==["male"] and other_entry.get("sexes")==["female"]
-            for e in body["slots"].get(slot,[]):
-                if not any(x["race_code"]==payload_race for x in e["race_payloads"]):
-                    continue
-                if male_cross and slot=="Legs" and e.get("support_surface")!="smallclothes":
-                    continue
-                sel = {"rbody":seed["rbody"],"body":seed["body"],"variant":e["id"]}
-                if payload_race != race:
-                    sel["payload_race_code"] = payload_race
-                trial = dict(row, **{side:sel})
-                r = reference(trial,side)
-                mats = backing_materials(r)
-                pts = _points(r,mats)
-                boundary = _boundary(r,mats)
-                seam = sum(_seam_score(boundary,n) for n in neighbors)
-                tokens = set(re.findall(r"[a-z0-9]+",e["display_name"].lower()))
-                # Exact boundary compatibility dominates; ties favor family
-                # variant metadata and minimal protrusion on contact-only body.
-                area = float(np.prod(np.ptp(pts,axis=0)))
-                rank = (round(seam,4),-len(tokens & seed_tokens),area,e["id"])
-                candidates.append((rank,sel,r,mats))
+
+            def entries_for(family, *, exact_variant=None):
+                family_lib = get_cached_rbody(family["rbody"])
+                family_body = family_lib.body(family["body"])
+                entries = family_body["slots"].get(slot,[])
+                if exact_variant is not None:
+                    entries = [e for e in entries if e["id"] == exact_variant or e["display_name"] == exact_variant]
+                payload_race = "1101" if slot=="Feet" and race=="1201" and not any(
+                    any(x["race_code"]==race for x in e["race_payloads"]) for e in entries
+                ) else race
+                for e in entries:
+                    if not any(x["race_code"]==payload_race for x in e["race_payloads"]):
+                        continue
+                    if male_cross and slot=="Legs" and e.get("support_surface")!="smallclothes":
+                        continue
+                    sel = {"rbody":family["rbody"],"body":family["body"],"variant":e["id"]}
+                    if payload_race != race:
+                        sel["payload_race_code"] = payload_race
+                    yield sel,e
+
+            def rank_entries(entries, *, fallback=False):
+                for sel,e in entries:
+                    # Only explicitly marked male cross-sex legs use smallclothes.
+                    mode = "smallclothes" if fallback and male_cross and slot=="Legs" else "body"
+                    trial = dict(row, **{side:sel,side+"_support_surface":mode})
+                    r = reference(trial,side)
+                    mats = (sorted({m["material"] for m in r["mesh_records"]}) if mode=="smallclothes" else backing_materials(r))
+                    pts = _points(r,mats)
+                    boundary = _boundary(r,mats)
+                    seam = sum(_seam_score(boundary,n) for n in neighbors)
+                    tokens = set(re.findall(r"[a-z0-9]+",e["display_name"].lower()))
+                    area = float(np.prod(np.ptp(pts,axis=0)))
+                    rank = (round(seam,4),-len(tokens & seed_tokens),area,e["id"])
+                    candidates.append((rank,sel,r,mats))
+
+            rank_entries(entries_for(seed))
             if not candidates:
-                raise ValueError(f"No compatible {side} {slot} support for {body['display_name']} c{race}")
+                # An imported body can legitimately contain only a single slot.
+                # Use an explicitly chosen region of this outfit before inferring
+                # a sibling; never change the retained primary or native graft.
+                context = (out.get("support_context") or {}).get(side,[])
+                for hint in context:
+                    if hint.get("slot")==slot:
+                        rank_entries(entries_for(hint,exact_variant=hint["variant"]),fallback=True)
+                if not candidates:
+                    families = {}
+                    for existing in rows:
+                        family = existing.get(side) or {}
+                        if family.get("rbody") and family.get("body"):
+                            families.setdefault((family["rbody"],family["body"]),family)
+                    for hint in context:
+                        families.setdefault((hint["rbody"],hint["body"]),hint)
+                    families.pop((seed["rbody"],seed["body"]),None)
+                    for family in families.values():
+                        rank_entries(entries_for(family),fallback=True)
+            if not candidates:
+                raise ValueError(f"No compatible {side} {slot} support for {body['display_name']} c{race}. "
+                                 f"Choose a compatible {slot} {side} body in the outfit mapping as a fitting reference.")
             _,sel,r,mats = min(candidates,key=lambda x:x[0])
             sel["support_materials"] = mats
             row[side]=sel
+            if r.get("surface_mode")=="smallclothes":
+                row[side+"_support_surface"]="smallclothes"
             refs[side][slot]=(r,mats)
         rows.append(row)
     return out

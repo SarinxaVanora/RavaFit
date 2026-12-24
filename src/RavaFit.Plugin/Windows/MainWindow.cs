@@ -4161,7 +4161,8 @@ internal sealed class MainWindow : Window, IDisposable
             }
             requests.Add(new RaceSwapConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 row.Selection.Group.StableKey, row.Selection.Option.StableKey, [row.Selection.Model], slots,
-                GetRaceSwapOutputOptionName(row.Target, identity), identity.Code));
+                GetRaceSwapOutputOptionName(row.Target, identity), identity.Code,
+                SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray()));
         }
 
         foreach (var accessory in _swapAccessoryRows.Values.Where(row => row.Enabled))
@@ -4180,7 +4181,8 @@ internal sealed class MainWindow : Window, IDisposable
             if (target is null) { SetMessage($"Pick a {accessory.Analysis.PrimarySlot} target body under {accessory.Slot}.", true); return; }
             requests.Add(new RaceSwapConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 accessory.Selection.Group.StableKey, accessory.Selection.Option.StableKey, [accessory.Selection.Model], slots,
-                GetRaceSwapOutputOptionName(target, identity), identity.Code, accessory.Analysis.PrimarySlot, accessory.Analysis.SourceContainsBody, false));
+                GetRaceSwapOutputOptionName(target, identity), identity.Code, accessory.Analysis.PrimarySlot, accessory.Analysis.SourceContainsBody, false,
+                SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray()));
         }
 
         _ = RunUiTask(async () =>
@@ -4258,7 +4260,8 @@ internal sealed class MainWindow : Window, IDisposable
             }
 
             requests.Add(new ConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
-                row.Selection.Group.StableKey, row.Selection.Option.StableKey, [row.Selection.Model], slots, GetOutputOptionName(row.Target)));
+                row.Selection.Group.StableKey, row.Selection.Option.StableKey, [row.Selection.Model], slots, GetOutputOptionName(row.Target),
+                SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray()));
         }
 
         foreach (var accessory in _accessoryRows.Values.Where(row => row.Enabled))
@@ -4277,7 +4280,8 @@ internal sealed class MainWindow : Window, IDisposable
             if (target is null) { SetMessage($"Pick a {accessory.Analysis.PrimarySlot} target body under {accessory.Slot}.", true); return; }
             requests.Add(new ConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 accessory.Selection.Group.StableKey, accessory.Selection.Option.StableKey, [accessory.Selection.Model], slots, GetOutputOptionName(target),
-                accessory.Analysis.PrimarySlot, accessory.Analysis.SourceContainsBody, false));
+                accessory.Analysis.PrimarySlot, accessory.Analysis.SourceContainsBody, false,
+                SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray()));
         }
 
         _ = RunUiTask(async () =>

@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   exact-output:
-    if: startsWith(github.head_ref, 'perf/lobofit-') || github.head_ref == 'fix/viewer-animation-fidelity'
+    if: startsWith(github.head_ref, 'perf/lobofit-') || github.head_ref == 'fix/viewer-animation-fidelity' || github.head_ref == 'fix/partial-body-support'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:

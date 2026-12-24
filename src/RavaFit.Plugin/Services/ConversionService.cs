@@ -297,6 +297,7 @@ internal sealed class ConversionService
             var useVanillaSourceBody = slots.Length > 0 && slots.All(selection => selection.Source is null);
             var (sourceContainsBody, transplantTargetBody, fitOnly) = ResolveBodyOutputPolicy(model.GamePath, request.SourceContainsBody, request.TransplantTargetBody);
             ValidateStandardBodySelections(slots, modelRaceCode, useVanillaSourceBody);
+            ValidateTemporarySupport(slots, request.SupportContext, modelRaceCode, modelRaceCode, useVanillaSourceBody);
             if (slots.Any(selection => IsResolvedLalafellTarget(selection.Target, modelRaceCode)))
             {
                 var guard = LalafellContentGuard.InspectOutfit(
@@ -342,6 +343,7 @@ internal sealed class ConversionService
                 target_body_glbs = targetBodies.Glbs,
                 output_glb = solvedGlb,
                 source_body_mode = useVanillaSourceBody ? "vanilla" : "rbody",
+                support_context = BuildSupportContext(request.SupportContext, modelRaceCode, modelRaceCode),
                 source_contains_body = sourceContainsBody,
                 transplant_target_body = transplantTargetBody,
                 fit_only = fitOnly,
@@ -486,6 +488,7 @@ internal sealed class ConversionService
                 var useVanillaSourceBody = slots.Length > 0 && slots.All(selection => selection.Source is null);
                 var (sourceContainsBody, transplantTargetBody, fitOnly) = ResolveBodyOutputPolicy(model.GamePath, itemRequest.SourceContainsBody, itemRequest.TransplantTargetBody);
                 ValidateStandardBodySelections(slots, modelRaceCode, useVanillaSourceBody);
+                ValidateTemporarySupport(slots, itemRequest.SupportContext, modelRaceCode, modelRaceCode, useVanillaSourceBody);
                 if (!slots.Any(s => string.Equals(s.Slot, modelSlot, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException($"The selected {modelSlot} model requires a {modelSlot} source and target body selection.");
 
@@ -527,6 +530,7 @@ internal sealed class ConversionService
                     target_body_glbs = targetBodies.Glbs,
                     output_glb = solvedGlb,
                     source_body_mode = useVanillaSourceBody ? "vanilla" : "rbody",
+                    support_context = BuildSupportContext(itemRequest.SupportContext, modelRaceCode, modelRaceCode),
                     source_contains_body = sourceContainsBody,
                     transplant_target_body = transplantTargetBody,
                     fit_only = fitOnly,
@@ -699,6 +703,7 @@ internal sealed class ConversionService
                 if (!slots.Any(s => string.Equals(s.Slot, modelSlot, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException($"The selected {modelSlot} model requires a {modelSlot} source and target body selection.");
                 ValidateRaceSwapBodySelections(slots, sourceRaceCode, targetIdentity);
+                ValidateTemporarySupport(slots, itemRequest.SupportContext, sourceRaceCode, targetIdentity.Code, useVanillaSource: false);
 
                 var fractionStart = (float)index / workItems.Length;
                 var fractionEnd = (float)(index + 1) / workItems.Length;
@@ -764,6 +769,7 @@ internal sealed class ConversionService
                     race_skeleton_retarget = skeletonRetarget,
                     source_race_code = sourceRaceCode,
                     target_race_code = targetIdentity.Code,
+                    support_context = BuildSupportContext(itemRequest.SupportContext, sourceRaceCode, targetIdentity.Code),
                     target_body_glbs = targetBodies.Glbs,
                     output_glb = solvedGlb,
                     source_contains_body = sourceContainsBody,
@@ -1091,6 +1097,51 @@ internal sealed class ConversionService
         var bodyCount = graftReply.RootElement.TryGetProperty("body_meshes", out var bodyMeshes) && bodyMeshes.ValueKind == JsonValueKind.Array ? bodyMeshes.GetArrayLength() : 0;
         _log.Information("RavaFit restored {BodyMeshCount} native RBODY mesh group(s) after Penumbra model import.", bodyCount);
         return await File.ReadAllBytesAsync(graftedPath, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool CompatibleTemporarySupport(BodyVariantInfo? variant, string slot, string race, string otherRace)
+    {
+        if (variant is null || !string.Equals(variant.Slot, slot, StringComparison.OrdinalIgnoreCase)) return false;
+        var identity = CharacterRaceCatalog.FromCode(race);
+        var other = CharacterRaceCatalog.FromCode(otherRace);
+        if (identity is null || !variant.SupportsGender(identity.Gender)) return false;
+        if (slot == BodySlots.Legs && identity.IsMale && other is not null && !other.IsMale && !variant.IsSmallclothesSupport) return false;
+        return variant.RaceCodes.Contains(race, StringComparer.OrdinalIgnoreCase)
+               || (slot == BodySlots.Feet && race == "1201" && variant.RaceCodes.Contains("1101", StringComparer.OrdinalIgnoreCase));
+    }
+
+    // These selections are only consulted when a partial body family lacks a
+    // temporary region. They never enter the native graft list.
+    private static object BuildSupportContext(IReadOnlyList<FitSupportSelection>? context, string sourceRace, string targetRace)
+    {
+        var rows = context ?? [];
+        return new
+        {
+            source = rows.Where(row => CompatibleTemporarySupport(row.Source, row.Slot, sourceRace, targetRace)).Select(row => new
+            { slot = row.Slot, rbody = row.Source!.RBodyPath, body = row.Source.BodyId, variant = row.Source.VariantId }).ToArray(),
+            target = rows.Where(row => CompatibleTemporarySupport(row.Target, row.Slot, targetRace, sourceRace)).Select(row => new
+            { slot = row.Slot, rbody = row.Target!.RBodyPath, body = row.Target.BodyId, variant = row.Target.VariantId }).ToArray(),
+        };
+    }
+
+    // Reject unavailable context during preparation, before any batch worker
+    // spends minutes fitting a different outfit piece.
+    private void ValidateTemporarySupport(IReadOnlyList<SlotConversionSelection> slots, IReadOnlyList<FitSupportSelection>? context,
+        string sourceRace, string targetRace, bool useVanillaSource)
+    {
+        var missing = BodySlots.All.Where(slot => !slots.Any(row => string.Equals(row.Slot, slot, StringComparison.OrdinalIgnoreCase))).ToArray();
+        if (missing.Length == 0) return;
+        void Check(string side, string race, string otherRace, IEnumerable<BodyVariantInfo?> selected, IEnumerable<BodyVariantInfo?> hints)
+        {
+            var families = selected.Concat(hints.Where(hint => hint is not null && CompatibleTemporarySupport(hint, hint.Slot, race, otherRace)))
+                .OfType<BodyVariantInfo>().Select(v => (v.RBodyPath, v.BodyId)).ToHashSet();
+            foreach (var slot in missing)
+                if (!_bodies.ForSlot(slot).Any(v => families.Contains((v.RBodyPath, v.BodyId)) && CompatibleTemporarySupport(v, slot, race, otherRace)))
+                    throw new InvalidOperationException($"Select a compatible {slot} {side} body in the outfit mapping as fitting support. Its outfit piece does not need to be converted.");
+        }
+        var rows = context ?? [];
+        if (!useVanillaSource) Check("source", sourceRace, targetRace, slots.Select(row => row.Source), rows.Select(row => row.Source));
+        Check("target", targetRace, sourceRace, slots.Select(row => row.Target), rows.Select(row => row.Target));
     }
 
     private static void ValidateStandardBodySelections(IEnumerable<SlotConversionSelection> slots, string modelRaceCode, bool useVanillaSourceBody = false)
