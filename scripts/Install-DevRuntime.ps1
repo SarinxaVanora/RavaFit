@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RuntimeVersion = "1.2.2"
+$RuntimeVersion = "1.2.3"
 $PythonVersion = "3.13.5"
 $PipZipappVersion = "26.2.1"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"

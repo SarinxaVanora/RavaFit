@@ -1,5 +1,5 @@
 """Coarse-to-fine LoBoFit, parameterised for arbitrary paired avatars."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -49,6 +49,7 @@ class Result:
     raw: torch.Tensor
     fitted: torch.Tensor
     blending: torch.Tensor
+    optimization: dict = field(default_factory=dict)
 
 
 def connection_term(source, fixed, fixed_fitted, outer_ids, inner_ids):
@@ -71,7 +72,7 @@ def _check_mesh(v, f):
 
 
 def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=8000,
-          connections=None, report=None, collision_updates=2):
+          connections=None, report=None, collision_updates=2, adaptive_optimizer=False):
     """One garment layer. Return both pre- and post-displacement positions."""
     if layer.focus not in ("all", "waist", "torso", "torso_waist"):
         raise ValueError("Unknown fit region")
@@ -84,6 +85,8 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
     if (type(collision_updates) is not int or collision_updates < 1
             or (steps // 2) % collision_updates):
         raise ValueError("Collision updates must be a positive divisor of half the steps")
+    if type(adaptive_optimizer) is not bool:
+        raise ValueError("Adaptive optimizer must be boolean")
     device = torch.device(device)
     can = source if canonical_body is None else canonical_body
     fine = float_numpy_to_tensor(layer.vertices, device)
@@ -104,6 +107,8 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
     initial = target.abk_project_to_verts(coords, weights)
     bones = target.get_bones_information(device)
 
+    statistics={}
+
     def level(name, v, f, pose, start, local, blend, lr, hits):
         _, abk = can.verts_project_to_abk(pose)
         focus = abk_fit_focus(abk, fit_mode=layer.focus)
@@ -118,7 +123,7 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
             model, adam, blend, start, v, topology, lap, focus, source, target,
             iterations=steps, iter_update_hits=hits, update_factor=collision_updates, if_opt_w=True,
             connection=None if connections is None else connections.get(name),
-            report=callback)
+            report=callback, adaptive=adaptive_optimizer, statistics=statistics.setdefault(name,{}))
         if any(not torch.isfinite(x).all() for x in result):
             raise FloatingPointError(f"Non-finite LoBoFit output at {name} resolution")
         return result
@@ -137,4 +142,4 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
         final = torch.as_tensor(adjusted, device=device, dtype=raw.dtype)
         if not torch.isfinite(final).all():
             raise FloatingPointError("Non-finite clearance output")
-    return Result(initial, low, lifted, raw, final, blend)
+    return Result(initial, low, lifted, raw, final, blend, statistics)

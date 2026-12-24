@@ -84,7 +84,24 @@ def review_native_clearance(original, positions, serialized, inserted, metadata_
     return review,optional_contacts,native_parts,suppression
 
 
+class FitClearanceError(ValueError):
+    """A solved garment failed anatomical or conservative self-contact checks."""
+
+
 def convert(spec, export):
+    adaptive=spec.get("adaptive_optimizer",True)
+    if type(adaptive) is not bool:
+        raise ValueError("Adaptive optimizer must be boolean")
+    try:
+        return _convert(spec,export,adaptive_optimizer=adaptive)
+    except FitClearanceError as failure:
+        if not adaptive:
+            raise
+        print(f"[LoBoFit] Adaptive fit did not pass clearance; rerunning the full reference schedule from the original inputs: {failure}",file=sys.stderr,flush=True)
+        return _convert(spec,export,adaptive_optimizer=False,retry_reason=str(failure))
+
+
+def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
     src_path = Path(spec["source_glb"]).resolve()
     out = Path(spec["output_glb"]).resolve()
     if src_path == out:
@@ -139,6 +156,7 @@ def convert(spec, export):
         fit_spec["collision_query"]="surface"
         fit_spec["collision_updates"]=2
         fit_spec["steps"]=8000
+        fit_spec["adaptive_optimizer"]=adaptive_optimizer
         fit_spec.pop("assembly",None)
         fit_spec.pop("lobofit_layers",None)
         _,src_body,tgt_body=_inputs(fit_spec)
@@ -176,7 +194,9 @@ def convert(spec, export):
                         "p95":float(np.percentile(error,95)),"max":float(np.max(error))}
                 row["inward_vertices"]=int(np.count_nonzero(signed < -1e-5))
                 if row["body_crossing_faces"] or row["inward_vertices"]:
-                    raise ValueError(f"LoBoFit body clearance failed on {name}: {row['body_crossing_faces']} crossing faces and {row['inward_vertices']} inward vertices")
+                    raise FitClearanceError(f"LoBoFit body clearance failed on {name}: {row['body_crossing_faces']} crossing faces and {row['inward_vertices']} inward vertices")
+                if adaptive_optimizer and not row["source_self_crossing_faces"] and row["output_self_crossing_faces"]:
+                    raise FitClearanceError(f"Adaptive fit introduced self-crossings on initially clean {name}")
             # Preserve original game weights. Retire absent body joints only
             # via the existing target-guided weight transfer; never use the
             # research deformation coefficient matrix as game weights.
@@ -228,8 +248,9 @@ def convert(spec, export):
                             if len(hit):
                                 witnesses.append(dict(garment=name,body=item["name"],material=item["material"],
                                     slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
-                    preview=out.with_suffix(".failed-native.glb")
-                    report=out.with_suffix(".failed-native.ravafit.json")
+                    suffix=".adaptive.failed-native" if adaptive_optimizer else ".failed-native"
+                    preview=out.with_suffix(suffix+".glb")
+                    report=out.with_suffix(suffix+".ravafit.json")
                     if preview.exists() or report.exists():
                         raise FileExistsError("Native failure diagnostic already exists; choose a fresh conversion output")
                     data=export._strict_json_safe(dict(ok=False,solver=BACKEND,preview=str(preview),review=review,witnesses=witnesses))
@@ -237,7 +258,7 @@ def convert(spec, export):
                     final.replace(preview)
                     (d/"failed-native.json").replace(report)
                     first, row = next(iter(failed.items()))
-                    raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {first}; diagnostic {report}")
+                    raise FitClearanceError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {first}; diagnostic {report}")
                 if optional_contacts:
                     count=sum(len(set(face for r in optional_contacts if r["garment"]==name for face in r["garment_faces"])) for name in positions)
                     warning=f"Optional target-body piercings contact {count} garment faces. Skin clearance passed separately; check or disable the piercing options if visible."
@@ -253,7 +274,8 @@ def convert(spec, export):
                     "source_body_materials":sorted(source_materials),"source_body_materials_by_slot":{k:sorted(v) for k,v in source_by_slot.items()},
                     "target_body_materials_by_slot":{k:sorted(v) for k,v in target_materials.items()},
                     "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
-                    "solve":{"backend":BACKEND,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
+                    "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),
+                             "full_reference_retry_reason":retry_reason,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
                              "omitted_redundant_anatomical_shells":omitted_overlay,
                              "support_slots":fit_spec["slots"],"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}

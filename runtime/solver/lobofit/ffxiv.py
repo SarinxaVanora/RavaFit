@@ -188,18 +188,24 @@ def run(spec, report=None):
     src, dst, layers, stitches, layout = prepare(spec)
     steps = spec.get('steps', 8000)
     updates = spec.get("collision_updates", 2)
+    adaptive_optimizer=spec.get('adaptive_optimizer',False)
+    if type(adaptive_optimizer) is not bool:
+        raise ValueError('Adaptive optimizer must be boolean')
     guides, mask = assembly_options(spec, dst)
     if guides and (any(stitches[guides:]) or any(layer.clearance != 'reference' for layer in layers[guides:])):
         raise ValueError("Carried layers cannot request stitches or individual clearance")
     results = fit_layers(layers[:guides], getattr(src, 'guide_body', src), getattr(dst, 'guide_body', dst),
                          stitches=stitches[:guides], steps=steps,
-                         device=spec.get('device', 'cpu'), report=report, collision_updates=updates)
+                         device=spec.get('device', 'cpu'), report=report, collision_updates=updates, adaptive_optimizer=adaptive_optimizer)
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):
         for field in ('region_slots','region_retained','region_vertex_ranges','region_face_ranges'):
             arrays[side + '_' + field] = getattr(body, field)
         arrays[side + '_frames'] = np.stack([body.Bones.headArray, body.Bones.tailArray], axis=1)
     arrays['collision_updates'] = np.array(updates)
+    arrays['adaptive_optimizer']=np.array(adaptive_optimizer)
+    optimization=[r.optimization for r in results]
+    arrays['optimization']=np.asarray(json.dumps(optimization,sort_keys=True))
     arrays['collision_query'] = np.asarray(spec.get('collision_query', 'reference'))
     summary = []
     if guides:
@@ -252,7 +258,7 @@ def run(spec, report=None):
         partial.unlink(missing_ok=True)
     return dict(ok=True, solver='lobofit', geometry_only=True, steps_per_level=steps,
                 output_geometry=str(path), layers=summary, collision_query=str(arrays['collision_query']),
-                collision_updates=updates)
+                collision_updates=updates,optimization=optimization,adaptive_optimizer=adaptive_optimizer)
 
 
 def from_spec(filename, report=None):
