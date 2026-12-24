@@ -1,0 +1,57 @@
+name: LoBoFit independent CPU worker quality
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'src/RavaFit.Core/Conversion/**'
+      - 'src/RavaFit.Core.Tests/OrderedFitBatchTests.cs'
+      - 'src/RavaFit.Plugin/Services/ConversionService.cs'
+      - 'src/RavaFit.Plugin/Services/SolverHostService.cs'
+      - 'scripts/LoBoFitParallelQuality.py'
+      - '.github/workflows/lobofit-parallel-quality.yml'
+permissions:
+  contents: read
+jobs:
+  quality:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Test worker scheduling, ordering, cancellation, and resource budget
+        run: dotnet test src/RavaFit.Core.Tests/RavaFit.Core.Tests.csproj --filter FullyQualifiedName~OrderedFitBatchTests
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgomp1
+      - name: Install release-pinned CPU dependencies
+        shell: bash
+        run: |
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.3.5 scipy==1.17.0 trimesh==4.11.1 numba==0.65.1 llvmlite==0.47.0 scikit-learn==1.8.0
+          if [ "$RUNNER_OS" = "Linux" ]; then python -m pip install open3d-cpu==0.20.0; else python -m pip install open3d==0.20.0; fi
+      - name: Compare independent serial and concurrent full production fits
+        shell: bash
+        run: |
+          python -u scripts/LoBoFitParallelQuality.py \
+            --runtime runtime \
+            --catalogue distribution/assets/Bodies.rbody \
+            --source runtime/b14_frozen/inputs/Original_outfit.glb

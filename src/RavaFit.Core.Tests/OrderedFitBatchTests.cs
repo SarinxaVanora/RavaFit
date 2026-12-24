@@ -1,0 +1,80 @@
+using RavaFit.Core.Conversion;
+using Xunit;
+
+namespace RavaFit.Core.Tests;
+
+public sealed class OrderedFitBatchTests
+{
+    private const long GiB = 1024L * 1024 * 1024;
+
+    [Theory]
+    [InlineData(1, 16, 32, 20, 1)]
+    [InlineData(4, 2, 32, 20, 1)]
+    [InlineData(4, 8, 8, 6, 1)]
+    [InlineData(4, 8, 16, 4, 1)]
+    [InlineData(4, 8, 16, 0, 1)]
+    [InlineData(4, 8, 16, 6, 2)]
+    [InlineData(12, 32, 64, 40, 2)]
+    public void WorkerBudgetReservesResources(int count, int cores, int total, int available, int expected)
+        => Assert.Equal(expected, OrderedFitBatch.WorkerCount(count, cores, total * GiB, available * GiB));
+
+    [Fact]
+    public async Task IndependentFitsOverlapButResultsAndProgressStayOrdered()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var progress = new List<int>();
+        var batch = OrderedFitBatch.RunAsync<int, int>([10, 20, 30], 2, async (_, index, value, token) =>
+        {
+            if (index == 0) await releaseFirst.Task.WaitAsync(token);
+            if (index == 1) started.TrySetResult();
+            return value * 2;
+        }, progress.Add);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(batch.IsCompleted);
+        releaseFirst.TrySetResult();
+        Assert.Equal(new[] { 20, 40, 60 }, await batch.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(new[] { 1, 2, 3 }, progress);
+    }
+
+    [Fact]
+    public async Task ErrorCancelsSiblingAndPreservesOriginalFailure()
+    {
+        var siblingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var siblingStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var batch = OrderedFitBatch.RunAsync<int, int>([1, 2, 3], 2, async (_, index, value, token) =>
+        {
+            if (index == 0)
+            {
+                siblingStarted.TrySetResult();
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                finally { siblingStopped.TrySetResult(); }
+            }
+            else if (index == 1)
+            {
+                await siblingStarted.Task.WaitAsync(token);
+                throw new InvalidOperationException("original fit failure");
+            }
+            return value;
+        });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("original fit failure", error.Message);
+        Assert.True(siblingStopped.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task ExternalCancellationStopsInFlightWork()
+    {
+        using var stop = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var batch = OrderedFitBatch.RunAsync<int, int>([1, 2], 1, async (_, _, value, token) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return value;
+        }, cancellationToken: stop.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await batch.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+}
