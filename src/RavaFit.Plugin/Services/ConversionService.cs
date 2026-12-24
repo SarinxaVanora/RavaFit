@@ -37,6 +37,7 @@ internal sealed class ConversionService
     public bool Busy => _conversionGate.CurrentCount == 0;
     public ConversionProgress Progress { get; private set; } = new(ConversionStage.Idle, 0);
     public string LastError { get; private set; } = string.Empty;
+    public string LastWarning { get; private set; } = string.Empty;
     public event Action? ProgressChanged;
 
     public async Task<GarmentCoverageResult> AnalyseCoverageAsync(PenumbraModInfo mod, string groupKey, string optionKey, ModelRedirect model, CancellationToken cancellationToken = default, bool detectSourceBodies = true)
@@ -202,6 +203,7 @@ internal sealed class ConversionService
         try
         {
             LastError = string.Empty;
+            LastWarning = string.Empty;
             RequireBridgeAvailable();
             SetProgress(ConversionStage.Preparing, 0.05f, "Preparing");
             var work = CreateWorkDirectory("roundtrip");
@@ -271,6 +273,7 @@ internal sealed class ConversionService
         try
         {
             LastError = string.Empty;
+            LastWarning = string.Empty;
             RequireBridgeAvailable();
             if (!_solver.Ready || !_solver.ConversionReady)
                 throw new InvalidOperationException("Solver conversion engine is not ready.");
@@ -356,6 +359,7 @@ internal sealed class ConversionService
 
             SetProgress(ConversionStage.Fitting, 0.35f, "Fitting");
             using var reply = await _solver.CallAsync("convert", new { spec = specPath }, cancellationToken).ConfigureAwait(false);
+            RecordSolverWarnings(reply.RootElement);
             if (!reply.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
                 throw new InvalidOperationException("Solver conversion did not complete successfully.");
             if (!File.Exists(solvedGlb))
@@ -425,6 +429,7 @@ internal sealed class ConversionService
         try
         {
             LastError = string.Empty;
+            LastWarning = string.Empty;
             RequireBridgeAvailable();
             if (!_solver.Ready || !_solver.ConversionReady)
                 throw new InvalidOperationException("Solver conversion engine is not ready.");
@@ -538,6 +543,7 @@ internal sealed class ConversionService
 
                 SetProgress(ConversionStage.Fitting, Step(0.40f), $"{prefix} — fitting");
                 using var reply = await _solver.CallAsync("convert", new { spec = specPath }, cancellationToken).ConfigureAwait(false);
+                RecordSolverWarnings(reply.RootElement);
                 if (!reply.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
                     throw new InvalidOperationException($"Solver conversion did not complete successfully for {model.FileName}.");
                 if (!File.Exists(solvedGlb))
@@ -634,6 +640,7 @@ internal sealed class ConversionService
         try
         {
             LastError = string.Empty;
+            LastWarning = string.Empty;
             RequireBridgeAvailable();
             if (!_solver.Ready || !_solver.ConversionReady)
                 throw new InvalidOperationException("Solver conversion engine is not ready.");
@@ -779,6 +786,7 @@ internal sealed class ConversionService
 
                 SetProgress(ConversionStage.Fitting, Step(0.40f), $"{prefix} — fitting");
                 using var reply = await _solver.CallAsync("convert", new { spec = specPath }, cancellationToken).ConfigureAwait(false);
+                RecordSolverWarnings(reply.RootElement);
                 if (!reply.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
                     throw new InvalidOperationException($"Solver conversion did not complete successfully for {model.FileName}.");
                 if (!File.Exists(solvedGlb))
@@ -1232,6 +1240,21 @@ internal sealed class ConversionService
         var sourceContainsBody = requestedSourceContainsBody ?? !fitOnly;
         var transplantTargetBody = !fitOnly && (requestedTransplantTargetBody ?? sourceContainsBody);
         return (sourceContainsBody, transplantTargetBody, fitOnly);
+    }
+
+    private void RecordSolverWarnings(JsonElement reply)
+    {
+        if (!reply.TryGetProperty("warnings", out var warnings) || warnings.ValueKind != JsonValueKind.Array)
+            return;
+        foreach (var entry in warnings.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(entry.GetString()))
+                continue;
+            var warning = entry.GetString()!;
+            _log.Warning("RavaFit conversion warning: {Warning}", warning);
+            if (!LastWarning.Contains(warning, StringComparison.Ordinal))
+                LastWarning = string.IsNullOrEmpty(LastWarning) ? warning : LastWarning + "\n" + warning;
+        }
     }
 
     private void SetProgress(ConversionStage stage, float progress, string detail)

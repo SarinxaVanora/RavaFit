@@ -3508,6 +3508,14 @@ internal sealed class MainWindow : Window, IDisposable
                 : $"  ·  {elapsed.Seconds:00}s elapsed";
         }
         RavaFitUiChrome.DrawMutedText(text);
+        if (progress.Stage == ConversionStage.Fitting && !string.IsNullOrWhiteSpace(_plugin.Solver.FitProgress))
+            RavaFitUiChrome.DrawMutedText(_plugin.Solver.FitProgress);
+        if (progress.Stage == ConversionStage.Complete && !string.IsNullOrWhiteSpace(_plugin.Conversion.LastWarning))
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, WarningColour);
+            ImGui.TextWrapped(_plugin.Conversion.LastWarning);
+            ImGui.PopStyleColor();
+        }
     }
 
     private static void DrawActivitySpinner()

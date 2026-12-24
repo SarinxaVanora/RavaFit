@@ -187,3 +187,28 @@ def test_strict_final_audit_decides_after_intermediate_contact_repair():
     for bad in ({"enabled": False}, {"samples_per_face": 16}, {"meshes": []}, {"penetrating_samples": 1}):
         with pytest.raises(ValueError):
             p._validate_final_fit_clearance({**stats, "strict_final_authority": {"final_validation": {**final, **bad}}})
+
+
+def test_export_only_retains_target_guided_mapping_for_missing_body_joints(monkeypatch):
+    class Library:
+        def reference(self,body,*args,**kwargs):
+            source=body=='source'
+            return dict(payload_id=body,rig_projection_audit=dict(
+                weighted_body_joints=[dict(name='root')]+([dict(name='retired')] if source else []),
+                original_body_joint_names=['root','retired'] if source else ['root']))
+        def payload_meta(self,*args):return {'body_surface_materials':['/body.mtrl']}
+        def mesh_material_assignments(self,*args):return {0:{'material':'/body.mtrl'}}
+    monkeypatch.setattr(p,'_PAIR_CACHE',OrderedDict())
+    monkeypatch.setattr(p,'_pair_cache_key',lambda *args:('retirement-test',))
+    monkeypatch.setattr(p,'_race_retarget_context',lambda *args:None)
+    monkeypatch.setattr(p,'get_cached_rbody',lambda *args:Library())
+    monkeypatch.setattr(p,'_embedded_body_materials',lambda *args:set())
+    monkeypatch.setattr(p,'compare_body_rig_audits',lambda *args:{})
+    calls=[]
+    monkeypatch.setattr(p,'collect_body_pairs',lambda pairs: calls.append('mapping') or {'pairs':pairs})
+    monkeypatch.setattr(p,'_apply_strict_historical_uv_contract',lambda pairs,cache: calls.append('historical') or cache)
+    spec=dict(slots=[dict(slot='Chest',source=dict(rbody='fixture',body='source',variant='v'),
+                         target=dict(rbody='fixture',body='target',variant='v'))])
+    _,cache,*_=p._load_pairs(spec,['root'],export_only=True)
+    assert cache['_ravafit_source_body_joints_absent_from_target']==['retired']
+    assert calls==['mapping','historical']

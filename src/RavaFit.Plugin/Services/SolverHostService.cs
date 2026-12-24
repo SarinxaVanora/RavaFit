@@ -27,6 +27,7 @@ internal sealed class SolverHostService : IDisposable
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
     private long _nextId;
+    private volatile string _fitProgress = string.Empty;
 
     public SolverHostService(Configuration config, IPluginLog log)
     {
@@ -38,6 +39,7 @@ internal sealed class SolverHostService : IDisposable
     public string Status { get; private set; } = "Offline";
     public string LastError { get; private set; } = string.Empty;
     public bool ConversionReady { get; private set; }
+    public string FitProgress => _fitProgress;
 
     public async Task ProbeAsync()
     {
@@ -122,6 +124,7 @@ internal sealed class SolverHostService : IDisposable
         try
         {
             EnsureStarted();
+            if (method == "convert") _fitProgress = string.Empty;
             var id = Interlocked.Increment(ref _nextId);
             var request = JsonSerializer.Serialize(new { id, method, payload });
             await _stdin!.WriteLineAsync(request.AsMemory(), cancellationToken).ConfigureAwait(false);
@@ -187,7 +190,17 @@ internal sealed class SolverHostService : IDisposable
             try
             {
                 while (!process.HasExited && await process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
+                {
                     _log.Debug("[SolverHost] {Line}", line);
+                    if (line.StartsWith("[LoBoFit] layer ", StringComparison.Ordinal))
+                    {
+                        var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (fields.Length >= 6 && int.TryParse(fields[2], out var layer) && layer >= 0
+                            && (fields[3] is "coarse" or "fine") && fields[4] == "iteration"
+                            && int.TryParse(fields[5].TrimEnd(':'), out var step) && step >= 0)
+                            _fitProgress = $"Layer {layer + 1}, {fields[3]} iteration {step + 1:N0}";
+                    }
+                }
             }
             catch { }
         });
