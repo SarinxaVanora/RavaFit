@@ -7,6 +7,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RavaFit.Core.Models;
+using RavaFit.Core.Customise;
 using RavaFit.Core.Preview;
 using RavaFit.Core.Penumbra;
 using RavaFit.Services;
@@ -129,6 +130,10 @@ internal sealed class MainWindow : Window, IDisposable
     private string _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
     private VanillaAnimationAsset? _animationTargetFamily;
     private string _animationTargetFamilyFilter = string.Empty;
+    private string? _animationTargetChoicesKey;
+    private AnimationReplacementChoices? _animationTargetChoices;
+    private string? _animationTargetChoicesError;
+    private CancellationTokenSource? _animationTargetChoicesCancellation;
     private readonly Dictionary<string, List<OutfitModelChoice>> _outfitChoices = BodySlots.All.ToDictionary(slot => slot, _ => new List<OutfitModelChoice>(), StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<OutfitModelChoice>> _accessoryChoices = AccessoryModelSlots.All.ToDictionary(slot => slot, _ => new List<OutfitModelChoice>(), StringComparer.OrdinalIgnoreCase);
     private string _selectionFilter = string.Empty;
@@ -169,8 +174,12 @@ internal sealed class MainWindow : Window, IDisposable
     private string _customiseFilter = string.Empty;
     private string _customisePiercingFilter = string.Empty;
     private string _customiseCombinedToggleName = string.Empty;
-    private VanillaAccessoryAsset? _customiseAccessoryTarget;
-    private IReadOnlyList<VanillaAccessoryAsset> _customiseAccessoryAssets = [];
+    private AccessorySplitTarget? _customiseAccessoryTarget;
+    private IReadOnlyList<AccessorySplitTarget> _customiseAccessoryAssets = [];
+    private CancellationTokenSource? _customiseAccessoryCts;
+    private bool _customiseAccessoryTargetsLoading;
+    private bool _customiseAccessoryTargetsLoaded;
+    private string? _customiseAccessoryTargetsError;
     private string _customiseAccessoryFilter = string.Empty;
     private string _customiseAccessoryOptionName = string.Empty;
     private CustomiseSubTab _customiseSubTab = CustomiseSubTab.Piercings;
@@ -218,6 +227,7 @@ internal sealed class MainWindow : Window, IDisposable
 
     public void Dispose()
     {
+        CancelAnimationTargetChoices();
         ResetCustomisePreviewData();
         _customiseFrame.Dispose();
         foreach (var row in _outfitRows.Values.Concat(_swapRows.Values))
@@ -772,13 +782,33 @@ internal sealed class MainWindow : Window, IDisposable
         }
     }
 
+    private AccessorySplitPart[] GetCustomiseSplitParts()
+        => _customiseParts.Select(part => new AccessorySplitPart(part.PartIndex, part.AttributeCapable, part.Material)).ToArray();
+
     private void DrawCustomiseSplitAccessoryTab()
     {
         EnsureCustomiseInspection();
+        var parts = GetCustomiseSplitParts();
+        var supported = AccessorySplitPlan.CanPartition(parts);
+        // Visibility and split share the part preview. Do not carry invalid visibility
+        // selections onto a transaction which must leave two usable model halves.
+        if (!supported) _customiseSelectedParts.Clear();
+        else
+        {
+            _customiseSelectedParts.RemoveWhere(index => !parts.Any(part => part.PartIndex == index && AccessorySplitPlan.CanMove(part)));
+            if (_customiseSelectedParts.Count >= parts.Length) _customiseSelectedParts.Clear();
+        }
         RavaFitUiChrome.DrawSectionTitle("Split to accessory");
         RavaFitUiChrome.DrawMutedWrappedText("Select the parts you want on an XIV accessory. RavaFit creates a separate mod and leaves the original mod untouched.");
         ImGuiHelpers.ScaledDummy(6f);
         DrawCustomiseMeshParts();
+        if (_customiseInspecting || !_customiseInspectionComplete) return;
+        if (!supported)
+        {
+            RavaFitUiChrome.DrawMutedWrappedText("This model cannot be split: a split needs at least two separate authored regions and a usable material.");
+            return;
+        }
+        RavaFitUiChrome.DrawMutedText("Keep at least one region on the source model.");
         ImGuiHelpers.ScaledDummy(8f);
         DrawCustomiseAccessoryPicker();
         ImGuiHelpers.ScaledDummy(6f);
@@ -786,7 +816,8 @@ internal sealed class MainWindow : Window, IDisposable
         ImGui.InputTextWithHint("##CustomiseAccessoryOptionName", "New mod name", ref _customiseAccessoryOptionName, 128);
         RavaFitUiChrome.DrawMutedWrappedText("The new mod includes its own models, materials and texture replacements, so it does not rely on the original mod. Body models are not moved onto the accessory.");
         ImGuiHelpers.ScaledDummy(7f);
-        var ready = !_plugin.Customise.Busy && !_customiseInspecting && _customiseSelectedParts.Count > 0 && _customiseAccessoryTarget is not null && !string.IsNullOrWhiteSpace(_customiseAccessoryOptionName);
+        var ready = !_plugin.Customise.Busy && !_customiseInspecting && AccessorySplitPlan.CanSplit(parts, _customiseSelectedParts)
+            && _customiseAccessoryTarget is not null && !string.IsNullOrWhiteSpace(_customiseAccessoryOptionName);
         using (ImRaii.Disabled(!ready))
         {
             var label = _plugin.Customise.Busy ? "Working..." : "Split selected to accessory";
@@ -794,28 +825,96 @@ internal sealed class MainWindow : Window, IDisposable
         }
     }
 
+    private void EnsureCompatibleAccessoryTargets()
+    {
+        if (_customiseSelection is null || _document is null || _customiseAccessoryTargetsLoaded || _customiseAccessoryTargetsLoading) return;
+        var choice = _customiseSelection;
+        var document = _document;
+        _customiseAccessoryCts = new CancellationTokenSource();
+        var token = _customiseAccessoryCts.Token;
+        _customiseAccessoryTargetsLoading = true;
+        _ = RunUiTask(async () =>
+        {
+            try
+            {
+                var targets = await Task.Run(() => _plugin.Customise.FindCompatibleAccessoryTargets(_plugin.VanillaAssets, document,
+                    choice.Group.StableKey, choice.Option.StableKey, choice.Model.GamePath, token), token).ConfigureAwait(false);
+                _uiActions.Enqueue(() =>
+                {
+                    if (token.IsCancellationRequested) return;
+                    _customiseAccessoryAssets = targets;
+                    _customiseAccessoryTargetsLoading = false;
+                    _customiseAccessoryTargetsLoaded = true;
+                    if (_customiseAccessoryTarget is not null && !targets.Contains(_customiseAccessoryTarget))
+                        _customiseAccessoryTarget = null;
+                });
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                _uiActions.Enqueue(() =>
+                {
+                    if (token.IsCancellationRequested) return;
+                    _customiseAccessoryTargetsError = "Accessory catalogue unavailable: " + ex.Message;
+                    _customiseAccessoryTargetsLoading = false;
+                    _customiseAccessoryTargetsLoaded = true;
+                });
+            }
+        });
+    }
+
+    private void ResetCompatibleAccessoryTargets()
+    {
+        _customiseAccessoryCts?.Cancel();
+        _customiseAccessoryCts?.Dispose();
+        _customiseAccessoryCts = null;
+        _customiseAccessoryTargetsLoading = false;
+        _customiseAccessoryTargetsLoaded = false;
+        _customiseAccessoryTargetsError = null;
+        _customiseAccessoryAssets = [];
+        _customiseAccessoryTarget = null;
+        _customiseAccessoryFilter = string.Empty;
+        _customiseAccessoryOptionName = string.Empty;
+    }
+
     private void DrawCustomiseAccessoryPicker()
     {
+        EnsureCompatibleAccessoryTargets();
+        if (_customiseAccessoryTargetsLoading)
+        {
+            RavaFitUiChrome.DrawMutedText("Finding compatible accessories...");
+            return;
+        }
+        if (_customiseAccessoryTargetsError is not null)
+        {
+            RavaFitUiChrome.DrawMutedWrappedText(_customiseAccessoryTargetsError);
+            if (ImGui.SmallButton("Retry accessory catalogue")) ResetCompatibleAccessoryTargets();
+            return;
+        }
         if (_customiseAccessoryAssets.Count == 0)
         {
-            try { _customiseAccessoryAssets = _plugin.VanillaAssets.GetAccessoryAssets(); }
-            catch (Exception ex) { RavaFitUiChrome.DrawMutedWrappedText("Accessory catalogue unavailable: " + ex.Message); return; }
+            RavaFitUiChrome.DrawMutedWrappedText("No unused accessory in a different slot has an exact model and material variant for the source race.");
+            return;
         }
-        var preview = _customiseAccessoryTarget?.DisplayName ?? "Choose accessory target";
+        var preview = _customiseAccessoryTarget?.Asset.DisplayName ?? "Choose compatible accessory target";
         ImGui.SetNextItemWidth(-1);
         using var combo = ImRaii.Combo("##CustomiseAccessoryTarget", preview);
         if (!combo.Success) return;
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##CustomiseAccessoryFilter", "Search accessories...", ref _customiseAccessoryFilter, 128);
+        ImGui.InputTextWithHint("##CustomiseAccessoryFilter", "Search compatible accessories...", ref _customiseAccessoryFilter, 128);
         ImGui.Separator();
-        var visible = _customiseAccessoryAssets.Where(asset => string.IsNullOrWhiteSpace(_customiseAccessoryFilter) || asset.SearchText.Contains(_customiseAccessoryFilter, StringComparison.OrdinalIgnoreCase)).Take(400).ToArray();
+        var visible = _customiseAccessoryAssets.Where(target => string.IsNullOrWhiteSpace(_customiseAccessoryFilter) || target.Asset.SearchText.Contains(_customiseAccessoryFilter, StringComparison.OrdinalIgnoreCase)).Take(400).ToArray();
         DrawPinnedSearchResults("##CustomiseAccessoryResults", visible.Length, () =>
         {
-            foreach (var asset in visible)
+            foreach (var target in visible)
             {
-                if (!SelectComboOption($"{asset.DisplayName}##accessory-{asset.Slot}-{asset.ModelSetId}-{asset.VariantId}-{asset.ItemId}", _customiseAccessoryTarget == asset)) continue;
-                _customiseAccessoryTarget = asset;
-                if (string.IsNullOrWhiteSpace(_customiseAccessoryOptionName)) _customiseAccessoryOptionName = $"{_selectedMod?.Name ?? "RavaFit"} - {asset.Name}";
+                var asset = target.Asset;
+                if (!SelectComboOption($"{asset.DisplayName}##accessory-{asset.Slot}-{asset.ModelSetId}-{asset.VariantId}-{asset.ItemId}", _customiseAccessoryTarget == target)) continue;
+                var prefix = _selectedMod?.Name ?? "RavaFit";
+                var previousDefault = _customiseAccessoryTarget is null ? string.Empty : $"{prefix} - {_customiseAccessoryTarget.Asset.Name}";
+                _customiseAccessoryTarget = target;
+                if (string.IsNullOrWhiteSpace(_customiseAccessoryOptionName) || _customiseAccessoryOptionName == previousDefault)
+                    _customiseAccessoryOptionName = $"{prefix} - {asset.Name}";
                 _customiseAccessoryFilter = string.Empty;
             }
         });
@@ -823,16 +922,13 @@ internal sealed class MainWindow : Window, IDisposable
 
     private void StartAccessorySplit()
     {
-        if (_selectedMod is null || _customiseSelection is null || _customiseAccessoryTarget is null || _customiseSelectedParts.Count == 0) return;
-        var sourceRaceCode = GetModelRaceCode(_customiseSelection.Model.GamePath);
-        if (string.IsNullOrWhiteSpace(sourceRaceCode)) { SetMessage("Could not determine the selected model's race/gender.", true); return; }
-        string targetGamePath;
-        try { targetGamePath = _plugin.VanillaAssets.ResolveAccessoryModelPath(_customiseAccessoryTarget, sourceRaceCode); }
-        catch (Exception ex) { SetMessage(ex.Message, true); return; }
-        var targetMaterialId = _plugin.VanillaAssets.ResolveAccessoryMaterialId(_customiseAccessoryTarget);
+        if (_selectedMod is null || _customiseSelection is null || _customiseAccessoryTarget is null
+            || !AccessorySplitPlan.CanSplit(GetCustomiseSplitParts(), _customiseSelectedParts)) return;
+        var target = _customiseAccessoryTarget;
+        if (!_customiseAccessoryAssets.Contains(target)) return;
         var requestedName = _customiseAccessoryOptionName.Trim();
         var request = new AccessorySplitRequest(_selectedMod, _customiseSelection.Group.StableKey, _customiseSelection.Option.StableKey, _customiseSelection.Model,
-            _customiseSelectedParts.OrderBy(x => x).ToArray(), targetGamePath, _customiseAccessoryTarget.VariantId, targetMaterialId, _customiseAccessoryTarget.DisplayName, requestedName);
+            _customiseSelectedParts.OrderBy(x => x).ToArray(), target.GamePath, target.Asset.VariantId, target.VanillaMaterialId, target.Asset.DisplayName, requestedName);
         _ = RunUiTask(async () =>
         {
             var created = await _plugin.Customise.SplitToAccessoryAsync(request).ConfigureAwait(false);
@@ -911,9 +1007,6 @@ internal sealed class MainWindow : Window, IDisposable
         _customisePartColourSlots.Clear();
         _customiseNextColourSlot = 0;
         _customiseCombinedToggleName = string.Empty;
-        _customiseAccessoryTarget = null;
-        _customiseAccessoryFilter = string.Empty;
-        _customiseAccessoryOptionName = string.Empty;
         _customiseHoveredPart = -1;
         _customisePreviewPan = Vector2.Zero;
         _customisePreviewFocusCentre = null;
@@ -927,6 +1020,7 @@ internal sealed class MainWindow : Window, IDisposable
 
     private void ResetCustomisePreviewData()
     {
+        ResetCompatibleAccessoryTargets();
         _customisePreviewCts?.Cancel();
         _customisePreviewCts?.Dispose();
         _customisePreviewCts = null;
@@ -1111,9 +1205,15 @@ internal sealed class MainWindow : Window, IDisposable
             return;
         }
         if (_resetScrollThisFrame) ImGui.SetScrollY(0f);
+        var splitMode = _customiseSubTab == CustomiseSubTab.SplitAccessory;
+        var splitSupported = splitMode && AccessorySplitPlan.CanPartition(GetCustomiseSplitParts());
         foreach (var part in _customiseParts)
         {
             var selected = _customiseSelectedParts.Contains(part.PartIndex);
+            var canSelect = splitMode
+                ? splitSupported && AccessorySplitPlan.CanMove(new(part.PartIndex, part.AttributeCapable, part.Material))
+                    && (selected || _customiseSelectedParts.Count < _customiseParts.Count - 1)
+                : part.AttributeCapable;
             var frameHeight = ImGui.GetFrameHeight();
             var rowHeight = selected && _customiseSubTab == CustomiseSubTab.Visibility && _customiseVisibilityMode == VisibilityCreationMode.Separate
                 ? (frameHeight * 2f) + ImGui.GetStyle().ItemSpacing.Y + (4f * ImGuiHelpers.GlobalScale)
@@ -1137,7 +1237,7 @@ internal sealed class MainWindow : Window, IDisposable
 
             ImGui.SetCursorScreenPos(new Vector2(rowMin.X + (9f * ImGuiHelpers.GlobalScale), rowMin.Y + (2f * ImGuiHelpers.GlobalScale)));
             var checkbox = selected;
-            using (ImRaii.Disabled(!part.AttributeCapable))
+            using (ImRaii.Disabled(!canSelect))
             {
                 if (ImGui.Checkbox($"##meshpart-{part.PartIndex}", ref checkbox))
                 {
@@ -1182,7 +1282,11 @@ internal sealed class MainWindow : Window, IDisposable
                         ImGui.TextWrapped(warning);
                     if (part.Attributes.Count > 0) ImGui.TextWrapped("Existing attributes: " + string.Join(", ", part.Attributes));
                     ImGui.TextUnformatted($"{part.VertexCount:N0} vertices · {part.IndexCount / 3:N0} triangles");
-                    if (!part.AttributeCapable) ImGui.TextWrapped("This part can be viewed here, but it cannot have its own toggle.");
+                    if (splitMode && !canSelect)
+                        ImGui.TextWrapped(!splitSupported ? "This model cannot be partitioned safely." :
+                            !AccessorySplitPlan.CanMove(new(part.PartIndex, part.AttributeCapable, part.Material)) ? "This region cannot be moved safely." :
+                            "Keep at least one region on the source model.");
+                    else if (!splitMode && !part.AttributeCapable) ImGui.TextWrapped("This part can be viewed here, but it cannot have its own toggle.");
                 }
             }
 
@@ -1863,33 +1967,118 @@ internal sealed class MainWindow : Window, IDisposable
         => _animationUseVanilla ? GetSelectedVanillaAnimationVariant()?.GamePaths ?? []
             : _plugin.AnimationPort.GetSourceGamePaths(_selectedMod, source.Code);
 
+    private void CancelAnimationTargetChoices()
+    {
+        _animationTargetChoicesCancellation?.Cancel();
+        _animationTargetChoicesCancellation?.Dispose();
+        _animationTargetChoicesCancellation = null;
+        _animationTargetChoicesKey = null;
+        _animationTargetChoices = null;
+        _animationTargetChoicesError = null;
+        _animationTargetFamily = null;
+        _animationTargetFamilyFilter = string.Empty;
+    }
+
+    private void EnsureAnimationTargetChoices()
+    {
+        if (GetAnimationSourceIdentity() is not { } source
+            || (!_animationUseVanilla && (_selectedMod is null || _plugin.AnimationPort.GetPortabilityIssue(_selectedMod) is not null)))
+        {
+            CancelAnimationTargetChoices();
+            return;
+        }
+
+        // A source is known: populate choices in the background rather than waiting
+        // until the dropdown is opened, and never query the game archive per frame.
+        StartLoadVanillaAnimationCatalogue();
+        if (_vanillaAnimationLoading)
+        {
+            CancelAnimationTargetChoices();
+            return;
+        }
+
+        var target = GetAnimationTargetIdentity();
+        var sourcePaths = GetAnimationSourceGamePaths(source).ToArray();
+        var mod = _animationUseVanilla ? null : _selectedMod;
+        var sourceKey = mod is null ? _vanillaAnimation?.Id : mod.ModRoot;
+        var samePaths = _animationUseVanilla
+            ? _vanillaAnimation?.Variants.FirstOrDefault(variant => variant.SourceRaceCode == target.Code)?.GamePaths.ToArray() ?? []
+            : null;
+        // Source metadata edits and changes to either selected race invalidate the
+        // same-animation option and any previously selected replacement.
+        var metadataVersion = mod is null ? 0L : File.GetLastWriteTimeUtc(Path.Combine(mod.ModRoot, "meta.json")).Ticks;
+        var key = $"{_animationUseVanilla}|{sourceKey}|{metadataVersion}|{source.Code}|{target.Code}|{string.Join('|', sourcePaths)}";
+        if (key == _animationTargetChoicesKey) return;
+        CancelAnimationTargetChoices();
+        _animationTargetChoicesKey = key;
+        var cancellation = new CancellationTokenSource();
+        _animationTargetChoicesCancellation = cancellation;
+        var token = cancellation.Token;
+        var assets = _vanillaAnimationAssets;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var choices = _plugin.AnimationPort.GetReplacementChoices(mod, sourcePaths, source.Code,
+                    target.Code, samePaths, assets, token);
+                _uiActions.Enqueue(() =>
+                {
+                    if (token.IsCancellationRequested || _animationTargetChoicesKey != key) return;
+                    _animationTargetChoices = choices;
+                });
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                _uiActions.Enqueue(() =>
+                {
+                    if (token.IsCancellationRequested || _animationTargetChoicesKey != key) return;
+                    _animationTargetChoicesError = ex.Message;
+                });
+            }
+        }, token);
+    }
+
+    private IReadOnlyDictionary<string, string>? GetSelectedAnimationTargetPlan()
+        => _animationTargetFamily is null ? _animationTargetChoices?.SameAnimationMappings
+            : _animationTargetChoices?.Options.FirstOrDefault(option =>
+                string.Equals(option.Asset.Id, _animationTargetFamily.Id, StringComparison.Ordinal))?.Mappings;
+
     private void DrawAnimationTargetFamilyPicker()
     {
-        var race = GetAnimationTargetIdentity();
-        var preview = _animationTargetFamily?.DisplayName ?? "Same animation on target race";
+        EnsureAnimationTargetChoices();
+        if (_animationTargetChoices is not { } choices)
+        {
+            if (_animationTargetChoicesError is { } error) RavaFitUiChrome.DrawMutedWrappedText(error);
+            else ImGui.TextDisabled(GetAnimationSourceIdentity() is null ? "Select a source animation" : "Checking compatible replacements...");
+            return;
+        }
+        var canUseSame = choices.SameAnimationMappings is not null;
+        if (!canUseSame && choices.Options.Count == 0)
+        {
+            RavaFitUiChrome.DrawMutedWrappedText("No compatible replacements on this race.");
+            return;
+        }
+
+        var preview = _animationTargetFamily?.DisplayName ?? (canUseSame ? "Same animation on target race" : "Select a compatible replacement...");
         ImGui.SetNextItemWidth(-1);
         using var combo = ImRaii.Combo("##RavaFitAnimationTargetFamily", preview);
         if (!combo.Success) return;
-        if (SelectComboOption("Same animation on target race", _animationTargetFamily is null))
+        if (canUseSame && SelectComboOption("Same animation on target race", _animationTargetFamily is null))
         {
             _animationTargetFamily = null;
             _animationTargetFamilyFilter = string.Empty;
         }
-        StartLoadVanillaAnimationCatalogue();
-        if (_vanillaAnimationLoading)
-        {
-            RavaFitUiChrome.DrawMutedText("Loading exact target race animation variants...");
-            return;
-        }
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##RavaFitAnimationTargetFamilyFilter", "Search target emote / idle / movement...", ref _animationTargetFamilyFilter, 128);
-        var available = _vanillaAnimationAssets.Where(asset => asset.Variants.Any(variant => string.Equals(variant.SourceRaceCode, race.Code, StringComparison.OrdinalIgnoreCase))
-            && (string.IsNullOrWhiteSpace(_animationTargetFamilyFilter) || asset.Name.Contains(_animationTargetFamilyFilter, StringComparison.CurrentCultureIgnoreCase)
-                || asset.SearchText.Contains(_animationTargetFamilyFilter, StringComparison.CurrentCultureIgnoreCase))).ToArray();
+        ImGui.InputTextWithHint("##RavaFitAnimationTargetFamilyFilter", "Search compatible emote / idle / movement...", ref _animationTargetFamilyFilter, 128);
+        var available = choices.Options.Where(option => string.IsNullOrWhiteSpace(_animationTargetFamilyFilter)
+            || option.Asset.Name.Contains(_animationTargetFamilyFilter, StringComparison.CurrentCultureIgnoreCase)
+            || option.Asset.SearchText.Contains(_animationTargetFamilyFilter, StringComparison.CurrentCultureIgnoreCase)).ToArray();
         DrawPinnedSearchResults("##RavaFitAnimationTargetFamilyResults", available.Length, () =>
         {
-            foreach (var asset in available)
+            foreach (var option in available)
             {
+                var asset = option.Asset;
                 if (!SelectComboOption($"{asset.DisplayName}##replace-animation-{asset.Id}", string.Equals(asset.Id, _animationTargetFamily?.Id, StringComparison.Ordinal))) continue;
                 _animationTargetFamily = asset;
                 _animationTargetFamilyFilter = string.Empty;
@@ -1899,20 +2088,15 @@ internal sealed class MainWindow : Window, IDisposable
 
     private void DrawAnimationRedirectPreview()
     {
-        if (GetAnimationSourceIdentity() is not { } source) return;
-        try
+        if (GetSelectedAnimationTargetPlan() is not { } mappings) return;
+        var target = GetAnimationTargetIdentity();
+        RavaFitUiChrome.DrawMutedWrappedText($"Output will replace {mappings.Count} exact {target.DisplayName} game PAP path(s):");
+        foreach (var path in mappings.Values.Take(3)) RavaFitUiChrome.DrawMutedWrappedText(path);
+        if (mappings.Count > 3)
         {
-            var target = GetAnimationTargetIdentity();
-            var mappings = _plugin.AnimationPort.PlanTargetMappings(GetAnimationSourceGamePaths(source), source.Code, target.Code, GetExplicitAnimationTargetPaths());
-            RavaFitUiChrome.DrawMutedWrappedText($"Output will replace {mappings.Count} exact {target.DisplayName} game PAP path(s):");
-            foreach (var path in mappings.Values.Take(3)) RavaFitUiChrome.DrawMutedWrappedText(path);
-            if (mappings.Count > 3)
-            {
-                RavaFitUiChrome.DrawMutedText($"… and {mappings.Count - 3} more (hover to review)");
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", mappings.Values));
-            }
+            RavaFitUiChrome.DrawMutedText($"… and {mappings.Count - 3} more (hover to review)");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", mappings.Values));
         }
-        catch (Exception ex) { RavaFitUiChrome.DrawMutedWrappedText(ex.Message); }
         ImGuiHelpers.ScaledDummy(5f);
     }
 
@@ -1997,14 +2181,13 @@ internal sealed class MainWindow : Window, IDisposable
             reason = "Choose a target skeleton.";
             return false;
         }
-        try
+        if (GetSelectedAnimationTargetPlan() is null)
         {
-            var source = GetAnimationSourceIdentity()!;
-            _plugin.AnimationPort.PlanTargetMappings(GetAnimationSourceGamePaths(source), source.Code, target.Code, GetExplicitAnimationTargetPaths());
-        }
-        catch (Exception ex)
-        {
-            reason = ex.Message;
+            reason = _animationTargetChoicesError ?? (_animationTargetChoices is null
+                ? "Checking compatible replacements..."
+                : _animationTargetChoices.Options.Count > 0
+                    ? "Choose a compatible replacement animation."
+                    : _animationTargetChoices.SameAnimationIssue);
             return false;
         }
         reason = string.Empty;
@@ -2013,7 +2196,8 @@ internal sealed class MainWindow : Window, IDisposable
 
     private void StartAnimationPort()
     {
-        if (GetAnimationSourceIdentity() is not { } source) return;
+        EnsureAnimationTargetChoices();
+        if (GetSelectedAnimationTargetPlan() is null || GetAnimationSourceIdentity() is not { } source) return;
         var target = GetAnimationTargetIdentity();
         var skeleton = _animationSkeletonChoiceId;
         var targetPaths = GetExplicitAnimationTargetPaths()?.ToArray();
@@ -3814,9 +3998,6 @@ internal sealed class MainWindow : Window, IDisposable
         _customisePartColourSlots.Clear();
         _customiseNextColourSlot = 0;
         _customiseCombinedToggleName = string.Empty;
-        _customiseAccessoryTarget = null;
-        _customiseAccessoryFilter = string.Empty;
-        _customiseAccessoryOptionName = string.Empty;
         _customiseHoveredPart = -1;
         _customisePreviewPan = Vector2.Zero;
         _customisePreviewFocusCentre = null;

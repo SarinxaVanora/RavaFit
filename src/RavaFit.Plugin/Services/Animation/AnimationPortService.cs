@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,6 +11,12 @@ using RavaFit.Services;
 
 namespace RavaFit.Services.Animation;
 
+internal sealed record AnimationReplacementOption(VanillaAnimationAsset Asset, IReadOnlyDictionary<string, string> Mappings);
+internal sealed record AnimationReplacementChoices(
+    IReadOnlyDictionary<string, string>? SameAnimationMappings,
+    string SameAnimationIssue,
+    IReadOnlyList<AnimationReplacementOption> Options);
+
 internal sealed partial class AnimationPortService
 {
     [GeneratedRegex(@"^chara/human/c(?<race>\d{4})/.*\.pap$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -21,6 +28,9 @@ internal sealed partial class AnimationPortService
     private readonly IPluginLog _log;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _inspectionGate = new();
+    // Game data is stable for the lifetime of the running client; keep only parsed headers,
+    // never complete PAP payloads. A mod file is always re-read for a new source selection.
+    private readonly ConcurrentDictionary<string, PapTargetHeader> _replacementGameHeaders = new(StringComparer.OrdinalIgnoreCase);
     private string _inspectionMetaPath = string.Empty;
     private DateTime _inspectionWriteUtc;
     private long _inspectionLength = -1;
@@ -54,6 +64,122 @@ internal sealed partial class AnimationPortService
     public IReadOnlyDictionary<string, string> PlanTargetMappings(IEnumerable<string> sourcePaths, string sourceRaceCode, string targetRaceCode,
         IEnumerable<string>? explicitTargetPaths = null, bool verifyGameFiles = false)
         => AnimationPathPlan.Build(sourcePaths, sourceRaceCode, targetRaceCode, explicitTargetPaths, verifyGameFiles ? _skeletons.GameFileExists : null);
+
+    // Called from a background task when the source or destination changes, not while drawing
+    // a frame. Source PAPs include every mapped mod option and actual game-file swaps.
+    public AnimationReplacementChoices GetReplacementChoices(
+        PenumbraModInfo? sourceMod, IReadOnlyList<string> selectedSourcePaths, string sourceRaceCode,
+        string targetRaceCode, IReadOnlyList<string>? sameAnimationPaths,
+        IReadOnlyList<VanillaAnimationAsset> catalogue, CancellationToken cancellationToken)
+    {
+        var unavailableGameHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var phaseFamilies = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<string> ExpandPhaseFamily(string path)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!phaseFamilies.TryGetValue(path, out var family))
+                phaseFamilies[path] = family = ResolveVanillaAnimationPhaseFamily(path);
+            return family;
+        }
+        PapTargetHeader GameHeader(string path)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_replacementGameHeaders.TryGetValue(path, out var cached)) return cached;
+            if (unavailableGameHeaders.TryGetValue(path, out var error))
+                throw new InvalidDataException(error);
+            try
+            {
+                var header = PapTargetHeader.Read(_skeletons.ReadGameFileBytes(path));
+                _replacementGameHeaders.TryAdd(path, header);
+                return header;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
+            {
+                unavailableGameHeaders[path] = ex.Message;
+                throw new InvalidDataException(ex.Message, ex);
+            }
+        }
+
+        var sourceHeaders = new Dictionary<string, List<PapTargetHeader>>(StringComparer.OrdinalIgnoreCase);
+        void AddSource(string gamePath, PapTargetHeader header)
+        {
+            if (!sourceHeaders.TryGetValue(gamePath, out var headers))
+                sourceHeaders[gamePath] = headers = [];
+            headers.Add(header);
+        }
+
+        var sourcePaths = sourceMod is null
+            ? ExpandVanillaSelection(selectedSourcePaths, ExpandPhaseFamily)
+            : selectedSourcePaths.Select(AnimationPathPlan.Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (sourceMod is null)
+        {
+            foreach (var path in sourcePaths) AddSource(path, GameHeader(path));
+        }
+        else
+        {
+            var root = ReadMeta(sourceMod);
+            var identityPlan = PlanTargetMappings(sourcePaths, sourceRaceCode, sourceRaceCode);
+            var selectedAnimations = new Dictionary<string, SelectedAnimationSource>(StringComparer.OrdinalIgnoreCase);
+            RewriteAnimationMappings(root, sourceRaceCode, sourceRaceCode, identityPlan, selectedAnimations);
+            var modHeaders = new Dictionary<string, PapTargetHeader>(StringComparer.OrdinalIgnoreCase);
+            foreach (var source in selectedAnimations.Values)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                PapTargetHeader header;
+                if (source.Kind == AnimationSourceKind.GameFile)
+                    header = GameHeader(source.SourceReference);
+                else
+                {
+                    if (!modHeaders.TryGetValue(source.SourceReference, out var cached))
+                    {
+                        cached = PapTargetHeader.Read(File.ReadAllBytes(SafeResolve(sourceMod.ModRoot, source.SourceReference)));
+                        modHeaders[source.SourceReference] = cached;
+                    }
+                    header = cached;
+                }
+                AddSource(source.TargetGamePath, header);
+            }
+        }
+
+        void ValidatePair(string sourcePath, string targetPath)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!sourceHeaders.TryGetValue(sourcePath, out var headers) || headers.Count == 0)
+                throw new InvalidDataException($"No readable source animation maps to '{sourcePath}'.");
+            var targetHeader = GameHeader(targetPath);
+            foreach (var sourceHeader in headers)
+                sourceHeader.ValidateSelectedTarget(targetHeader, targetRaceCode);
+        }
+
+        IReadOnlyDictionary<string, string>? TryPlan(IReadOnlyList<string>? targetPaths, out string reason)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (sourceMod is null && targetPaths is not null && targetPaths.Count > 0)
+            {
+                try { targetPaths = ExpandVanillaSelection(targetPaths, ExpandPhaseFamily); }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    reason = ex.Message;
+                    return null;
+                }
+            }
+            // Header reads also prove the exact target path exists. No shared-race fallback is allowed.
+            return AnimationPathPlan.TryBuildCompatible(sourcePaths, sourceRaceCode, targetRaceCode,
+                targetPaths, out reason, validatePair: ValidatePair);
+        }
+
+        var samePlan = TryPlan(sameAnimationPaths, out var sameIssue);
+        var options = new List<AnimationReplacementOption>();
+        foreach (var asset in catalogue)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var variant = asset.Variants.FirstOrDefault(v => v.SourceRaceCode == targetRaceCode);
+            if (variant is null) continue;
+            var plan = TryPlan(variant.GamePaths, out _);
+            if (plan is not null) options.Add(new AnimationReplacementOption(asset, plan));
+        }
+        return new AnimationReplacementChoices(samePlan, sameIssue, options);
+    }
 
     private Dictionary<string, PapTargetHeader> ReadTargetHeaders(IEnumerable<string> paths, string targetRaceCode)
     {
@@ -317,24 +443,7 @@ internal sealed partial class AnimationPortService
             if (selectedPaths.Length == 0)
                 throw new InvalidDataException("The selected vanilla animation family has no PAP files for this base race.");
 
-            var expandedSelections = selectedPaths
-                .Select(path => (SelectedPath: path, ResolvedPaths: ResolveVanillaAnimationPhaseFamily(path)))
-                .ToArray();
-            var unresolvedSelections = expandedSelections
-                .Where(item => item.ResolvedPaths.Count == 0)
-                .Select(item => item.SelectedPath)
-                .ToArray();
-            if (unresolvedSelections.Length > 0)
-                throw new FileNotFoundException($"The selected vanilla animation family contains PAPs that could not be read safely: {string.Join(", ", unresolvedSelections)}");
-
-            var animationPaths = expandedSelections
-                .SelectMany(item => item.ResolvedPaths)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(AnimationPhaseOrder)
-                .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            if (animationPaths.Length == 0)
-                throw new FileNotFoundException("None of the selected vanilla player animation PAPs could be read from XIV game data.");
+            var animationPaths = ExpandVanillaSelection(selectedPaths);
 
             foreach (var animationPath in animationPaths)
             {
@@ -343,7 +452,7 @@ internal sealed partial class AnimationPortService
                     throw new InvalidDataException($"Vanilla animation '{animationPath}' does not use the selected base race {sourceCharacter.DisplayName}.");
             }
 
-            var explicitTargets = targetGamePaths?.SelectMany(ResolveVanillaAnimationPhaseFamily).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var explicitTargets = targetGamePaths is null ? null : ExpandVanillaSelection(targetGamePaths);
             var targetPlan = PlanTargetMappings(animationPaths, sourceCharacter.Code, targetCharacter.Code, explicitTargets, verifyGameFiles: true);
             var targetHeaders = ReadTargetHeaders(targetPlan.Values, targetCharacter.Code);
             Progress = new(AnimationPortStage.ReadingSkeleton, 0.05f, $"Loading {sourceCharacter.DisplayName} and {targetCharacter.DisplayName} skeletons...");
@@ -471,6 +580,17 @@ internal sealed partial class AnimationPortService
         if (gamePath.EndsWith("_end.pap", StringComparison.OrdinalIgnoreCase)) return 2;
         if (gamePath.EndsWith("_stop.pap", StringComparison.OrdinalIgnoreCase)) return 3;
         return 4;
+    }
+
+    private string[] ExpandVanillaSelection(IEnumerable<string> paths, Func<string, IReadOnlyList<string>>? resolveFamily = null)
+    {
+        resolveFamily ??= ResolveVanillaAnimationPhaseFamily;
+        var expanded = paths.Select(path => (Path: path, Resolved: resolveFamily(path))).ToArray();
+        var unresolved = expanded.Where(item => item.Resolved.Count == 0).Select(item => item.Path).ToArray();
+        if (unresolved.Length > 0)
+            throw new FileNotFoundException($"The selected vanilla animation family contains PAPs that could not be read safely: {string.Join(", ", unresolved)}");
+        return expanded.SelectMany(item => item.Resolved).Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(AnimationPhaseOrder).ThenBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     private IReadOnlyList<string> ResolveVanillaAnimationPhaseFamily(string selectedGamePath)

@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using RavaFit.Core.Preview;
+using RavaFit.Core.Customise;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -20,6 +21,7 @@ internal sealed record PiercingAssignmentRequest(PenumbraModInfo Mod, string Gro
 internal sealed record VisibilityToggleDefinition(string ToggleName, IReadOnlyList<int> PartIndices);
 internal sealed record VisibilityToggleRequest(PenumbraModInfo Mod, string GroupKey, string OptionKey, ModelRedirect Model, IReadOnlyList<int> PartIndices, string ToggleName);
 internal sealed record VisibilityToggleBatchRequest(PenumbraModInfo Mod, string GroupKey, string OptionKey, ModelRedirect Model, IReadOnlyList<VisibilityToggleDefinition> Toggles);
+internal sealed record AccessorySplitTarget(VanillaAccessoryAsset Asset, string GamePath, byte? VanillaMaterialId);
 internal sealed record AccessorySplitRequest(PenumbraModInfo Mod, string GroupKey, string OptionKey, ModelRedirect Model, IReadOnlyList<int> PartIndices, string TargetGamePath, ushort TargetVariantId, byte? TargetVanillaMaterialId, string TargetDisplayName, string OutputOptionName);
 
 internal sealed class CustomiseModService
@@ -318,6 +320,44 @@ internal sealed class CustomiseModService
         }
     }
 
+    public IReadOnlyList<AccessorySplitTarget> FindCompatibleAccessoryTargets(VanillaAssetService vanilla, PenumbraV4Document document,
+        string groupKey, string optionKey, string sourceGamePath, CancellationToken cancellationToken)
+    {
+        var occupied = GetOccupiedSplitTargets(document, groupKey, optionKey);
+        var fileExists = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var imcData = new Dictionary<ushort, byte[]?>();
+        var output = new List<AccessorySplitTarget>();
+        foreach (var asset in vanilla.GetAccessoryAssets())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var path = AccessorySplitPlan.TargetPath(sourceGamePath, asset.ModelSetId, asset.Slot);
+            if (path is null || occupied.Contains(path)) continue;
+            if (!fileExists.TryGetValue(path, out var exists)) fileExists[path] = exists = _dataManager.FileExists(path);
+            if (!exists) continue;
+            if (!imcData.TryGetValue(asset.ModelSetId, out var imc))
+            {
+                var imcPath = $"chara/accessory/a{asset.ModelSetId:D4}/a{asset.ModelSetId:D4}.imc";
+                imcData[asset.ModelSetId] = imc = _dataManager.FileExists(imcPath) ? _dataManager.GetFile(imcPath)?.Data : null;
+            }
+            var vanillaMaterialId = VanillaAssetService.ResolveAccessoryMaterialId(asset, imc);
+            // The same resolver is used by the transaction. A mod-authored IMC entry
+            // is still a valid target when the vanilla material entry is unavailable.
+            if (!vanillaMaterialId.HasValue && !TryResolveTargetAccessoryMaterialIds(document, path, asset.VariantId, null, out _)) continue;
+            output.Add(new(asset, path, vanillaMaterialId));
+        }
+        return output;
+    }
+
+    private static HashSet<string> GetOccupiedSplitTargets(PenumbraV4Document document, string groupKey, string optionKey)
+    {
+        var occupied = CollectEffectiveFileMappings(document, groupKey, optionKey).Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var data = BuildEffectiveStandaloneData(document, groupKey, optionKey);
+        if (PenumbraV4Document.FindProperty(data, "FileSwaps") is JsonObject swaps)
+            foreach (var pair in swaps)
+                occupied.Add(AccessorySplitPlan.Normalize(pair.Key));
+        return occupied;
+    }
+
     public async Task<PenumbraModInfo> SplitToAccessoryAsync(AccessorySplitRequest request, CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -330,12 +370,12 @@ internal sealed class CustomiseModService
             if (string.IsNullOrWhiteSpace(request.OutputOptionName)) throw new InvalidOperationException("Give the new mod a name.");
             var targetAccessorySlot = AccessoryModelSlots.FromGamePath(request.TargetGamePath)
                 ?? throw new InvalidOperationException("Choose a supported XIV accessory target (earrings, necklace, wrists or ring).");
-            if (string.Equals(request.Model.GamePath.Replace('\\', '/'), request.TargetGamePath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The accessory target must be a different XIV model slot from the source model.");
-            var sourceRaceCode = ResolveRaceCode(request.Model.GamePath);
-            var targetRaceCode = ResolveRaceCode(request.TargetGamePath);
-            if (!string.Equals(sourceRaceCode, targetRaceCode, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Choose an accessory for the same race and gender. You can use Race/Gender Swap on the finished mod afterwards.");
+            if (!AccessorySplitPlan.IsDistinctTarget(request.Model.GamePath, request.TargetGamePath))
+                throw new InvalidOperationException("Choose an accessory in a different model slot for the same race and gender.");
+            var exactTarget = AccessorySplitPlan.TargetPath(request.Model.GamePath, ResolveAccessorySetId(request.TargetGamePath), targetAccessorySlot);
+            if (!string.Equals(exactTarget, AccessorySplitPlan.Normalize(request.TargetGamePath), StringComparison.OrdinalIgnoreCase)
+                || !_dataManager.FileExists(request.TargetGamePath))
+                throw new InvalidOperationException("The selected accessory no longer has an exact model available for the source race.");
 
             var document = PenumbraV4Document.Load(Path.Combine(request.Mod.ModRoot, "meta.json"));
             var liveModel = document.GetModelRedirects(request.GroupKey, request.OptionKey).FirstOrDefault(candidate => string.Equals(candidate.GamePath, request.Model.GamePath, StringComparison.OrdinalIgnoreCase))
@@ -343,6 +383,8 @@ internal sealed class CustomiseModService
             var physical = document.ResolvePhysicalPath(liveModel);
             if (!File.Exists(physical)) throw new FileNotFoundException("The selected model does not exist.", physical);
 
+            if (GetOccupiedSplitTargets(document, request.GroupKey, request.OptionKey).Contains(AccessorySplitPlan.Normalize(request.TargetGamePath)))
+                throw new InvalidOperationException("The selected option already redirects this accessory. Choose an unused target to preserve the original mod's models.");
             var selectedMaterialReferences = await GetAccessorySupportMaterialReferencesAsync(physical, request.PartIndices, cancellationToken).ConfigureAwait(false);
             var targetMaterialIds = ResolveTargetAccessoryMaterialIds(document, request.TargetGamePath, request.TargetVariantId, request.TargetVanillaMaterialId);
             var materialPayloads = ResolveAccessoryMaterialPayloads(document, request.GroupKey, request.OptionKey, request.Model.GamePath, selectedMaterialReferences);
@@ -625,20 +667,23 @@ internal sealed class CustomiseModService
         var found = new HashSet<int>();
         var selectedMeshes = new HashSet<int>();
         var inspected = new List<(int PartIndex, int MeshIndex, string Material)>();
+        var splitParts = new List<AccessorySplitPart>();
         foreach (var part in parts.EnumerateArray())
         {
             if (!part.TryGetProperty("part_index", out var partIndexValue) || !partIndexValue.TryGetInt32(out var partIndex)) continue;
             var meshIndex = part.TryGetProperty("mesh_index", out var meshIndexValue) && meshIndexValue.TryGetInt32(out var parsedMeshIndex) ? parsedMeshIndex : -1;
             var material = part.TryGetProperty("material", out var materialValue) && materialValue.ValueKind == JsonValueKind.String ? materialValue.GetString()?.Trim() ?? string.Empty : string.Empty;
             inspected.Add((partIndex, meshIndex, material));
+            var authored = part.TryGetProperty("attribute_capable", out var capable) && capable.ValueKind == JsonValueKind.True;
+            splitParts.Add(new(partIndex, authored, material));
             if (!requested.Contains(partIndex)) continue;
             found.Add(partIndex);
             selectedMeshes.Add(meshIndex);
             if (string.IsNullOrWhiteSpace(material) || !material.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("One of the selected parts has no usable material, so the accessory cannot be created safely.");
         }
-        if (!requested.SetEquals(found))
-            throw new InvalidDataException("One or more selected model parts are no longer valid. Refresh Customise and retry.");
+        if (!requested.SetEquals(found) || !AccessorySplitPlan.CanSplit(splitParts, requested))
+            throw new InvalidDataException("The selected model parts cannot form a supported split. Select authored regions with materials and leave geometry on the source model.");
 
         var materials = inspected.Where(part => selectedMeshes.Contains(part.MeshIndex))
             .Select(part => part.Material)
@@ -676,14 +721,20 @@ internal sealed class CustomiseModService
 
     private static IReadOnlyList<byte> ResolveTargetAccessoryMaterialIds(PenumbraV4Document document, string targetGamePath, ushort targetVariantId, byte? vanillaMaterialId)
     {
+        if (!TryResolveTargetAccessoryMaterialIds(document, targetGamePath, targetVariantId, vanillaMaterialId, out var ids))
+            throw new InvalidDataException("Could not resolve the selected XIV accessory item's material variant. RavaFit will not create an accessory with guessed material paths.");
+        return ids;
+    }
+
+    private static bool TryResolveTargetAccessoryMaterialIds(PenumbraV4Document document, string targetGamePath, ushort targetVariantId, byte? vanillaMaterialId, out IReadOnlyList<byte> materialIds)
+    {
         var setId = ResolveAccessorySetId(targetGamePath);
         var slot = AccessoryModelSlots.FromGamePath(targetGamePath) ?? throw new InvalidDataException($"Could not identify accessory slot from '{targetGamePath}'.");
         var ids = new HashSet<byte>();
         if (vanillaMaterialId.HasValue) ids.Add(vanillaMaterialId.Value);
         CollectAccessoryMaterialIds(document.Root, setId, slot, targetVariantId, ids);
-        if (ids.Count == 0)
-            throw new InvalidDataException("Could not resolve the selected XIV accessory item's material variant. RavaFit will not create an accessory with guessed material paths.");
-        return ids.OrderBy(id => id).ToArray();
+        materialIds = ids.OrderBy(id => id).ToArray();
+        return ids.Count > 0;
     }
 
     private static void CollectAccessoryMaterialIds(JsonNode? node, ushort setId, string targetSlot, ushort targetVariantId, HashSet<byte> output)

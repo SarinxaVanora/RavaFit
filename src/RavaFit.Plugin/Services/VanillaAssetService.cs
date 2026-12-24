@@ -189,10 +189,9 @@ internal sealed class VanillaAssetService
         throw new FileNotFoundException($"XIV game data does not contain a {race.DisplayName} model for {asset.Name} ({asset.Slot}, a{asset.ModelSetId:D4}).");
     }
 
-    public byte? ResolveAccessoryMaterialId(VanillaAccessoryAsset asset)
+    public static byte? ResolveAccessoryMaterialId(VanillaAccessoryAsset asset, byte[]? data)
     {
-        var resource = _dataManager.GetFile($"chara/accessory/a{asset.ModelSetId:D4}/a{asset.ModelSetId:D4}.imc");
-        if (resource?.Data is not { Length: >= 4 } data) return null;
+        if (data is not { Length: >= 4 }) return null;
         var count = BitConverter.ToUInt16(data, 0);
         var partMask = BitConverter.ToUInt16(data, 2);
         var partBit = AccessoryImcPartBit(asset.Slot);

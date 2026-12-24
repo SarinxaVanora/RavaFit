@@ -47,6 +47,61 @@ public sealed class AnimationPortTests
         Assert.Throws<InvalidDataException>(() => AnimationPathPlan.Build([src], "0701", "1401", [Pap("0201", "chosen_emote")]));
     }
 
+    [Fact]
+    public void ReplacementChoicesExcludeWrongRaceMissingFilesAndMismatchedPhases()
+    {
+        var source = new[] { Pap("0201", "wave_start"), Pap("0201", "wave_loop"), Pap("0201", "wave_end") };
+        var valid = new[] { Pap("1801", "dance_loop"), Pap("1801", "dance_start"), Pap("1801", "dance_end") };
+        var wrongRace = valid.Select(path => AnimationPathPlan.RewriteRace(path, "1401")).ToArray();
+        var wrongPhase = new[] { valid[0], valid[1], Pap("1801", "dance_stop") };
+        var duplicatePhase = new[] { valid[0], valid[1], Pap("1801", "other_loop") };
+        var missingFile = new[] { valid[0], valid[1], Pap("1801", "missing_end") };
+        var completeSource = source.Select(path => AnimationPathPlan.RewriteRace(path, "1801")).ToArray();
+        var available = valid.Concat(wrongPhase).Concat(duplicatePhase).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        Assert.NotNull(AnimationPathPlan.TryBuildCompatible(source, "0201", "1801", valid, out _, available.Contains));
+        foreach (var invalid in new[] { wrongRace, wrongPhase, duplicatePhase, missingFile, [] })
+        {
+            Assert.Null(AnimationPathPlan.TryBuildCompatible(source, "0201", "1801", invalid, out var reason, available.Contains));
+            Assert.NotEmpty(reason);
+        }
+        // Same-on-target must not remain selectable if the exact original paths are absent.
+        Assert.Null(AnimationPathPlan.TryBuildCompatible(source, "0201", "1801", null, out _, available.Contains));
+        Assert.NotNull(AnimationPathPlan.TryBuildCompatible(source, "0201", "1801", null, out _, completeSource.Contains));
+    }
+
+    [Fact]
+    public void ReplacementChoicesCheckActualPapHeadersForEveryMappedVariant()
+    {
+        var source = Pap("0201", "wave");
+        var target = Pap("1801", "wave");
+        var singleSource = PapTargetHeader.Read(PapFixture(201, 0, [("wave", 0, 0, 0)]));
+        var alternativeSource = PapTargetHeader.Read(PapFixture(201, 0, [("wave_alt", 0, 0, 0)]));
+        var validTarget = PapTargetHeader.Read(PapFixture(1801, 0, [("chosen", 0, 0, 0)]));
+        var sharedTarget = PapTargetHeader.Read(PapFixture(201, 0, [("chosen", 0, 0, 0)]));
+        var multiTarget = PapTargetHeader.Read(PapFixture(1801, 0, [("chosen", 0, 0, 0), ("second", 0, 1, 0)]));
+        var multiSource = PapTargetHeader.Read(PapFixture(201, 0, [("wave", 0, 0, 0), ("second", 0, 1, 0)]));
+        var sourceHeaders = new[] { singleSource, alternativeSource };
+        var targets = new[] { validTarget, sharedTarget, multiTarget };
+        foreach (var header in targets)
+        {
+            var plan = AnimationPathPlan.TryBuildCompatible([source], "0201", "1801", [target], out _,
+                validatePair: (_, _) =>
+                {
+                    foreach (var src in sourceHeaders) src.ValidateSelectedTarget(header, "1801");
+                });
+            Assert.Equal(header == validTarget, plan is not null);
+        }
+
+        // A target may be compatible with one option but not another in the same mod.
+        Assert.Null(AnimationPathPlan.TryBuildCompatible([source], "0201", "1801", [target], out _,
+            validatePair: (_, _) =>
+            {
+                singleSource.ValidateSelectedTarget(validTarget, "1801");
+                multiSource.ValidateSelectedTarget(validTarget, "1801");
+            }));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
