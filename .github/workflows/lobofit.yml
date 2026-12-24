@@ -5,6 +5,9 @@ on:
       - "runtime/solver/lobofit/**"
       - "runtime/solver/test_lobofit_reference.py"
       - "runtime/solver/test_lobofit_production.py"
+      - "runtime/solver/test_foot_pose.py"
+      - "runtime/solver/test_native_body_graft.py"
+      - "runtime/solver/native_body_graft.py"
       - "runtime/solver/piercing_coverage.py"
       - "runtime/solver/test_piercing_coverage.py"
       - ".github/workflows/lobofit.yml"
@@ -36,4 +39,4 @@ jobs:
           MKL_NUM_THREADS: "1"
         run: |
           python -c "import open3d, torch"
-          python -m pytest -q test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py
+          python -m pytest -q test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py test_foot_pose.py test_native_body_graft.py

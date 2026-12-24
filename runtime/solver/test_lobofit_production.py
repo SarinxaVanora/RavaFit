@@ -142,3 +142,68 @@ def test_adaptive_clearance_retry_uses_same_untouched_spec(monkeypatch):
     monkeypatch.setattr(production,'_convert',lambda *a,**kw: (_ for _ in ()).throw(ValueError('invalid input')))
     with pytest.raises(ValueError,match='invalid input'):
         production.convert(spec,object())
+
+
+def test_full_schedule_proof_requires_all_levels_and_phases():
+    from copy import deepcopy
+    from lobofit.production import complete_reference_schedule
+    level=dict(maximum=8000,executed=8000,phases=[dict(start=0,end=4000,executed=4000),dict(start=4000,end=8000,executed=4000)])
+    rows=[dict(coarse=deepcopy(level),fine=deepcopy(level))]
+    assert complete_reference_schedule(rows,guides=1,steps=8000)
+    assert not complete_reference_schedule(rows,guides=2,steps=8000)
+    assert not complete_reference_schedule([],guides=1,steps=8000)
+    rows[0]['fine']['phases'][0]['executed']=3999
+    assert not complete_reference_schedule(rows,guides=1,steps=8000)
+    rows[0]['fine']['phases'][0]['executed']=4000
+    rows[0]['fine']['executed']=5750
+    assert not complete_reference_schedule(rows,guides=1,steps=8000)
+
+
+def test_reference_equivalent_self_contact_warns_but_anatomical_gate_remains_strict():
+    from lobofit.production import audit_fit_clearance, FitClearanceError
+    row=dict(body_crossing_faces=0,inward_vertices=0,source_self_crossing_faces=0,output_self_crossing_faces=6)
+    assert '6 self-crossing' in audit_fit_clearance('mesh 1.1',row,retry_reference=False)
+    with pytest.raises(FitClearanceError) as adaptive:
+        audit_fit_clearance('mesh 1.1',row,retry_reference=True)
+    assert adaptive.value.retry_reference
+    for key in ('body_crossing_faces','inward_vertices'):
+        invalid=dict(row,**{key:1})
+        with pytest.raises(FitClearanceError) as full:
+            audit_fit_clearance('mesh 1.1',invalid,retry_reference=False)
+        assert not full.value.retry_reference
+
+
+def test_reference_equivalent_clearance_failure_is_not_retried(monkeypatch):
+    from lobofit import production
+    calls=[]
+    def candidate(specification,export,*,adaptive_optimizer,retry_reason=None):
+        calls.append(adaptive_optimizer)
+        raise production.FitClearanceError('already executed full reference',retry_reference=False)
+    monkeypatch.setattr(production,'_convert',candidate)
+    with pytest.raises(production.FitClearanceError,match='already executed full reference'):
+        production.convert(dict(source_glb='untouched.glb',output_glb='result.glb'),object())
+    assert calls==[True]
+
+
+def test_covered_known_body_hair_is_not_skin_but_only_if_excluded_from_fitting_support():
+    from lobofit import production
+    skin=np.array([[-1.,-1.,0.],[1.,-1.,0.],[-1.,1.,0.],[1.,1.,0.]])
+    skin_f=np.array([[0,1,2],[1,3,2]])
+    hair=np.array([[-.03,-.03,.001],[.03,-.03,.001],[0.,.03,.005]])
+    f=np.array([[0,1,2]])
+    cloth=np.array([[-.1,-.1,.003],[.1,-.1,.003],[0.,.1,.003]])
+    material='/mt_c0201b0001_betterpube.mtrl';skin_material='/mt_c0201b0001_bibo.mtrl'
+    class Model:
+        js={'nodes':[{},{}]}
+        def data(self,name):
+            return dict(V=skin,F=skin_f) if name=='skin' else dict(V=hair,F=f)
+    rows=[dict(slot='Legs',target=dict(support_materials=[skin_material]))]
+    payloads=[dict(slot='Legs',target_surface_materials=[skin_material,material])]
+    inserted=[dict(name='skin',material=skin_material,slot='Legs',node=0),dict(name='hair',material=material,slot='Legs',node=1,target_xiv_mesh_index=5,target_mesh='mesh 5.0')]
+    original=Source(cloth,f)
+    review,contacts,_,plan=production.review_native_clearance(original,{'fabric':cloth},Model(),inserted,rows,payloads,suppress_covered=True)
+    assert review['meshes']['fabric']['body_crossing_faces']==0 and not contacts
+    assert len(plan)==1 and plan[0]['kind']=='body_hair' and plan[0]['suppressed_faces']==[0]
+    rows[0]['target']['support_materials'].append(material)
+    review,_,_,plan=production.review_native_clearance(original,{'fabric':cloth},Model(),inserted,rows,payloads,suppress_covered=True)
+    assert review['meshes']['fabric']['body_crossing_faces']==1 and not plan

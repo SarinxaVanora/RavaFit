@@ -13,17 +13,19 @@ import numpy as np
 from .production_spec import complete_slots, infer_layers, native_materials, optional_piercing_part, target_option_groups
 from .ffxiv import run, _inputs
 from .native_bridge import restore_meshes
+from .foot_pose import detect as detect_foot_pose, pose_glb
 from final_geometry_review import inspect_final_geometry
 from surface_distance import closest_surface, crossings
-from piercing_coverage import covered_components, triangle_keys
+from piercing_coverage import covered_components, triangle_keys, is_body_hair_material, attached_body_hair
 
 BACKEND = "lobofit"
 
 
 def review_native_clearance(original, positions, serialized, inserted, metadata_rows, payloads, *, suppress_covered=False):
-    """Audit serialized anatomy and explicitly toggleable jewellery separately."""
+    """Audit serialized anatomy separately from proven decorative surfaces."""
     native_parts=[]
     optional_parts=[]
+    hair_candidates=[]
     rows={row["slot"]:row for row in metadata_rows}
     surfaces={row["slot"]:row["target_surface_materials"] for row in payloads}
     option_groups={}
@@ -36,14 +38,33 @@ def review_native_clearance(original, positions, serialized, inserted, metadata_
             continue
         slot=item["slot"]
         row=rows[slot]
+        # Native skin remains authoritative. The two known body-hair
+        # materials are eligible only if the actual fitting support excluded
+        # them geometrically and they have independently verified skin backing.
+        target_support={str(m).replace(chr(92),"/").casefold() for m in row.get("target",{}).get("support_materials",[])}
+        material=item["material"].replace(chr(92),"/").casefold()
+        if (slot=="Legs" and is_body_hair_material(material) and target_support
+                and material not in target_support and material in {str(m).replace(chr(92),"/").casefold() for m in surfaces[slot]}):
+            hair_candidates.append((item,tri))
+            continue
         # Only explicitly classified piercing materials can be optional.
         if "pierc" in item["material"].casefold() and slot not in option_groups:
             option_groups[slot]=target_option_groups(row)
         extras=serialized.js["nodes"][item["node"]].get("extras")
         if optional_piercing_part(item["material"],extras,surfaces[slot],option_groups.get(slot,[]),slot,row.get("target_race_code")):
-            optional_parts.append((item,tri))
+            optional_parts.append((dict(item,adornment_kind="piercing"),tri))
         else:
             native_parts.append((item,tri))
+    if hair_candidates and native_parts:
+        skin=np.vstack([tri for _,tri in native_parts])
+        for item,tri in hair_candidates:
+            data=serialized.data(item["name"])
+            if attached_body_hair(data["V"],data["F"],skin):
+                optional_parts.append((dict(item,adornment_kind="body_hair"),tri))
+            else:
+                native_parts.append((item,tri))
+    else:
+        native_parts.extend(hair_candidates)
     if not native_parts:
         raise ValueError("No actual native transplant triangles")
     skin=np.vstack([tri for _,tri in native_parts])
@@ -62,7 +83,7 @@ def review_native_clearance(original, positions, serialized, inserted, metadata_
                 # before suppressing these exact position-identified triangles.
                 keep[selected]=False
                 extras=serialized.js["nodes"][item["node"]].get("extras") or {}
-                suppression.append(dict(slot=item["slot"],native_mesh=item["target_xiv_mesh_index"],
+                suppression.append(dict(kind=item["adornment_kind"],slot=item["slot"],native_mesh=item["target_xiv_mesh_index"],
                     native_part=int(item["target_mesh"].rsplit(".",1)[1]),material=item["material"],
                     attributes=sorted(k for k,v in extras.items() if v is True and k.startswith("atr_")),
                     output_mesh=item["name"],triangle_keys=sorted(set(triangle_keys(tri[selected]))),
@@ -80,12 +101,59 @@ def review_native_clearance(original, positions, serialized, inserted, metadata_
             hit=crossings(garment_tri,tri)
             if len(hit):
                 optional_contacts.append(dict(garment=name,body=item["name"],material=item["material"],
-                    slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
+                    slot=item["slot"],kind=item["adornment_kind"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
     return review,optional_contacts,native_parts,suppression
 
 
 class FitClearanceError(ValueError):
     """A solved garment failed anatomical or conservative self-contact checks."""
+
+    def __init__(self, message, *, retry_reference=True):
+        super().__init__(message)
+        self.retry_reference=retry_reference
+
+
+def complete_reference_schedule(optimization, *, guides, steps):
+    """Prove no optimizer phase skipped any iterations, not just its final label.
+
+    Missing or incomplete statistics cannot establish equivalence; in that
+    case retain the existing conservative reference retry.
+    """
+    if not isinstance(optimization,list) or len(optimization)!=guides or guides<=0:
+        return False
+    for layer in optimization:
+        if not isinstance(layer,dict) or set(layer)!={"coarse","fine"}:
+            return False
+        for level in layer.values():
+            if not isinstance(level,dict) or level.get("maximum")!=steps or level.get("executed")!=steps:
+                return False
+            phases=level.get("phases")
+            if not isinstance(phases,list) or not phases:
+                return False
+            cursor=0
+            for phase in phases:
+                if (not isinstance(phase,dict) or phase.get("start")!=cursor
+                        or type(phase.get("end")) is not int or phase["end"]<=cursor
+                        or phase.get("executed")!=phase["end"]-cursor):
+                    return False
+                cursor=phase["end"]
+            if cursor!=steps:
+                return False
+    return True
+
+
+def audit_fit_clearance(name, row, *, retry_reference):
+    if row["body_crossing_faces"] or row["inward_vertices"]:
+        raise FitClearanceError(f"LoBoFit body clearance failed on {name}: {row['body_crossing_faces']} crossing faces and {row['inward_vertices']} inward vertices",retry_reference=retry_reference)
+    if not row["source_self_crossing_faces"] and row["output_self_crossing_faces"]:
+        if retry_reference:
+            raise FitClearanceError(f"Adaptive fit introduced self-crossings on initially clean {name}")
+        # The original full-reference path already reports such contacts and
+        # accepts them after the separate anatomical gate. Repeating identical
+        # arithmetic cannot remove them. Make that residual issue visible.
+        return (f"Full reference fit has {row['output_self_crossing_faces']} self-crossing garment faces in {name}. "
+                "Skin clearance passed separately; inspect this garment region.")
+    return None
 
 
 def convert(spec, export):
@@ -95,7 +163,7 @@ def convert(spec, export):
     try:
         return _convert(spec,export,adaptive_optimizer=adaptive)
     except FitClearanceError as failure:
-        if not adaptive:
+        if not adaptive or not failure.retry_reference:
             raise
         print(f"[LoBoFit] Adaptive fit did not pass clearance; rerunning the full reference schedule from the original inputs: {failure}",file=sys.stderr,flush=True)
         return _convert(spec,export,adaptive_optimizer=False,retry_reason=str(failure))
@@ -163,6 +231,13 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
         fit_spec["adaptive_optimizer"]=adaptive_optimizer
         fit_spec.pop("assembly",None)
         fit_spec.pop("lobofit_layers",None)
+        fit_spec.pop("_authored_foot_pose",None)
+        foot_pose,foot_evidence=detect_foot_pose(fit_spec,original,body_meshes) if transplant else (None,None)
+        if foot_pose is not None:
+            if "Feet" not in targets:
+                raise ValueError("Authored heel pose requires the selected native foot body")
+            fit_spec["_authored_foot_pose"]=foot_pose
+            print("[LoBoFit] Authored heeled-foot pose recovered from source skin UV and bone correspondence.",file=sys.stderr,flush=True)
         _,src_body,tgt_body=_inputs(fit_spec)
         layers,assembly,layer_evidence=infer_layers(original,src_body.vertices[src_body.faces],body_meshes,mesh_filter,model_slot,source_avatar=src_body)
         fit_spec["lobofit_layers"]=layers
@@ -171,18 +246,34 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
         expected={n for r in layers for n in r["meshes"]}
         with TemporaryDirectory(prefix="lobofit-",dir=out.parent) as d:
             d=Path(d)
+            export_targets=dict(targets)
+            pose_report=None
+            if foot_pose is not None:
+                from native_body_graft import prepare_posed_native_foot
+                posed_glb=d/"posed-target-feet.glb"
+                foot_evidence["native_glb"]=pose_glb(targets["Feet"],posed_glb,foot_pose)
+                pose_report,posed_native_triangles=prepare_posed_native_foot(
+                    targets["Feet"].with_suffix(".mdl"),posed_glb,foot_pose,
+                    set(target_mesh_materials["Feet"]))
+                export_targets["Feet"]=posed_glb
             fit_spec["output_geometry"]=str(d/"geometry.npz")
             def progress(layer,level,step,loss):
                 print(f"[LoBoFit] layer {layer} {level} iteration {step}: {loss}",file=sys.stderr,flush=True)
             diagnostic=run(fit_spec,report=progress)
             if diagnostic.get("solver") != BACKEND:
                 raise ValueError("Unexpected geometry backend")
+            full_schedule=complete_reference_schedule(diagnostic.get("optimization"),
+                guides=assembly["guides"] if assembly else len(layers),steps=fit_spec["steps"])
+            retry_reference=adaptive_optimizer and not full_schedule
+            if adaptive_optimizer and full_schedule:
+                print("[LoBoFit] All reference optimization phases executed; no redundant reference retry is needed.",file=sys.stderr,flush=True)
             with np.load(fit_spec["output_geometry"],allow_pickle=False) as arrays:
                 positions,skinning=restore_meshes(original,arrays,destination=source)
             if set(positions)!=expected:
                 raise ValueError("Garment correspondence did not cover selected layers")
             body=tgt_body.vertices[tgt_body.faces]
             review=inspect_final_geometry(original,positions,body)
+            warnings=[]
             for name,coords in positions.items():
                 ids=np.unique(original.data(name)["F"])
                 _,_,signed,target_gap,_=closest_surface(coords[ids],body)
@@ -197,10 +288,21 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     row["source_contact_gap_error_mm"]={"median":float(np.median(error)),
                         "p95":float(np.percentile(error,95)),"max":float(np.max(error))}
                 row["inward_vertices"]=int(np.count_nonzero(signed < -1e-5))
-                if row["body_crossing_faces"] or row["inward_vertices"]:
-                    raise FitClearanceError(f"LoBoFit body clearance failed on {name}: {row['body_crossing_faces']} crossing faces and {row['inward_vertices']} inward vertices")
-                if adaptive_optimizer and not row["source_self_crossing_faces"] and row["output_self_crossing_faces"]:
-                    raise FitClearanceError(f"Adaptive fit introduced self-crossings on initially clean {name}")
+                warning=audit_fit_clearance(name,row,retry_reference=retry_reference)
+                if warning:
+                    warnings.append(warning)
+                    print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
+            if foot_pose is not None:
+                # The actual native stream bytes, not an approximate reference
+                # surface, must pass the same clearance test before export.
+                native_review=inspect_final_geometry(original,positions,posed_native_triangles)
+                for name,coords in positions.items():
+                    ids=np.unique(original.data(name)["F"])
+                    nr=native_review["meshes"][name]
+                    nr["inward_vertices"]=int(np.count_nonzero(closest_surface(coords[ids],posed_native_triangles)[2]<-1e-5))
+                    if nr["body_crossing_faces"] or nr["inward_vertices"]:
+                        raise FitClearanceError(f"LoBoFit posed native feet clearance failed on {name}: {nr['body_crossing_faces']} crossing faces and {nr['inward_vertices']} inward vertices",retry_reference=retry_reference)
+                foot_evidence["native_clearance"]=native_review
             # Preserve original game weights. Retire absent body joints only
             # via the existing target-guided weight transfer; never use the
             # research deformation coefficient matrix as game weights.
@@ -223,23 +325,27 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
             if transplant:
                 # Only source-authored body regions are transplanted. Contact-
                 # only rows were excluded from metadata_spec, never exported.
-                graft=export._transplant_target_bodies(garment,src_path,targets,final,source_materials,source_by_slot,target_materials,target_mesh_materials,model_slot,set(retirement))
+                graft=export._transplant_target_bodies(garment,src_path,export_targets,final,source_materials,source_by_slot,target_materials,target_mesh_materials,model_slot,set(retirement))
             else:
                 shutil.copyfile(garment,final)
                 graft={"enabled":False}
                 export._audit_garment_integrity(src_path,final,body_meshes,set(retirement))
-            warnings=[]
             if transplant:
                 # Independently verify the actual serialized body, including any
                 # retained native adornment. No contact-only support can leak.
                 serialized=export.GLB(final)
                 export_review,optional_contacts,native_parts,suppression=review_native_clearance(
                     original,positions,serialized,graft["inserted"],metadata_spec["slots"],payloads,suppress_covered=True)
-                graft["piercing_suppression"]=suppression
-                if suppression:
-                    print(f"[LoBoFit] Covered native piercing faces slated for MDL suppression: {sum(len(r['suppressed_faces']) for r in suppression)}",file=sys.stderr,flush=True)
+                if pose_report is not None:
+                    graft["authored_foot_pose"]=pose_report
+                graft["piercing_suppression"]=[r for r in suppression if r["kind"]=="piercing"]
+                graft["body_hair_suppression"]=[r for r in suppression if r["kind"]=="body_hair"]
+                for kind,key in (("piercing","piercing_suppression"),("body hair","body_hair_suppression")):
+                    if graft[key]:
+                        print(f"[LoBoFit] Covered native {kind} faces slated for MDL suppression: {sum(len(r['suppressed_faces']) for r in graft[key])}",file=sys.stderr,flush=True)
                 review["serialized_body"]=export_review
-                review["optional_piercing_contacts"]=optional_contacts
+                review["optional_piercing_contacts"]=[r for r in optional_contacts if r["kind"]=="piercing"]
+                review["optional_body_hair_contacts"]=[r for r in optional_contacts if r["kind"]=="body_hair"]
                 failed={name:row for name,row in export_review["meshes"].items() if row["body_crossing_faces"]}
                 if failed:
                     # Do not publish a failed fit, but retain its exact geometry
@@ -251,8 +357,8 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                             hit=crossings(garment_tri,tri)
                             if len(hit):
                                 witnesses.append(dict(garment=name,body=item["name"],material=item["material"],
-                                    slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
-                    suffix=".adaptive.failed-native" if adaptive_optimizer else ".failed-native"
+                                    slot=item["slot"],kind=item["adornment_kind"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
+                    suffix=".adaptive.failed-native" if retry_reference else ".failed-native"
                     preview=out.with_suffix(suffix+".glb")
                     report=out.with_suffix(suffix+".ravafit.json")
                     if preview.exists() or report.exists():
@@ -262,10 +368,10 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     final.replace(preview)
                     (d/"failed-native.json").replace(report)
                     first, row = next(iter(failed.items()))
-                    raise FitClearanceError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {first}; diagnostic {report}")
+                    raise FitClearanceError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {first}; diagnostic {report}",retry_reference=retry_reference)
                 if optional_contacts:
                     count=sum(len(set(face for r in optional_contacts if r["garment"]==name for face in r["garment_faces"])) for name in positions)
-                    warning=f"Optional target-body piercings contact {count} garment faces. Skin clearance passed separately; check or disable the piercing options if visible."
+                    warning=f"Optional target-body adornments contact {count} garment faces. Skin clearance passed separately; check exposed jewellery or body-hair options if visible."
                     warnings.append(warning)
                     print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
             checked=export.GLBEditor(final)
@@ -279,8 +385,8 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     "target_body_materials_by_slot":{k:sorted(v) for k,v in target_materials.items()},
                     "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
                     "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),"cpu_projection":diagnostic.get("cpu_projection",{}),
-                             "full_reference_retry_reason":retry_reason,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
-                             "omitted_redundant_anatomical_shells":omitted_overlay,
+                             "full_reference_retry_reason":retry_reason,"reference_schedule_complete":full_schedule,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
+                             "omitted_redundant_anatomical_shells":omitted_overlay,"authored_foot_pose":foot_evidence,
                              "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
             result=export._strict_json_safe(result)

@@ -7,6 +7,10 @@ public static class OrderedFitBatch
 {
     private const long GiB = 1024L * 1024 * 1024;
 
+    /// <summary>Bound a second solver by live physical RAM and commit headroom.</summary>
+    public static long AvailableWorkerMemory(long totalPhysicalBytes, long availablePhysicalBytes, long availableCommitBytes)
+        => Math.Max(0, Math.Min(totalPhysicalBytes, Math.Min(availablePhysicalBytes, availableCommitBytes)));
+
     public static int WorkerCount(int itemCount, int logicalProcessors, long totalMemoryBytes, long availableMemoryBytes)
         => itemCount >= 2 && logicalProcessors >= 4 && totalMemoryBytes >= 12 * GiB && availableMemoryBytes >= 5 * GiB ? 2 : 1;
 

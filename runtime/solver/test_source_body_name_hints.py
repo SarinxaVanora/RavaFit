@@ -87,3 +87,29 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_dotted_crusher_acronym_does_not_choose_gen_c():
+    rows=[_row('YAB',f'Small {family} Crushers {letter}','yab') for family in ('Watermelon','Skull') for letter in 'ABC']
+    narrowed,report,authoritative=coverage._source_hint_candidates(rows,{'mod':'Duskwing - YAB+','group':'Panties','option':'W.C - Small Butt'})
+    assert {x['variant'] for x in narrowed}=={f'Small Watermelon Crushers {letter}' for letter in 'ABC'}
+    assert authoritative is None
+    narrowed,_,_=coverage._source_hint_candidates(rows,{'mod':'YAB','option':'S.C. Small Gen B'})
+    assert {x['variant'] for x in narrowed}=={'Small Skull Crushers B'}
+
+
+def test_exact_material_vertices_override_misleading_sampled_variant_score():
+    import numpy as np
+    material='/mt_c0201b0001_bibo.mtrl'
+    points=np.array([[i*.001,j*.001,0] for i in range(14) for j in range(14)])
+    moved=points.copy();moved[100:,2]+=.004
+    def row(name,coords,total):
+        return dict(row=_row('YAB',name,'yab'),material_match=True,total=total,
+                    ref=dict(V=coords,mesh_records=[dict(material=material,vertex_offset=0,vertex_count=len(coords))]))
+    wrong=row('Gen C',moved,.001)
+    right=row('Gen A',points,.0011)
+    best,proof=coverage._prefer_exact_embedded_variant([dict(material=material,V=points)],[wrong,right],wrong)
+    assert best is right and proof['selected_exact_fraction']==1.
+    assert proof['original_exact_fraction']<.75
+    unrelated=row('Other',points,.0011);unrelated['row']['body_id']='different-family'
+    assert coverage._prefer_exact_embedded_variant([dict(material=material,V=points)],[wrong,unrelated],wrong)==(wrong,None)

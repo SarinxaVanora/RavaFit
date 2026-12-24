@@ -639,7 +639,7 @@ def _covered_piercing_triangles(native, mesh_index, topology_block, part_offsets
     if not rows:
         return set()
     import numpy as np
-    from piercing_coverage import triangle_keys
+    from piercing_coverage import triangle_keys, is_body_hair_material
     indices=np.frombuffer(topology_block,dtype='<u2')
     positions=_position_array(native,mesh_index)
     parts=native['infos'][0][mesh_index]['parts']
@@ -649,12 +649,19 @@ def _covered_piercing_triangles(native, mesh_index, topology_block, part_offsets
         if part<0 or part>=len(parts) or part>=len(part_offsets):
             raise ValueError('Covered piercing part is outside the native mesh')
         material=str(row['material']).replace(chr(92),'/').rsplit('/',1)[-1].casefold()
-        if material!=_mesh_material_key(native,mesh_index) or 'pierc' not in material:
-            raise ValueError('Covered piercing material does not match native jewellery')
+        kind=row.get('kind','piercing')
+        if kind=='body_hair':
+            eligible=row.get('slot')=='Legs' and is_body_hair_material(material)
+        elif kind=='piercing':
+            eligible='pierc' in material
+        else:
+            eligible=False
+        if material!=_mesh_material_key(native,mesh_index) or not eligible:
+            raise ValueError('Covered adornment material does not match native jewellery or body hair')
         mask=int(parts[part]['attribute_mask'])
         actual=sorted(name for bit,name in enumerate(native['attributes']) if mask & (1<<bit))
-        if actual!=sorted(row['attributes']) or not actual or any(re.fullmatch(r'atr_tv_[a-j]',a) is None for a in actual):
-            raise ValueError('Covered piercing attributes do not match authored native toggle')
+        if actual!=sorted(row['attributes']) or (kind=='piercing' and (not actual or any(re.fullmatch(r'atr_tv_[a-j]',a) is None for a in actual))):
+            raise ValueError('Covered adornment attributes do not match native part')
         offset,count=int(part_offsets[part]),int(part_counts[part])
         if offset%3 or count%3 or offset<0 or offset+count>len(indices):
             raise ValueError('Invalid canonical native piercing part triangle range')
@@ -668,6 +675,139 @@ def _covered_piercing_triangles(native, mesh_index, topology_block, part_offsets
         suppressed.update(offset//3+j for j,key in enumerate(actual_keys) if key in keys)
     return suppressed
 
+def _pose_native_foot(model, pose, mesh_ids):
+    """Edit only geometry channels in the canonical native LOD0 streams."""
+    import numpy as np
+    from lobofit.foot_pose import transform_normal, transform_direction
+    for mesh_index in sorted(mesh_ids):
+        if mesh_index < 0 or mesh_index >= len(model["infos"][0]):
+            raise ValueError("Native foot pose references missing target mesh")
+        info=model["infos"][0][mesh_index]
+        vertices=_position_array(model,mesh_index)
+        posed=pose.transform(vertices).astype("f4")
+        jac=pose.jacobian(vertices)
+        changed=np.max(np.abs(jac-np.eye(3)),axis=(1,2))>=1e-8
+        for block,offset,typ,usage,ordinal in _parse_decl_elements(model["declarations"][mesh_index]):
+            if usage not in (0,3,5,6):
+                continue
+            base=model["lods"][0]["voff"]+int(info["vdo"][block])
+            stride=int(info["stride"][block])
+            if usage in (0,3) and typ in (2,3,14):
+                dtype,nc=("<f2",4) if typ==14 else ("<f4",3 if typ==2 else 4)
+                if usage==0 and typ==14:
+                    # GLB is float32. Quantized half positions would need an
+                    # independent exact-clearance audit of that quantization.
+                    raise ValueError("Authored foot pose requires float native positions")
+                dt=np.dtype(dtype)
+                view=np.ndarray((len(vertices),nc),dtype=dt,buffer=model["data"],
+                                offset=base+offset,strides=(stride,dt.itemsize))
+                if usage==0:
+                    view[:,:3]=posed
+                else:
+                    view[changed,:3]=transform_normal(jac[changed],view[changed,:3].copy())
+            elif usage==6 and typ==8:
+                # FFXIV packed tangent frame: xyz is signed normalized, w is
+                # the authored handedness.  Leave the fourth byte untouched.
+                view=np.ndarray((len(vertices),4),dtype=np.uint8,buffer=model["data"],
+                                offset=base+offset,strides=(stride,1))
+                direction=view[changed,:3].astype(float)/127.5-1
+                updated=transform_direction(jac[changed],direction)
+                view[changed,:3]=np.rint(np.clip((updated+1)*127.5,0,255)).astype(np.uint8)
+            else:
+                raise ValueError(f"Unsupported native foot geometry channel {USAGE.get(usage)}/{TYPE.get(typ)}")
+    return model
+
+
+def prepare_posed_native_foot(native_path, posed_glb, pose, mesh_ids):
+    """Validate the exact posed MDL geometry that the native graft will restore."""
+    import numpy as np
+    from collections import Counter
+    from scipy.spatial import cKDTree
+    from multi_primitive_glb import ProductionGLB
+    from piercing_coverage import triangle_keys
+    from final_geometry_review import _nonadjacent
+    native=_parse(native_path)
+    original_hash=_sha(bytes(native["data"]))
+    # Keep topology and compare exact posed skin faces to the GLB after
+    # exporter-degenerate faces are removed.  This also binds mesh identity.
+    before={i:_position_array(native,i).copy() for i in mesh_ids}
+    _pose_native_foot(native,pose,mesh_ids)
+    glb=ProductionGLB(posed_glb);skin=[];stream_hashes={};contact_audits={}
+    for i in sorted(mesh_ids):
+        positions=_position_array(native,i)
+        faces=np.frombuffer(_index_block(native,i),dtype="<u2").reshape(-1,3).astype(np.int64)
+        # The native mesh stores authored subparts together, including a
+        # toe-surface overlay and split connector seams.  Distinguish true
+        # within-part self-crossing from existing overlay intersections;
+        # do not count geometric seam neighbours as unrelated triangles.
+        def independent(pairs):
+            if not len(pairs):
+                return pairs
+            a,b=before[i][faces[pairs[:,0]]],before[i][faces[pairs[:,1]]]
+            shared=np.linalg.norm(a[:,:,None,:]-b[:,None,:,:],axis=3).min((1,2))<=2e-7
+            return pairs[~shared]
+        old_pairs=independent(_nonadjacent(before[i],faces))
+        new_pairs=independent(_nonadjacent(positions,faces))
+        info=native["infos"][0][i]
+        bounds=np.asarray([(part["index_offset"]-info["idxoff"])//3 for part in info["parts"]])
+        if not len(bounds) or bounds[0]!=0:
+            raise ValueError("Native foot mesh has no authoritative first part")
+        def part_pairs(pairs):
+            return np.searchsorted(bounds,pairs,side="right")-1
+        prior=Counter(map(tuple,part_pairs(old_pairs).tolist()))
+        current=Counter(map(tuple,part_pairs(new_pairs).tolist()))
+        if any(n>prior[key] for key,n in current.items()):
+            raise ValueError("Authored posed native foot increased native part intersections")
+        added=set(map(tuple,new_pairs.tolist()))-set(map(tuple,old_pairs.tolist()))
+        if any(a==b for a,b in part_pairs(np.asarray(sorted(added),dtype=int).reshape(-1,2))):
+            raise ValueError("Authored posed native foot has new within-part self-crossings")
+        contact_audits[str(i)]={"original_pairs":len(old_pairs),"posed_pairs":len(new_pairs),
+                                "added_pairs":len(added),"removed_pairs":len(set(map(tuple,old_pairs.tolist()))-set(map(tuple,new_pairs.tolist())))}
+        names=[n for n in glb.mesh_names() if (_parse_mesh_name(n) or (-1,0))[0]==i]
+        if not names:
+            raise ValueError("Posed native foot is missing from the target GLB")
+        actual_points=np.vstack([glb.data(n)["V"] for n in names])
+        if len(actual_points)!=len(positions):
+            raise ValueError("Posed native foot vertex storage does not match target GLB")
+        dist,index=cKDTree(positions).query(actual_points)
+        if dist.max(initial=0)>1e-7 or cKDTree(actual_points).query(positions)[0].max(initial=0)>1e-7:
+            raise ValueError("Posed GLB and native MDL positions disagree")
+        native_tri=positions[faces]
+        # Map GLB corners to exact MDL float32 coordinates so any different
+        # BLAS rounding below the checked tolerance cannot change identity.
+        exported_tri=[]
+        offset=0
+        for n in names:
+            d=glb.data(n);nverts=len(d["V"])
+            exported_tri.append(positions[index[offset:offset+nverts][d["F"]]])
+            offset+=nverts
+        exported_tri=np.vstack(exported_tri)
+        def valid(t):
+            a,b,c=t.transpose(1,0,2)
+            return t[np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10]
+        native_tri=valid(native_tri);exported_tri=valid(exported_tri)
+        if Counter(triangle_keys(native_tri))!=Counter(triangle_keys(exported_tri)):
+            raise ValueError("Posed GLB and native MDL face identities disagree")
+        skin.append(native_tri)
+        stream_hashes[str(i)]=[_sha(_stream_block(native,i,k)) for k in range(3)]
+    report=pose.report()
+    report.update(native_sha256=original_hash,mesh_stream_sha256=stream_hashes,native_part_contacts=contact_audits)
+    return report,np.vstack(skin)
+
+
+def _apply_reported_foot_pose(native, report, mesh_ids):
+    from lobofit.foot_pose import FootPose
+    if _sha(bytes(native["data"]))!=report.get("native_sha256"):
+        raise ValueError("Authored foot pose does not match supplied native target MDL")
+    hashes=report.get("mesh_stream_sha256") or {}
+    if set(hashes)!={str(i) for i in mesh_ids}:
+        raise ValueError("Authored foot pose references different native geometry")
+    _pose_native_foot(native,FootPose.from_report(report),mesh_ids)
+    for i in mesh_ids:
+        if [_sha(_stream_block(native,i,k)) for k in range(3)]!=hashes[str(i)]:
+            raise ValueError("Native posed foot streams differ from clearance-verified streams")
+
+
 def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversion_report: str | Path, target_body_mdls: dict[str, str], source_model_mdl: str | Path | None = None) -> dict[str, Any]:
     imported_mdl = Path(imported_mdl).resolve()
     output_mdl = Path(output_mdl).resolve()
@@ -679,12 +819,13 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     suppression_rows=list((((report.get('transplant') or {}).get('body_suppression') or {}).get('native_suppression') or []))
     suppression_by_native: dict[tuple[str,int], set[int]] = {}
     piercing_rows=list(((report.get('transplant') or {}).get('piercing_suppression') or []))
+    hair_rows=list(((report.get('transplant') or {}).get('body_hair_suppression') or []))
     piercing_by_native: dict[tuple[str,int],list[dict[str,Any]]] = {}
-    for row in piercing_rows:
+    for row in piercing_rows+hair_rows:
         piercing_by_native.setdefault((str(row['slot']),int(row['native_mesh'])),[]).append(row)
     mapped_native={(row['slot'],row['native_mesh']) for row in mapping}
     if set(piercing_by_native)-mapped_native:
-        raise ValueError('Covered piercing plan references an untransplanted native mesh')
+        raise ValueError('Covered adornment plan references an untransplanted native mesh')
     for row in suppression_rows:
         key=(str(row.get('slot') or ''),int(row.get('native_mesh',-1)));suppression_by_native.setdefault(key,set()).update(int(value) for value in (row.get('triangles') or []))
 
@@ -699,6 +840,13 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     native_models: dict[str, dict[str, Any]] = {}
     for row in mapping:
         native_models.setdefault(row['native_mdl'], _parse(row['native_mdl']))
+    pose_report=(report.get('transplant') or {}).get('authored_foot_pose')
+    if pose_report is not None:
+        feet=[r for r in mapping if r['slot']=='Feet']
+        paths={r['native_mdl'] for r in feet}
+        if len(paths)!=1 or any(r['native_mdl'] in paths for r in mapping if r['slot']!='Feet'):
+            raise ValueError("Authored foot pose requires one isolated native Feet target")
+        _apply_reported_foot_pose(native_models[paths.pop()],pose_report,{r['native_mesh'] for r in feet})
 
     # The solver report retains the original sparse glTF/XIV mesh identity
     # (for example mesh 0, mesh 5, mesh 6). Penumbra's glTF -> MDL importer
@@ -824,8 +972,12 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
                         f'{topology_part_offsets[part_ordinal]}/{topology_part_counts[part_ordinal]} canonical native.'
                     )
         key=(row['slot'],nm)
-        piercing_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,piercing_by_native.get(key,[]))
-        suppressed = suppression_by_native.get(key, set()) | piercing_suppressed
+        adornment_rows=piercing_by_native.get(key,[])
+        piercing_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind','piercing')=='piercing'])
+        hair_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind')=='body_hair'])
+        if any(r.get('kind','piercing') not in ('piercing','body_hair') for r in adornment_rows):
+            raise ValueError('Unknown covered native adornment kind')
+        suppressed = suppression_by_native.get(key, set()) | piercing_suppressed | hair_suppressed
         suppression_by_native[key]=suppressed
         expected_index_block = _suppress_index_block(topology_block, nm, suppressed) if suppressed else topology_block
         expected_index_blocks[om] = expected_index_block
@@ -878,6 +1030,7 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
             'native_bones': native_bones,
             'suppressed_triangles': len(suppression_by_native.get((row['slot'],nm),set())),
             'covered_piercing_triangles': len(piercing_suppressed),
+            'covered_body_hair_triangles': len(hair_suppressed),
             'topology_mode': topology_modes[om],
             'exporter_zero_area_triangles_omitted': len(exporter_dropped_by_output[om]),
         })
@@ -1147,6 +1300,7 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
         bone_set_index = int(final['infos'][0][om]['bone_set'])
         body_checks[str(om)] = {
             'slot': row['slot'], 'native_mesh': nm, 'streams': stream_checks,
+            'authored_foot_pose': pose_report is not None and row['slot']=='Feet',
             'indices_exact': index_exact, 'weighted_bone_names_exact': weighted_bones_exact,
             'full_bone_names_exact': full_bones_exact,
             'unused_bone_substitutions': [

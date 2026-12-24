@@ -5,10 +5,25 @@ native graft can restore authored weights and part attributes. A separate plan
 identifies the exact native triangles to suppress after the MDL round trip.
 """
 import hashlib
+import re
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from surface_distance import closest_surface
+
+
+def is_body_hair_material(material):
+    """Only the explicitly known Bibo body-hair material names, not anatomy."""
+    name=str(material or "").replace(chr(92),"/").rsplit("/",1)[-1].casefold()
+    return re.fullmatch(r"mt_c[0-9]{4}b0001_(?:betterpube|bibopube)\.mtrl",name) is not None
+
+
+def attached_body_hair(vertices, faces, skin):
+    """Prove the named decorative surface has actual independent skin backing."""
+    points=np.unique(np.asarray(vertices)[np.asarray(faces).ravel()],axis=0)
+    if not len(points) or not len(skin):return False
+    _,_,signed,distance,_=closest_surface(points,skin)
+    return bool(np.min(distance)<=.003 and np.mean(distance<=.012)>=.75 and np.mean(signed>=-.003)>=.8)
 
 
 def triangle_key(triangle):
