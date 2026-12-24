@@ -18,6 +18,19 @@ public sealed class OrderedFitBatchTests
     public void WorkerBudgetReservesResources(int count, int cores, int total, int available, int expected)
         => Assert.Equal(expected, OrderedFitBatch.WorkerCount(count, cores, total * GiB, available * GiB));
 
+    [Theory]
+    [InlineData(32, 18, 24, 18, 2)]
+    [InlineData(32, 18, 4, 4, 1)]
+    [InlineData(16, 4, 20, 4, 1)]
+    [InlineData(16, 8, 0, 0, 1)]
+    [InlineData(0, 20, 30, 0, 1)]
+    public void LiveMemoryBudgetUsesBothPhysicalAndCommitHeadroom(int total, int physical, int commit, int available, int workers)
+    {
+        var bytes = OrderedFitBatch.AvailableWorkerMemory(total * GiB, physical * GiB, commit * GiB);
+        Assert.Equal(available * GiB, bytes);
+        Assert.Equal(workers, OrderedFitBatch.WorkerCount(3, 8, total * GiB, bytes));
+    }
+
     [Fact]
     public async Task IndependentFitsOverlapButResultsAndProgressStayOrdered()
     {

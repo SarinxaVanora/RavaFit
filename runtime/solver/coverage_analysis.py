@@ -568,7 +568,10 @@ _PENILE_HINTS = {"penis", "cock", "dick", "cut", "uncut", "erect", "flaccid", "s
 
 def _body_hint_tokens(value: Any) -> set[str]:
     import re
-    raw = re.findall(r"[a-z0-9]+", str(value or "").casefold().replace("neo belly", "neobelly"))
+    text=str(value or "").casefold().replace("neo belly", "neobelly")
+    # W.C./S.C. are YAB crusher family abbreviations, not Gen C.
+    text=re.sub(r"\b([ws])\s*\.\s*c\b\.?",r"\1c",text)
+    raw = re.findall(r"[a-z0-9]+", text)
     out: set[str] = set()
     for token in raw:
         token = _HINT_SIZE_ALIASES.get(token, token)
@@ -747,6 +750,58 @@ def _source_hint_candidates(rows: list[dict[str, Any]], source_context: dict[str
         "candidate_count_after": len(narrowed),
         "best_score": float(best_score),
     }, authoritative
+
+
+def _prefer_exact_embedded_variant(body_rows, detailed, best):
+    """Resolve a strong material-matched vertex signature within the chosen family.
+
+    The sampled region scorer can omit the pelvis/crotch or sample away
+    matching vertices. Use full candidate vertices, and only override when
+    near-exact evidence decisively favors another variant of the same family.
+    Explicit option-name selections remain authoritative upstream.
+    """
+    from scipy.spatial import cKDTree
+    family=lambda row:(str(row.get("collection","")).casefold(),str(row.get("body_id","")).casefold())
+    family_rows=[x for x in detailed if x.get("material_match") and family(x["row"])==family(best["row"])]
+    if len(family_rows)<2 or not best.get("material_match"):
+        return best,None
+    source_groups={}
+    for data in body_rows:
+        material=_normalise_material(data.get("material"))
+        if material and len(data["V"]):source_groups.setdefault(material,[]).append(data["V"])
+    materials=set(source_groups)
+    for candidate in family_rows:
+        materials.intersection_update(_normalise_material(m["material"]) for m in candidate["ref"].get("mesh_records",[]))
+    if not materials:
+        return best,None
+    observed={m:_sample_points(np.unique(np.vstack(source_groups[m]),axis=0),30000) for m in sorted(materials)}
+    if sum(map(len,observed.values()))<128:
+        return best,None
+    distances=[]
+    for candidate in family_rows:
+        ref=candidate["ref"]
+        records=ref["mesh_records"]
+        groups=[]
+        for material,points in observed.items():
+            chunks=[ref["V"][int(m["vertex_offset"]):int(m["vertex_offset"])+int(m["vertex_count"])]
+                    for m in records if _normalise_material(m["material"])==material and int(m["vertex_count"])>0]
+            if not chunks:return best,None
+            groups.append(cKDTree(np.vstack(chunks)).query(points,k=1)[0])
+        distances.append(np.concatenate(groups))
+    distances=np.stack(distances)
+    # Ignore other body-slot fragments not supported by any of these variants.
+    near=np.min(distances,axis=0)<=.02
+    if np.count_nonzero(near)<128:return best,None
+    d=distances[:,near]
+    match=np.mean(d<=.0002,axis=1)
+    mean=np.mean(np.minimum(d,.02),axis=1)
+    current=next(i for i,x in enumerate(family_rows) if x is best)
+    winner=min(range(len(family_rows)),key=lambda i:(-match[i],mean[i],family_rows[i]["total"]))
+    if winner==current or match[winner]<.75 or match[winner]-match[current]<.03 or mean[winner]>=.8*mean[current]:
+        return best,None
+    return family_rows[winner],dict(observed_vertices=int(np.count_nonzero(near)),
+        original_variant=best["row"].get("variant"),original_exact_fraction=float(match[current]),
+        selected_exact_fraction=float(match[winner]),original_mean_mm=float(mean[current]*1000),selected_mean_mm=float(mean[winner]*1000))
 
 
 def detect_source_bodies(glb_path: str | Path, game_path: str, candidates: list[dict[str, Any]], required_slots: list[str] | tuple[str, ...] | None = None, preferred_race_code: str | None = None, source_context: dict[str, Any] | None = None, primary_slot: str | None = None) -> dict[str, Any]:
@@ -930,6 +985,9 @@ def detect_source_bodies(glb_path: str | Path, game_path: str, candidates: list[
             if not detailed:
                 continue
             best = detailed[0]
+            exact_override=None
+            if direct_slot==primary_slot:
+                best,exact_override=_prefer_exact_embedded_variant(body_rows,detailed,best)
             next_distinct = next((x for x in detailed[1:] if x["payload"] != best["payload"]), None)
             next_score = float(next_distinct["total"]) if next_distinct is not None else float("inf")
             relative_gap = (next_score - float(best["total"])) / max(float(best["total"]), 0.001) if np.isfinite(next_score) else 1.0
@@ -945,8 +1003,10 @@ def detect_source_bodies(glb_path: str | Path, game_path: str, candidates: list[
             near_rows: list[dict[str, Any]] = []
             for x in near:
                 near_rows.extend(seen_payloads.get(x["payload"], [x["row"]]))
-            chosen = _preferred_candidate_label(near_rows or seen_payloads.get(best["payload"], [best["row"]]))
-            approximate = len({x["payload"] for x in near}) > 1
+            chosen = _preferred_candidate_label(seen_payloads.get(best["payload"], [best["row"]]) if exact_override else (near_rows or seen_payloads.get(best["payload"], [best["row"]])))
+            approximate = not exact_override and len({x["payload"] for x in near}) > 1
+            if exact_override:
+                confidence=max(confidence,exact_override["selected_exact_fraction"])
 
             diagnostics[direct_slot] = {
                 "method": "embedded-body-region",
@@ -956,6 +1016,7 @@ def detect_source_bodies(glb_path: str | Path, game_path: str, candidates: list[
                 "confidence": confidence,
                 "observed_vertices": int(len(source_vertices)),
                 "approximate_variant": approximate,
+                "material_exact_override": exact_override,
             }
 
             if direct_slot != primary_slot and not credible:

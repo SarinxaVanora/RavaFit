@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Dalamud.Plugin.Services;
 using RavaFit.Core.Conversion;
@@ -51,13 +52,61 @@ internal sealed class SolverHostService : IDisposable
         }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PhysicalMemoryStatus
+    {
+        public uint Length;
+        public uint MemoryLoad;
+        public ulong TotalPhysical;
+        public ulong AvailablePhysical;
+        public ulong TotalPageFile;
+        public ulong AvailablePageFile;
+        public ulong TotalVirtual;
+        public ulong AvailableVirtual;
+        public ulong AvailableExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref PhysicalMemoryStatus status);
+
+    private static long AsBytes(ulong value) => (long)Math.Min(value, (ulong)long.MaxValue);
+
+    private static bool TryGetPhysicalMemory(out long total, out long available)
+    {
+        total = available = 0;
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            // Supported by Windows and Wine. Unlike the managed GC snapshot,
+            // this reports current system-wide RAM including both Python workers.
+            var status = new PhysicalMemoryStatus { Length = (uint)Marshal.SizeOf<PhysicalMemoryStatus>() };
+            if (!GlobalMemoryStatusEx(ref status) || status.TotalPhysical == 0) return false;
+            total = AsBytes(status.TotalPhysical);
+            available = OrderedFitBatch.AvailableWorkerMemory(total, AsBytes(status.AvailablePhysical), AsBytes(status.AvailablePageFile));
+            return true;
+        }
+        catch (DllNotFoundException) { return false; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
     public int FitWorkerCount(int itemCount)
     {
-        var memory = GC.GetGCMemoryInfo();
-        var available = memory.MemoryLoadBytes > 0
-            ? Math.Max(0, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes)
-            : 0;
-        return OrderedFitBatch.WorkerCount(itemCount, Environment.ProcessorCount, memory.TotalAvailableMemoryBytes, available);
+        var live = TryGetPhysicalMemory(out var total, out var available);
+        if (!live)
+        {
+            // If the OS cannot supply a live reading, keep the conservative
+            // previous managed estimate. Unknown headroom never enables a peer.
+            var memory = GC.GetGCMemoryInfo();
+            total = memory.TotalAvailableMemoryBytes;
+            available = memory.MemoryLoadBytes > 0 ? Math.Max(0, total - memory.MemoryLoadBytes) : 0;
+        }
+        var processors = Environment.ProcessorCount;
+        var workers = OrderedFitBatch.WorkerCount(itemCount, processors, total, available);
+        const double gib = 1024.0 * 1024 * 1024;
+        _log.Information("RavaFit fit batch: {Models} model(s), {Workers} worker(s), {Processors} logical CPU(s), {TotalGiB:F1} GiB total, {AvailableGiB:F1} GiB available ({MemorySource}).",
+            itemCount, workers, processors, total / gib, available / gib, live ? "live RAM/commit" : "GC fallback");
+        return workers;
     }
 
     public async Task<JsonElement[]> ConvertBatchAsync(IReadOnlyList<string> specs, int workers, Action<int>? completed, CancellationToken cancellationToken)
@@ -231,6 +280,7 @@ internal sealed class SolverHostService : IDisposable
 
         var process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch RavaFit SolverHost.");
         _process = process;
+        _log.Debug("RavaFit SolverHost process started: PID {Pid}.", process.Id);
         _stdin = process.StandardInput;
         _stdout = process.StandardOutput;
         _ = Task.Run(async () =>

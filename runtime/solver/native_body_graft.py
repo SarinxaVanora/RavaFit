@@ -639,7 +639,7 @@ def _covered_piercing_triangles(native, mesh_index, topology_block, part_offsets
     if not rows:
         return set()
     import numpy as np
-    from piercing_coverage import triangle_keys
+    from piercing_coverage import triangle_keys, is_body_hair_material
     indices=np.frombuffer(topology_block,dtype='<u2')
     positions=_position_array(native,mesh_index)
     parts=native['infos'][0][mesh_index]['parts']
@@ -649,12 +649,19 @@ def _covered_piercing_triangles(native, mesh_index, topology_block, part_offsets
         if part<0 or part>=len(parts) or part>=len(part_offsets):
             raise ValueError('Covered piercing part is outside the native mesh')
         material=str(row['material']).replace(chr(92),'/').rsplit('/',1)[-1].casefold()
-        if material!=_mesh_material_key(native,mesh_index) or 'pierc' not in material:
-            raise ValueError('Covered piercing material does not match native jewellery')
+        kind=row.get('kind','piercing')
+        if kind=='body_hair':
+            eligible=row.get('slot')=='Legs' and is_body_hair_material(material)
+        elif kind=='piercing':
+            eligible='pierc' in material
+        else:
+            eligible=False
+        if material!=_mesh_material_key(native,mesh_index) or not eligible:
+            raise ValueError('Covered adornment material does not match native jewellery or body hair')
         mask=int(parts[part]['attribute_mask'])
         actual=sorted(name for bit,name in enumerate(native['attributes']) if mask & (1<<bit))
-        if actual!=sorted(row['attributes']) or not actual or any(re.fullmatch(r'atr_tv_[a-j]',a) is None for a in actual):
-            raise ValueError('Covered piercing attributes do not match authored native toggle')
+        if actual!=sorted(row['attributes']) or (kind=='piercing' and (not actual or any(re.fullmatch(r'atr_tv_[a-j]',a) is None for a in actual))):
+            raise ValueError('Covered adornment attributes do not match native part')
         offset,count=int(part_offsets[part]),int(part_counts[part])
         if offset%3 or count%3 or offset<0 or offset+count>len(indices):
             raise ValueError('Invalid canonical native piercing part triangle range')
@@ -679,12 +686,13 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     suppression_rows=list((((report.get('transplant') or {}).get('body_suppression') or {}).get('native_suppression') or []))
     suppression_by_native: dict[tuple[str,int], set[int]] = {}
     piercing_rows=list(((report.get('transplant') or {}).get('piercing_suppression') or []))
+    hair_rows=list(((report.get('transplant') or {}).get('body_hair_suppression') or []))
     piercing_by_native: dict[tuple[str,int],list[dict[str,Any]]] = {}
-    for row in piercing_rows:
+    for row in piercing_rows+hair_rows:
         piercing_by_native.setdefault((str(row['slot']),int(row['native_mesh'])),[]).append(row)
     mapped_native={(row['slot'],row['native_mesh']) for row in mapping}
     if set(piercing_by_native)-mapped_native:
-        raise ValueError('Covered piercing plan references an untransplanted native mesh')
+        raise ValueError('Covered adornment plan references an untransplanted native mesh')
     for row in suppression_rows:
         key=(str(row.get('slot') or ''),int(row.get('native_mesh',-1)));suppression_by_native.setdefault(key,set()).update(int(value) for value in (row.get('triangles') or []))
 
@@ -824,8 +832,12 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
                         f'{topology_part_offsets[part_ordinal]}/{topology_part_counts[part_ordinal]} canonical native.'
                     )
         key=(row['slot'],nm)
-        piercing_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,piercing_by_native.get(key,[]))
-        suppressed = suppression_by_native.get(key, set()) | piercing_suppressed
+        adornment_rows=piercing_by_native.get(key,[])
+        piercing_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind','piercing')=='piercing'])
+        hair_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind')=='body_hair'])
+        if any(r.get('kind','piercing') not in ('piercing','body_hair') for r in adornment_rows):
+            raise ValueError('Unknown covered native adornment kind')
+        suppressed = suppression_by_native.get(key, set()) | piercing_suppressed | hair_suppressed
         suppression_by_native[key]=suppressed
         expected_index_block = _suppress_index_block(topology_block, nm, suppressed) if suppressed else topology_block
         expected_index_blocks[om] = expected_index_block
@@ -878,6 +890,7 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
             'native_bones': native_bones,
             'suppressed_triangles': len(suppression_by_native.get((row['slot'],nm),set())),
             'covered_piercing_triangles': len(piercing_suppressed),
+            'covered_body_hair_triangles': len(hair_suppressed),
             'topology_mode': topology_modes[om],
             'exporter_zero_area_triangles_omitted': len(exporter_dropped_by_output[om]),
         })
