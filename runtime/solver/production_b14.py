@@ -81,7 +81,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # B14 fits layers. RavaFit only discovers the layers, supplies the correct body correspondence, and preserves their authored relationships afterward.
-PRODUCTION_REVISION = "1.2.6-lobofit-native"
+PRODUCTION_REVISION = "1.2.7-lobofit-native"
 
 
 def _best_effort_trim_process_memory() -> dict[str, object]:

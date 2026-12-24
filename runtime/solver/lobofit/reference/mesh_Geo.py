@@ -2,6 +2,7 @@
 from .mesh_utils import *
 from .data_IO import int_numpy_to_tensor
 import torch
+import os
 import open3d as o3d
 from sklearn.neighbors import NearestNeighbors
 
@@ -128,6 +129,8 @@ class MeshTopology(object):
         self.curve_cycle_links = None
         self._curve_tensor_device = None
         self._curve_tensors = None
+        self._curve_flat = None
+        self._curve_probe_passed = None
 
     def create_edge_info(self):
         self.edges, \
@@ -145,36 +148,79 @@ class MeshTopology(object):
         self.curve_cycle_links = extract_cycle_edge_chains(self.curve_edges, check_degree2)
         self._curve_tensor_device = None
         self._curve_tensors = None
+        self._curve_flat = None
+        self._curve_probe_passed = None
+
+    def _reference_curve_cos(self, verts, if_need_wei, eps):
+        chain_adj_cos = []
+        chain_adj_wei = []
+        for ch in self._curve_tensors:
+            e = verts[ch[:, 0]] - verts[ch[:, 1]]
+            e_len = e.norm(dim=-1)
+            e_unit = e / (e_len.unsqueeze(-1) + eps)
+            e_unit_next = torch.roll(e_unit, shifts=-1, dims=0)
+            chain_adj_cos.append((e_unit * e_unit_next).sum(dim=-1))
+            if if_need_wei:
+                e_len_next = torch.roll(e_len, shifts=-1, dims=0)
+                e_w = e_len + e_len_next
+                chain_adj_wei.append(e_w / e_w.sum().clamp_min(eps))
+        return chain_adj_cos, chain_adj_wei, len(self._curve_tensors)
+
+    def _fused_curve_cos(self, verts, eps):
+        edges,nextids,lengths=self._curve_flat
+        e=verts[edges[:,0]]-verts[edges[:,1]]
+        unit=e/(e.norm(dim=-1).unsqueeze(-1)+eps)
+        c=(unit*unit[nextids]).sum(dim=-1)
+        # The reference's per-chain weighted reductions and addition order
+        # are unchanged.  Only disjoint chain feature evaluations are batched.
+        return list(c.split(lengths)),[],len(lengths)
+
+    def _probe_curve(self, verts, eps):
+        with torch.inference_mode(False),torch.enable_grad():
+            probe=verts.detach().clone().requires_grad_()
+            a,_,_=self._reference_curve_cos(probe,False,eps)
+            b,_,_=self._fused_curve_cos(probe,eps)
+            if not all(torch.equal(x,y) for x,y in zip(a,b)):
+                return False
+            gen=torch.Generator(device='cpu').manual_seed(73)
+            seed=tuple(torch.randn(x.shape,generator=gen,dtype=x.dtype) for x in a)
+            ga=torch.autograd.grad(tuple(a),probe,seed)[0]
+            gb=torch.autograd.grad(tuple(b),probe,seed)[0]
+            return torch.equal(ga,gb)
 
     def compute_curve_adj_cos(self, verts, if_need_wei: bool, eps: float = EPS):
         if self.curve_cycle_links is None:
             self.create_curve_links()
-        num_chains, c_chains = self.curve_cycle_links
-
-        device = verts.device
+        num_chains,c_chains=self.curve_cycle_links
+        device=verts.device
         if self._curve_tensor_device != device:
-            self._curve_tensors = [torch.as_tensor(ch, device=device, dtype=torch.long) for ch in c_chains]
-            self._curve_tensor_device = device
-        chain_adj_cos = []
-        chain_adj_wei = []
-        for ch in self._curve_tensors:
-
-            e = verts[ch[:, 0]] - verts[ch[:, 1]]  # [E,3]
-            e_len = e.norm(dim=-1)  # [E]
-            e_unit = e / (e_len.unsqueeze(-1) + eps)  # [E,3]
-
-            e_unit_next = torch.roll(e_unit, shifts=-1, dims=0)  # [E,3]
-            e_adj_cos = (e_unit * e_unit_next).sum(dim=-1)  # [E]
-            chain_adj_cos.append(e_adj_cos)
-
-            if if_need_wei:
-                e_len_next = torch.roll(e_len, shifts=-1, dims=0)  # [E]
-                e_w = e_len + e_len_next  # [E]
-                sum_w = e_w.sum().clamp_min(eps)
-                e_w = e_w / sum_w
-                chain_adj_wei.append(e_w)
-
-        return chain_adj_cos, chain_adj_wei, num_chains
+            self._curve_tensors=[torch.as_tensor(ch,device=device,dtype=torch.long) for ch in c_chains]
+            self._curve_tensor_device=device
+            self._curve_flat=None
+            self._curve_probe_passed=None
+        if (if_need_wei or num_chains<2 or device.type!='cpu' or verts.dtype!=torch.float32
+                or os.environ.get('RAVAFIT_CPU_CURVE')=='reference'):
+            return self._reference_curve_cos(verts,if_need_wei,eps)
+        if self._curve_probe_passed is None:
+            # Batching disjoint loops does not reorder index-add contributions
+            # to any shared vertex.  Ambiguous/nonmanifold chains use reference.
+            unique=[np.unique(ch) for ch in c_chains]
+            if sum(map(len,unique))!=len(np.unique(np.concatenate(unique))):
+                self._curve_probe_passed=False
+            else:
+                lengths=[len(ch) for ch in self._curve_tensors]
+                offsets=np.cumsum([0]+lengths[:-1])
+                nextids=torch.cat([torch.roll(torch.arange(n,device=device),shifts=-1)+int(start)
+                                   for n,start in zip(lengths,offsets)])
+                self._curve_flat=(torch.cat(self._curve_tensors),nextids,lengths)
+                try:
+                    self._curve_probe_passed=self._probe_curve(verts,eps)
+                except Exception:
+                    # A local probe failure never changes the fit contract.
+                    self._curve_probe_passed=False
+        if self._curve_probe_passed:
+            return self._fused_curve_cos(verts,eps)
+        return self._reference_curve_cos(verts,if_need_wei,eps)
 
     def compute_dihedral_angle(self, verts, if_need_weight:bool):
         face_n = compute_face_normals(verts, self.faces)
