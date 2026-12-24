@@ -15,11 +15,12 @@ from .ffxiv import run, _inputs
 from .native_bridge import restore_meshes
 from final_geometry_review import inspect_final_geometry
 from surface_distance import closest_surface, crossings
+from piercing_coverage import covered_components, triangle_keys
 
 BACKEND = "lobofit"
 
 
-def review_native_clearance(original, positions, serialized, inserted, metadata_rows, payloads):
+def review_native_clearance(original, positions, serialized, inserted, metadata_rows, payloads, *, suppress_covered=False):
     """Audit serialized anatomy and explicitly toggleable jewellery separately."""
     native_parts=[]
     optional_parts=[]
@@ -45,7 +46,31 @@ def review_native_clearance(original, positions, serialized, inserted, metadata_
             native_parts.append((item,tri))
     if not native_parts:
         raise ValueError("No actual native transplant triangles")
-    review=inspect_final_geometry(original,positions,np.vstack([tri for _,tri in native_parts]))
+    skin=np.vstack([tri for _,tri in native_parts])
+    review=inspect_final_geometry(original,positions,skin)
+    suppression=[]
+    if suppress_covered and optional_parts:
+        cloth=np.vstack([coords[original.data(name)["F"]] for name,coords in positions.items()])
+        remaining=[]
+        for item,_ in optional_parts:
+            data=serialized.data(item["name"])
+            selected,coverage=covered_components(data["V"],data["F"],skin,cloth)
+            tri=data["V"][data["F"]]
+            keep=np.ones(len(tri),dtype=bool)
+            if selected:
+                # The MDL graft restores full native streams/part attributes
+                # before suppressing these exact position-identified triangles.
+                keep[selected]=False
+                extras=serialized.js["nodes"][item["node"]].get("extras") or {}
+                suppression.append(dict(slot=item["slot"],native_mesh=item["target_xiv_mesh_index"],
+                    native_part=int(item["target_mesh"].rsplit(".",1)[1]),material=item["material"],
+                    attributes=sorted(k for k,v in extras.items() if v is True and k.startswith("atr_")),
+                    output_mesh=item["name"],triangle_keys=sorted(set(triangle_keys(tri[selected]))),
+                    suppressed_faces=selected,coverage=coverage))
+            a,b,c=tri.transpose(1,0,2)
+            keep&=np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10
+            if np.any(keep):remaining.append((item,tri[keep]))
+        optional_parts=remaining
     # Authored toggleable piercing contacts neither mould the cloth nor
     # masquerade as skin clipping; retain every witness in the report.
     optional_contacts=[]
@@ -56,7 +81,7 @@ def review_native_clearance(original, positions, serialized, inserted, metadata_
             if len(hit):
                 optional_contacts.append(dict(garment=name,body=item["name"],material=item["material"],
                     slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
-    return review,optional_contacts,native_parts
+    return review,optional_contacts,native_parts,suppression
 
 
 def convert(spec, export):
@@ -184,8 +209,11 @@ def convert(spec, export):
                 # Independently verify the actual serialized body, including any
                 # retained native adornment. No contact-only support can leak.
                 serialized=export.GLB(final)
-                export_review,optional_contacts,native_parts=review_native_clearance(
-                    original,positions,serialized,graft["inserted"],metadata_spec["slots"],payloads)
+                export_review,optional_contacts,native_parts,suppression=review_native_clearance(
+                    original,positions,serialized,graft["inserted"],metadata_spec["slots"],payloads,suppress_covered=True)
+                graft["piercing_suppression"]=suppression
+                if suppression:
+                    print(f"[LoBoFit] Covered native piercing faces slated for MDL suppression: {sum(len(r['suppressed_faces']) for r in suppression)}",file=sys.stderr,flush=True)
                 review["serialized_body"]=export_review
                 review["optional_piercing_contacts"]=optional_contacts
                 failed={name:row for name,row in export_review["meshes"].items() if row["body_crossing_faces"]}
