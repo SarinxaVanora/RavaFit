@@ -108,6 +108,7 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
         _, abk = can.verts_project_to_abk(pose)
         focus = abk_fit_focus(abk, fit_mode=layer.focus)
         topology = MeshTopology(len(v), f)
+        topology.to_tensor(device)
         lap = LaplacianOperator(v, int_numpy_to_tensor(f, device))
         model = GarmentDeformer(local, blend, *bones, w_scale=W_SCALE).to(device)
         adam = torch.optim.AdamW(model.parameters(), lr=lr, betas=(.9, .999),

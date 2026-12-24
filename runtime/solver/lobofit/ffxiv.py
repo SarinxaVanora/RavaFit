@@ -142,9 +142,10 @@ def _inputs(spec):
 def prepare(spec):
     source, src, dst = _inputs(spec)
     rows = spec['lobofit_layers']
+    guides, _ = assembly_options(spec, dst)
     layers, stitches, layout = [], [], []
     used = set()
-    for row in rows:
+    for index, row in enumerate(rows):
         verts, faces, parts, charts = [], [], [], []
         start = 0
         for name in row['meshes']:
@@ -162,8 +163,16 @@ def prepare(spec):
             start += len(v)
         if not verts:
             raise ValueError("Empty garment layer")
+        ratio = row.get('coarse_ratio', 1/9)
+        if not 0 < ratio <= 1:
+            raise ValueError('Coarse face ratio must be in (0, 1]')
+        # Shared assembly carries these layers at authored density. Their
+        # coarse proxy is never optimized or sampled, so do not run expensive
+        # UV collapse and intersection checks for an unused representation.
+        if guides is not None and index >= guides:
+            ratio = 1.0
         layer = build_layer(np.vstack(verts), np.vstack(faces), row['focus'],
-                            row.get('coarse_ratio', 1/9), corner_uv=np.vstack(charts))
+                            ratio, corner_uv=np.vstack(charts))
         layers.append(replace(layer, clearance=row.get("clearance", "reference")))
         stitches.append([Stitch(s['inner'], np.asarray(s['fine']), np.asarray(s['coarse']))
                          for s in row.get('stitches', [])])

@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
+import time
 import tempfile
 
 
@@ -20,7 +22,10 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--catalogue", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--save-output", type=Path, help="Optional fresh destination for regression comparison")
     args = parser.parse_args()
+    if args.save_output and args.save_output.exists():
+        raise FileExistsError(args.save_output)
     source = args.source.resolve(strict=True)
     catalogue = args.catalogue.resolve(strict=True)
     server = args.runtime.resolve(strict=True) / "solver/server.py"
@@ -44,8 +49,10 @@ def main():
                                         transplant_target_body=False, slots=rows)))
         req = json.dumps(dict(id=1, method="convert", payload=dict(spec=str(spec)))) + "\n"
         flags = ["-I"] if os.name == "nt" else []
+        started = time.perf_counter()
         result = subprocess.run([sys.executable, *flags, "-u", str(server)], input=req, text=True,
                                 stdout=subprocess.PIPE, stderr=None, check=True, timeout=5100)
+        elapsed = time.perf_counter() - started
         reply = json.loads(result.stdout.strip().splitlines()[-1])
         if not reply.get("ok") or reply.get("solver")!="lobofit" or reply.get("geometry_only") or not output.is_file():
             raise RuntimeError("Fresh Neolithe production conversion failed: " + str(reply))
@@ -55,7 +62,10 @@ def main():
             raise RuntimeError("Fresh Neolithe conversion missed authored garment meshes")
         if any(r["body_crossing_faces"] or r["inward_vertices"] for r in review.values()):
             raise RuntimeError("Fresh Neolithe clearance audit failed")
+        if args.save_output:
+            shutil.copyfile(output, args.save_output)
         print("LOBOFIT_NEOLITHE_FULL_RPC_OK", json.dumps({
+            "seconds": round(elapsed, 3),
             "meshes": len(review),
             "body_crossing_faces": sum(r["body_crossing_faces"] for r in review.values()),
             "inward_vertices": sum(r["inward_vertices"] for r in review.values()),

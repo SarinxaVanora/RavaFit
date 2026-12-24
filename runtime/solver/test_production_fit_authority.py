@@ -30,6 +30,13 @@ def test_selected_rbody_is_not_reshaped_by_embedded_outfit_body(monkeypatch):
     np.testing.assert_array_equal(cache["pairs"][0][0]["V"],canonical)
     assert materials=={"/outfit-body.mtrl"}
     assert reports[0]["embedded_source_authority"]["mode"]=="rbody_source_authority"
+    # Export-only lookup must preserve all native material authority while
+    # skipping the unused historical mapping, even with a warm full cache.
+    monkeypatch.setattr(p,"collect_body_pairs",lambda *args:pytest.fail("Export-only should not build a body mapping"))
+    _,lean,lean_materials,_,_,_,lean_reports=p._load_pairs(spec,["root"],object(),export_only=True)
+    assert lean["_ravafit_source_body_joints_absent_from_target"]==[]
+    assert "pairs" not in lean
+    assert lean_materials==materials and lean_reports==reports
 
 
 def test_body_visibility_cutout_does_not_become_fit_collision_surface():
@@ -180,3 +187,28 @@ def test_strict_final_audit_decides_after_intermediate_contact_repair():
     for bad in ({"enabled": False}, {"samples_per_face": 16}, {"meshes": []}, {"penetrating_samples": 1}):
         with pytest.raises(ValueError):
             p._validate_final_fit_clearance({**stats, "strict_final_authority": {"final_validation": {**final, **bad}}})
+
+
+def test_export_only_retains_target_guided_mapping_for_missing_body_joints(monkeypatch):
+    class Library:
+        def reference(self,body,*args,**kwargs):
+            source=body=='source'
+            return dict(payload_id=body,rig_projection_audit=dict(
+                weighted_body_joints=[dict(name='root')]+([dict(name='retired')] if source else []),
+                original_body_joint_names=['root','retired'] if source else ['root']))
+        def payload_meta(self,*args):return {'body_surface_materials':['/body.mtrl']}
+        def mesh_material_assignments(self,*args):return {0:{'material':'/body.mtrl'}}
+    monkeypatch.setattr(p,'_PAIR_CACHE',OrderedDict())
+    monkeypatch.setattr(p,'_pair_cache_key',lambda *args:('retirement-test',))
+    monkeypatch.setattr(p,'_race_retarget_context',lambda *args:None)
+    monkeypatch.setattr(p,'get_cached_rbody',lambda *args:Library())
+    monkeypatch.setattr(p,'_embedded_body_materials',lambda *args:set())
+    monkeypatch.setattr(p,'compare_body_rig_audits',lambda *args:{})
+    calls=[]
+    monkeypatch.setattr(p,'collect_body_pairs',lambda pairs: calls.append('mapping') or {'pairs':pairs})
+    monkeypatch.setattr(p,'_apply_strict_historical_uv_contract',lambda pairs,cache: calls.append('historical') or cache)
+    spec=dict(slots=[dict(slot='Chest',source=dict(rbody='fixture',body='source',variant='v'),
+                         target=dict(rbody='fixture',body='target',variant='v'))])
+    _,cache,*_=p._load_pairs(spec,['root'],export_only=True)
+    assert cache['_ravafit_source_body_joints_absent_from_target']==['retired']
+    assert calls==['mapping','historical']

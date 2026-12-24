@@ -124,19 +124,20 @@ def Inverse_Relative_Projection(proj_abk: torch.float32, joints: torch.float32, 
 
     :return: pnts : [n, 3]
     '''
-    n = proj_abk.shape[0]
-    ss = bones_s.unsqueeze(0).repeat(n, 1, 1)  # [n, k, 1]
+    # Bone frames are fixed across vertices. Broadcast instead of allocating
+    # the same frame N times at every optimizer iteration.
+    ss = bones_s.unsqueeze(0)  # [1, k, 1]
     p_abk = ss * proj_abk  # [n, k, 3]
     pa = p_abk[:, :, 0].unsqueeze(-1)  # [n, k, 1]
     pb = p_abk[:, :, 1].unsqueeze(-1)
     pk = p_abk[:, :, 2].unsqueeze(-1)
 
-    xx = bones_x.unsqueeze(0).repeat(n, 1, 1)  # [n, k, 3]
-    yy = bones_y.unsqueeze(0).repeat(n, 1, 1)
-    zz = bones_z.unsqueeze(0).repeat(n, 1, 1)
+    xx = bones_x.unsqueeze(0)  # [1, k, 3]
+    yy = bones_y.unsqueeze(0)
+    zz = bones_z.unsqueeze(0)
 
     vec_r = pa * xx + pb * yy + pk * zz  # [n, k, 3]
-    jj = joints.unsqueeze(0).repeat(n, 1, 1)  # [n, k, 3]
+    jj = joints.unsqueeze(0)  # [1, k, 3]
     b_pnts = jj + vec_r  # [n, k, 3]
     pnts = torch.matmul(bones_w.unsqueeze(-2), b_pnts)  # [n, 1, 3]
     pnts = pnts.squeeze(-2)  # [n, 3]

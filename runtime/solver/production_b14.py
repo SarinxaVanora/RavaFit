@@ -81,7 +81,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # B14 fits layers. RavaFit only discovers the layers, supplies the correct body correspondence, and preserves their authored relationships afterward.
-PRODUCTION_REVISION = "1.2.0-lobofit-native"
+PRODUCTION_REVISION = "1.2.1-lobofit-native"
 
 
 def _best_effort_trim_process_memory() -> dict[str, object]:
@@ -642,8 +642,8 @@ def _apply_strict_historical_uv_contract(pairs: list[tuple[dict[str,Any],dict[st
     return out
 
 
-def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None = None):
-    cache_key=_pair_cache_key(spec,names);cached=_PAIR_CACHE.get(cache_key)
+def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None = None, *, export_only: bool = False):
+    cache_key=_pair_cache_key(spec,names)+(export_only,);cached=_PAIR_CACHE.get(cache_key)
     if cached is not None:
         _PAIR_CACHE.move_to_end(cache_key);return cached
 
@@ -756,7 +756,6 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
             "target_rig_projection_audit":tgt_ref.get("rig_projection_audit"),
             "source_target_body_joint_comparison":compare_body_rig_audits(src_ref.get("rig_projection_audit"),tgt_ref.get("rig_projection_audit")),
         })
-    body_cache=collect_body_pairs(pairs)
     # Bone retirement must be justified by the *original* source and target MDLs.
     # A body does not own garment-only rigging: never remove a cloth/attachment
     # bone merely because it isn't referenced by the selected target body.
@@ -772,9 +771,18 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
         target_body_known.update(target_audit.get("original_body_joint_names",[]))
         target_body_used.update(row["name"] for row in target_audit.get("weighted_body_joints",[]))
     # A joint present in *any* selected target body region is not unavailable.
-    body_cache["_ravafit_source_body_joints_absent_from_target"]=sorted(source_body_used-target_body_known)
+    absent=sorted(source_body_used-target_body_known)
+    # LoBoFit owns the fit. Export needs the native material/rig evidence but
+    # uses the legacy correspondence cache only when joints must be retired.
+    # Do not compute an unused B14 body mapping in the common unchanged-rig case.
+    skip_correspondence=export_only and not absent
+    body_cache={} if skip_correspondence else collect_body_pairs(pairs)
+    body_cache["_ravafit_source_body_joints_absent_from_target"]=absent
     body_cache["_ravafit_target_body_weighted_joints"]=sorted(target_body_used)
-    if not vanilla_mode and retarget_context is None:
+    if skip_correspondence:
+        body_cache['_ravafit_strict_b14_contract']=False
+        body_cache['_ravafit_strict_b14_report']={'enabled':False,'reason':'native export requires no retired body joints'}
+    elif not vanilla_mode and retarget_context is None:
         body_cache=_apply_strict_historical_uv_contract(pairs,body_cache)
     else:
         body_cache['_ravafit_strict_b14_contract']=False

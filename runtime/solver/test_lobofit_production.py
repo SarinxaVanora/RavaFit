@@ -80,3 +80,48 @@ def test_single_layer_focus_fallback_uses_source_contact_coverage():
     assert choose_source_focus("torso",close,np.arange(3))=="all"
     assert choose_source_focus("torso",close,np.arange(18))=="torso"
     assert choose_source_focus("waist",np.zeros(100,dtype=bool),np.array([],dtype=int))=="waist"
+
+
+def test_optional_piercing_requires_catalogue_and_matching_authored_imc_control():
+    from lobofit.production_spec import optional_piercing_part
+    surface=['/body.mtrl']
+    groups=[dict(slots=['Chest'],race_codes=['0201'],group=dict(Type='Imc',Options=[
+        dict(Name='Chest dermals',AttributeMask=1),dict(Name='Optional piercings',AttributeMask=2),
+        dict(Name='Anatomy',AttributeMask=4)]))]
+    material='/body_piercings.mtrl'
+    args=(material,{'atr_tv_a':True},surface,groups,'Chest','0201')
+    assert optional_piercing_part(*args)
+    assert not optional_piercing_part(material,{'atr_tv_c':True},surface,groups,'Chest','0201')
+    assert not optional_piercing_part(material,{'atr_tv_a':True},[material],groups,'Chest','0201')
+    assert not optional_piercing_part(material,{'atr_tv_a':True},surface,groups,'Legs','0201')
+    assert not optional_piercing_part(material,{'atr_tv_a':True},surface,groups,'Chest','0401')
+    assert not optional_piercing_part(material,{},surface,groups,'Chest','0201')
+    assert not optional_piercing_part(material,{'atr_tv_a':True,'atr_nek':True},surface,groups,'Chest','0201')
+    assert not optional_piercing_part(material,{'atr_tv_a':True},surface,[],'Chest','0201')
+    assert not optional_piercing_part('/unknown_body_detail.mtrl',{'atr_tv_a':True},surface,groups,'Chest','0201')
+
+
+def test_native_jewellery_is_reported_but_anatomy_crossing_still_detected(monkeypatch):
+    from lobofit import production
+    f=np.array([[0,1,2]])
+    garment=np.array([[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]])
+    cut=np.array([[0.,0.,-1.],[0.,0.,1.],[.25,.25,0.]])
+    class Model:
+        js={'nodes':[{'extras':{}},{'extras':{'atr_tv_a':True}}]}
+        def data(self,name):
+            return dict(V={'skin':garment+[0,0,-2],'piercing':cut}[name],F=f)
+    groups=[dict(slots=['Chest'],group=dict(Type='Imc',Options=[dict(Name='Piercing',AttributeMask=1)]))]
+    monkeypatch.setattr(production,'target_option_groups',lambda _:groups)
+    model=Model()
+    src=Source(garment,f)
+    rows=[dict(slot='Chest',target_race_code='0201')]
+    payloads=[dict(slot='Chest',target_surface_materials=['skin.mtrl'])]
+    inserted=[dict(name='skin',material='skin.mtrl',slot='Chest',node=0),dict(name='piercing',material='body_piercing.mtrl',slot='Chest',node=1)]
+    review,warnings,native=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
+    assert review['meshes']['fabric']['body_crossing_faces']==0
+    assert warnings[0]['garment_faces']==[0] and warnings[0]['body']=='piercing'
+    assert len(native)==1
+    model.js={'nodes':[{'extras':{}},{'extras':{}}]}
+    review,warnings,native=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
+    assert review['meshes']['fabric']['body_crossing_faces']==1
+    assert not warnings and len(native)==2

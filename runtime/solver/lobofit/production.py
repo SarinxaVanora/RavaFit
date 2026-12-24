@@ -10,13 +10,53 @@ import shutil
 import sys
 import numpy as np
 
-from .production_spec import complete_slots, infer_layers, native_materials
+from .production_spec import complete_slots, infer_layers, native_materials, optional_piercing_part, target_option_groups
 from .ffxiv import run, _inputs
 from .native_bridge import restore_meshes
 from final_geometry_review import inspect_final_geometry
-from surface_distance import closest_surface
+from surface_distance import closest_surface, crossings
 
 BACKEND = "lobofit"
+
+
+def review_native_clearance(original, positions, serialized, inserted, metadata_rows, payloads):
+    """Audit serialized anatomy and explicitly toggleable jewellery separately."""
+    native_parts=[]
+    optional_parts=[]
+    rows={row["slot"]:row for row in metadata_rows}
+    surfaces={row["slot"]:row["target_surface_materials"] for row in payloads}
+    option_groups={}
+    for item in inserted:
+        data=serialized.data(item["name"])
+        tri=data["V"][data["F"]]
+        a,b,c=tri.transpose(1,0,2)
+        tri=tri[np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10]
+        if not len(tri):
+            continue
+        slot=item["slot"]
+        row=rows[slot]
+        # Only explicitly classified piercing materials can be optional.
+        if "pierc" in item["material"].casefold() and slot not in option_groups:
+            option_groups[slot]=target_option_groups(row)
+        extras=serialized.js["nodes"][item["node"]].get("extras")
+        if optional_piercing_part(item["material"],extras,surfaces[slot],option_groups.get(slot,[]),slot,row.get("target_race_code")):
+            optional_parts.append((item,tri))
+        else:
+            native_parts.append((item,tri))
+    if not native_parts:
+        raise ValueError("No actual native transplant triangles")
+    review=inspect_final_geometry(original,positions,np.vstack([tri for _,tri in native_parts]))
+    # Authored toggleable piercing contacts neither mould the cloth nor
+    # masquerade as skin clipping; retain every witness in the report.
+    optional_contacts=[]
+    for name,coords in positions.items():
+        garment_tri=coords[original.data(name)["F"]]
+        for item,tri in optional_parts:
+            hit=crossings(garment_tri,tri)
+            if len(hit):
+                optional_contacts.append(dict(garment=name,body=item["name"],material=item["material"],
+                    slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
+    return review,optional_contacts,native_parts
 
 
 def convert(spec, export):
@@ -50,7 +90,7 @@ def convert(spec, export):
             copy[side+"_race_code"] = row[side].get("payload_race_code",row.get(side+"_race_code"))
         metadata_spec["slots"].append(copy)
     try:
-        names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source)
+        names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source,export_only=True)
         cache=dict(cache)
         target_materials={slot:set(values) for slot,values in target_materials.items()}
         target_mesh_materials={slot:dict(values) for slot,values in target_mesh_materials.items()}
@@ -139,28 +179,47 @@ def convert(spec, export):
                 shutil.copyfile(garment,final)
                 graft={"enabled":False}
                 export._audit_garment_integrity(src_path,final,body_meshes,set(retirement))
+            warnings=[]
             if transplant:
                 # Independently verify the actual serialized body, including any
                 # retained native adornment. No contact-only support can leak.
                 serialized=export.GLB(final)
-                body_parts=[]
-                for item in graft["inserted"]:
-                    data=serialized.data(item["name"])
-                    tri=data["V"][data["F"]]
-                    a,b,c=tri.transpose(1,0,2)
-                    tri=tri[np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10]
-                    if len(tri):body_parts.append(tri)
-                if not body_parts:raise ValueError("No actual native transplant triangles")
-                export_review=inspect_final_geometry(original,positions,np.vstack(body_parts))
-                for name,row in export_review["meshes"].items():
-                    if row["body_crossing_faces"]:
-                        raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {name}")
+                export_review,optional_contacts,native_parts=review_native_clearance(
+                    original,positions,serialized,graft["inserted"],metadata_spec["slots"],payloads)
                 review["serialized_body"]=export_review
+                review["optional_piercing_contacts"]=optional_contacts
+                failed={name:row for name,row in export_review["meshes"].items() if row["body_crossing_faces"]}
+                if failed:
+                    # Do not publish a failed fit, but retain its exact geometry
+                    # and witnesses for diagnosis rather than losing a long solve.
+                    witnesses=[]
+                    for name,row in failed.items():
+                        garment_tri=positions[name][original.data(name)["F"]]
+                        for item,tri in native_parts:
+                            hit=crossings(garment_tri,tri)
+                            if len(hit):
+                                witnesses.append(dict(garment=name,body=item["name"],material=item["material"],
+                                    slot=item["slot"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
+                    preview=out.with_suffix(".failed-native.glb")
+                    report=out.with_suffix(".failed-native.ravafit.json")
+                    if preview.exists() or report.exists():
+                        raise FileExistsError("Native failure diagnostic already exists; choose a fresh conversion output")
+                    data=export._strict_json_safe(dict(ok=False,solver=BACKEND,preview=str(preview),review=review,witnesses=witnesses))
+                    (d/"failed-native.json").write_text(json.dumps(data,indent=2,allow_nan=False),encoding="utf-8")
+                    final.replace(preview)
+                    (d/"failed-native.json").replace(report)
+                    first, row = next(iter(failed.items()))
+                    raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {first}; diagnostic {report}")
+                if optional_contacts:
+                    count=sum(len(set(face for r in optional_contacts if r["garment"]==name for face in r["garment_faces"])) for name in positions)
+                    warning=f"Optional target-body piercings contact {count} garment faces. Skin clearance passed separately; check or disable the piercing options if visible."
+                    warnings.append(warning)
+                    print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
             checked=export.GLBEditor(final)
             export._validate_float_accessor_bounds(checked)
             skin_audit=export._validate_xiv_weighted_bone_budget(checked)
             result={"ok":True,"solver":BACKEND,"geometry_only":False,"source_glb":str(src_path),"output_glb":str(out),
-                    "target_body_glbs":{k:str(v) for k,v in targets.items()},"model_slot":model_slot,"fit_only":fit_only,
+                    "target_body_glbs":{k:str(v) for k,v in targets.items()},"model_slot":model_slot,"fit_only":fit_only,"warnings":warnings,
                     "accessory_container_slot":accessory_slot,"source_contains_body":source_contains_body,
                     "source_body_meshes":sorted(body_meshes),"transplant_target_body":transplant,"payloads":payloads,
                     "source_body_materials":sorted(source_materials),"source_body_materials_by_slot":{k:sorted(v) for k,v in source_by_slot.items()},

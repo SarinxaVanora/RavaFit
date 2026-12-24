@@ -4,6 +4,7 @@ These functions select support and groups; they never move garment vertices.
 Release requires the resulting specification to match independently verified fits.
 """
 from copy import deepcopy
+import json
 from pathlib import Path
 import re
 import numpy as np
@@ -115,6 +116,54 @@ def native_materials(row, assignments):
     if not kept:
         raise ValueError("Selected target contains no native body material")
     return kept,sorted(omitted)
+
+
+def optional_piercing_part(material, extras, surface_materials, option_groups, slot, race):
+    """Prove native jewellery is excluded from anatomy and has authored toggles.
+
+    Do not classify all non-support materials as cosmetic: an unfamiliar mesh
+    or an anatomical patch remains subject to the native body clearance gate.
+    """
+    normalise=lambda name:str(name).replace(chr(92),"/").strip().casefold()
+    material=normalise(material)
+    if "pierc" not in material or not surface_materials or material in {normalise(m) for m in surface_materials}:
+        return False
+    if not isinstance(extras,dict):
+        return False
+    attributes=[name for name,value in extras.items() if value is True and name.startswith("atr_")]
+    if not attributes or any(re.fullmatch(r"atr_tv_[a-j]",name) is None for name in attributes):
+        return False
+    mask=0
+    for name in attributes:
+        mask|=1 << (ord(name[-1])-ord("a"))
+    for row in option_groups:
+        slots=row.get("slots") or []
+        races=row.get("race_codes") or []
+        if (slots and slot not in slots) or (races and race not in races):
+            continue
+        group=row.get("group") or {}
+        if str(group.get("Type", "")).casefold()!="imc":
+            continue
+        controlled=0
+        for option in group.get("Options") or []:
+            label=str(option.get("Name", "")).casefold()
+            bit=option.get("AttributeMask")
+            if type(bit) is int and bit>0 and any(token in label for token in ("pierc", "dermal")):
+                controlled|=bit
+        if mask & ~controlled == 0:
+            return True
+    return False
+
+
+def target_option_groups(row):
+    selection=row["target"]
+    library=get_cached_rbody(selection["rbody"])
+    profile_id=(library.entry(selection["body"],row["slot"],selection["variant"]).get("target_option_profile_id")
+                or library.body(selection["body"]).get("target_option_profile_id"))
+    if not profile_id or "target_options.json" not in library.z.namelist():
+        return []
+    profiles=json.loads(library.z.read("target_options.json")).get("profiles",{})
+    return profiles.get(profile_id,{}).get("groups",[])
 
 
 def _points(surface, materials):

@@ -342,7 +342,7 @@ internal sealed class MainWindow : Window, IDisposable
         if (assets.Ready && !assets.Busy && !assets.UpdateAvailable && string.IsNullOrWhiteSpace(assets.LastError))
             return;
 
-        using (RavaFitUiChrome.BeginCard("##RavaFitAssetSetupCard", 170f * ImGuiHelpers.GlobalScale, allowScroll: false))
+        using (RavaFitUiChrome.BeginCard("##RavaFitAssetSetupCard", 195f * ImGuiHelpers.GlobalScale, allowScroll: false))
         {
             ImGui.TextUnformatted(assets.Stage);
             if (!string.IsNullOrWhiteSpace(assets.Detail))
@@ -354,11 +354,13 @@ internal sealed class MainWindow : Window, IDisposable
                 ImGui.ProgressBar((float)Math.Clamp(assets.Progress, 0d, 1d), new Vector2(-1f, 18f * ImGuiHelpers.GlobalScale));
             }
 
-            if (!string.IsNullOrWhiteSpace(assets.RuntimeVersion) || !string.IsNullOrWhiteSpace(assets.BodiesVersion))
+            if (!string.IsNullOrWhiteSpace(assets.RuntimeVersion) || !string.IsNullOrWhiteSpace(assets.BodiesVersion) || !string.IsNullOrWhiteSpace(assets.RemoteRuntimeVersion))
             {
                 ImGuiHelpers.ScaledDummy(5f);
-                if (!string.IsNullOrWhiteSpace(assets.RuntimeVersion)) RavaFitUiChrome.DrawMutedText($"Runtime: {assets.RuntimeVersion}");
-                if (!string.IsNullOrWhiteSpace(assets.BodiesVersion)) RavaFitUiChrome.DrawMutedText($"Bodies: {assets.BodiesVersion}");
+                if (!string.IsNullOrWhiteSpace(assets.RuntimeVersion)) RavaFitUiChrome.DrawMutedText($"Installed runtime: {assets.RuntimeVersion}");
+                if (!string.IsNullOrWhiteSpace(assets.BodiesVersion)) RavaFitUiChrome.DrawMutedText($"Installed bodies: {assets.BodiesVersion}");
+                if (!string.IsNullOrWhiteSpace(assets.RemoteRuntimeVersion) && assets.RemoteRuntimeVersion != assets.RuntimeVersion)
+                    RavaFitUiChrome.DrawMutedText($"Available runtime: {assets.RemoteRuntimeVersion}");
             }
 
             if (!assets.Busy)
@@ -3506,6 +3508,14 @@ internal sealed class MainWindow : Window, IDisposable
                 : $"  ·  {elapsed.Seconds:00}s elapsed";
         }
         RavaFitUiChrome.DrawMutedText(text);
+        if (progress.Stage == ConversionStage.Fitting && !string.IsNullOrWhiteSpace(_plugin.Solver.FitProgress))
+            RavaFitUiChrome.DrawMutedText(_plugin.Solver.FitProgress);
+        if (progress.Stage == ConversionStage.Complete && !string.IsNullOrWhiteSpace(_plugin.Conversion.LastWarning))
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, WarningColour);
+            ImGui.TextWrapped(_plugin.Conversion.LastWarning);
+            ImGui.PopStyleColor();
+        }
     }
 
     private static void DrawActivitySpinner()
