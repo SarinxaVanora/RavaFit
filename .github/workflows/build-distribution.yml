@@ -133,6 +133,11 @@ jobs:
           if (-not $health.ok -or -not $health.capabilities.convert -or $health.conversion_backend -ne "lobofit" -or $health.production_revision -ne $manifest.runtime.productionRevision) {
               throw "Installed runtime did not expose the expected LoBoFit backend."
           }
+          & $python -I -u ./scripts/LoBoFitRuntimeSmoke.py `
+            --runtime $installed `
+            --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody") `
+            --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb")
+          if ($LASTEXITCODE -ne 0) { throw "Installed runtime app-facing convert smoke failed." }
           # Run preparation again against the existing cache, including nested
           # LoBoFit modules and the license, independently of the cold build.
           ./scripts/Prepare-DevEnvironment.ps1

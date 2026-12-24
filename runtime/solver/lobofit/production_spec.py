@@ -43,7 +43,7 @@ def reference(row, side):
         surface_mode=row.get(side+"_support_surface", "body"))
 
 
-def backing_materials(surface):
+def backing_materials(surface, *, shell_only=False):
     """Discard only a redundant, consistently outward material shell.
 
     Both directions must agree on orientation. Disjoint or ambiguous parts stay.
@@ -80,7 +80,7 @@ def backing_materials(surface):
                 exclude.add(a)
             # Small separate material patches close to the backing are not
             # independent anatomical volumes (e.g. duplicated surface charts).
-            if areas[a] <= .1*areas[b] and coverage >= .75:
+            if not shell_only and areas[a] <= .1*areas[b] and coverage >= .75:
                 ids, ref = parts[a], parts[b]
                 d, near = trees[b].query(v[ids])
                 normal = n[ref[near]]
@@ -91,6 +91,30 @@ def backing_materials(surface):
     if not keep:
         raise ValueError("Ambiguous anatomical material support")
     return keep
+
+
+def native_materials(row, assignments):
+    """Native output follows the selected anatomical mode, not every raw MDL part.
+
+    Equipment e0000 meshes in a body payload are its smallclothes, not source-
+    authored garment geometry. Only an explicitly selected smallclothes support
+    mode may retain them. Other body adornments remain eligible for native graft.
+    """
+    surface=reference(row,"target")
+    all_materials={m["material"] for m in surface["mesh_records"]}
+    omitted=all_materials-set(backing_materials(surface,shell_only=True))
+    if row["target"].get("export_materials") is not None:
+        omitted=all_materials-set(row["target"]["export_materials"])
+    def smallclothes(name):
+        return re.search(r"(?:^|/)mt_c[0-9]{4}e0000_",name.casefold().replace(chr(92),"/")) is not None
+    if row.get("target_support_surface","body")=="body":
+        omitted.update(m["material"] for m in assignments.values() if smallclothes(m["material"]))
+    else:
+        omitted={m for m in omitted if not smallclothes(m)}
+    kept={i:m for i,m in assignments.items() if m["material"] not in omitted}
+    if not kept:
+        raise ValueError("Selected target contains no native body material")
+    return kept,sorted(omitted)
 
 
 def _points(surface, materials):
@@ -149,7 +173,9 @@ def complete_slots(spec):
         for row in rows:
             row[side+"_race_code"] = row.get(side+"_race_code",out.get(side+"_race_code"))
             r = reference(row,side)
-            row[side].setdefault("support_materials",backing_materials(r))
+            inferred=(sorted({m["material"] for m in r["mesh_records"]})
+                      if row.get(side+"_support_surface","body")=="smallclothes" else backing_materials(r))
+            row[side].setdefault("support_materials",inferred)
             refs[side][row["slot"]] = (r, row[side]["support_materials"])
     for slot in SLOTS:
         if slot in selected:

@@ -47,3 +47,26 @@ def test_material_selection_is_geometry_based_not_material_name():
     result=backing_materials(dict(V=v,N=np.tile([0,0,1.],(9,1)),F=np.array([[0,1,2],[3,4,5],[6,7,8]]),
                                   mesh_records=[dict(material=m,face_offset=i,face_count=1) for i,m in enumerate(["z","a","separate"])]))
     assert result==["separate","z"]
+
+def test_output_shell_filter_does_not_remove_small_body_adornments():
+    plane=np.array([[0,0,0],[1,0,0],[0,1,0]],float)
+    small=np.array([[.01,.01,0],[.02,.01,0],[.01,.02,0]],float)
+    v=np.vstack([plane,plane+[0,0,.001],small])
+    # The small coincident patch is contact-only redundant, but is not an
+    # outward shell and may still be an intentionally authored native detail.
+    surface=dict(V=v,N=np.tile([0,0,1.],(9,1)),F=np.array([[0,1,2],[3,4,5],[6,7,8]]),
+                 mesh_records=[dict(material=m,face_offset=i,face_count=1) for i,m in enumerate(["base","overlay","detail"])])
+    assert backing_materials(surface,shell_only=True)==["base","detail"]
+
+def test_native_export_respects_selected_anatomy_mode(monkeypatch):
+    from lobofit import production_spec
+    plane=np.array([[0,0,0],[1,0,0],[0,1,0]],float)
+    surface=dict(V=plane,N=np.tile([0,0,1.],(3,1)),F=np.array([[0,1,2]]),
+                 mesh_records=[dict(material="/mt_c0901b0001_b.mtrl",face_offset=0,face_count=1)])
+    monkeypatch.setattr(production_spec,"reference",lambda *args:surface)
+    assignments={0:{"material":"/mt_c0901b0001_b.mtrl"},1:{"material":"/mt_c0901e0000_top_e.mtrl"},2:{"material":"/mt_c0901b0001_piercing.mtrl"}}
+    keep,removed=production_spec.native_materials({"target":{}},assignments)
+    assert set(keep)=={0,2}
+    assert removed==["/mt_c0901e0000_top_e.mtrl"]
+    keep,removed=production_spec.native_materials({"target":{},"target_support_surface":"smallclothes"},assignments)
+    assert set(keep)=={0,1,2}

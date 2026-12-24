@@ -10,7 +10,7 @@ import shutil
 import sys
 import numpy as np
 
-from .production_spec import complete_slots, infer_layers
+from .production_spec import complete_slots, infer_layers, native_materials
 from .ffxiv import run, _inputs
 from .native_bridge import restore_meshes
 from final_geometry_review import inspect_final_geometry
@@ -52,6 +52,18 @@ def convert(spec, export):
     try:
         names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source)
         cache=dict(cache)
+        target_materials={slot:set(values) for slot,values in target_materials.items()}
+        target_mesh_materials={slot:dict(values) for slot,values in target_mesh_materials.items()}
+        # The same certified redundant anatomical shells must not be reintroduced
+        # by raw target MDL transplantation. Other package adornments and baked
+        # model-view geometry remain native and are not filtered as body support.
+        omitted_overlay={}
+        for row in metadata_spec["slots"]:
+            slot=row["slot"]
+            kept,excluded=native_materials(row,target_mesh_materials[slot])
+            target_mesh_materials[slot]=kept
+            target_materials[slot]={m["normalised_material"] for m in kept.values()}
+            if excluded:omitted_overlay[slot]=excluded
         source_contains_body=bool(spec.get("source_contains_body",bool(export._embedded_body_materials(source))))
         fit_only,transplant,accessory_slot=export._resolve_output_policy(spec,source_contains_body)
         body_meshes=set(export._find_body_meshes(source,source_materials)) if source_contains_body else set()
@@ -118,6 +130,23 @@ def convert(spec, export):
                 shutil.copyfile(garment,final)
                 graft={"enabled":False}
                 export._audit_garment_integrity(src_path,final,body_meshes,set(retirement))
+            if transplant:
+                # Independently verify the actual serialized body, including any
+                # retained native adornment. No contact-only support can leak.
+                serialized=export.GLB(final)
+                body_parts=[]
+                for item in graft["inserted"]:
+                    data=serialized.data(item["name"])
+                    tri=data["V"][data["F"]]
+                    a,b,c=tri.transpose(1,0,2)
+                    tri=tri[np.linalg.norm(np.cross(b-a,c-a),axis=1)>1e-10]
+                    if len(tri):body_parts.append(tri)
+                if not body_parts:raise ValueError("No actual native transplant triangles")
+                export_review=inspect_final_geometry(original,positions,np.vstack(body_parts))
+                for name,row in export_review["meshes"].items():
+                    if row["body_crossing_faces"]:
+                        raise ValueError(f"LoBoFit final native export has {row['body_crossing_faces']} body-crossing faces in {name}")
+                review["serialized_body"]=export_review
             checked=export.GLBEditor(final)
             export._validate_float_accessor_bounds(checked)
             skin_audit=export._validate_xiv_weighted_bone_budget(checked)
@@ -129,6 +158,7 @@ def convert(spec, export):
                     "target_body_materials_by_slot":{k:sorted(v) for k,v in target_materials.items()},
                     "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
                     "solve":{"backend":BACKEND,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
+                             "omitted_redundant_anatomical_shells":omitted_overlay,
                              "support_slots":fit_spec["slots"],"assembly":assembly,"target_guided_unavailable_body_bones":retirement},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
             result=export._strict_json_safe(result)
