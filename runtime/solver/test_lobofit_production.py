@@ -117,11 +117,11 @@ def test_native_jewellery_is_reported_but_anatomy_crossing_still_detected(monkey
     rows=[dict(slot='Chest',target_race_code='0201')]
     payloads=[dict(slot='Chest',target_surface_materials=['skin.mtrl'])]
     inserted=[dict(name='skin',material='skin.mtrl',slot='Chest',node=0),dict(name='piercing',material='body_piercing.mtrl',slot='Chest',node=1)]
-    review,warnings,native=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
+    review,warnings,native,suppression=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
     assert review['meshes']['fabric']['body_crossing_faces']==0
     assert warnings[0]['garment_faces']==[0] and warnings[0]['body']=='piercing'
     assert len(native)==1
     model.js={'nodes':[{'extras':{}},{'extras':{}}]}
-    review,warnings,native=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
+    review,warnings,native,suppression=production.review_native_clearance(src,{'fabric':garment},model,inserted,rows,payloads)
     assert review['meshes']['fabric']['body_crossing_faces']==1
     assert not warnings and len(native)==2

@@ -4,6 +4,9 @@ on:
     paths:
       - "runtime/solver/lobofit/**"
       - "runtime/solver/test_lobofit_reference.py"
+      - "runtime/solver/test_lobofit_production.py"
+      - "runtime/solver/piercing_coverage.py"
+      - "runtime/solver/test_piercing_coverage.py"
       - ".github/workflows/lobofit.yml"
 
 permissions:
@@ -33,4 +36,4 @@ jobs:
           MKL_NUM_THREADS: "1"
         run: |
           python -c "import open3d, torch"
-          python -m pytest -q test_lobofit_reference.py
+          python -m pytest -q test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py
