@@ -605,7 +605,7 @@ def _graft_native_body(payload):
 
 def _inspect_mdl_parts(payload):
     from customise_mod import inspect_mdl_parts
-    return inspect_mdl_parts(Path(payload["mdl"]).resolve())
+    return inspect_mdl_parts(Path(payload["mdl"]).resolve(), full_preview=bool(payload.get("full_preview", False)))
 
 
 def _hide_mdl_parts(payload):

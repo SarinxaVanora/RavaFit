@@ -1,209 +1,201 @@
-using System.Text;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Dalamud.Interface.Textures;
 using Dalamud.Plugin.Services;
 using RavaFit.Core.Models;
 using RavaFit.Core.Penumbra;
+using RavaFit.Core.Preview;
 
 namespace RavaFit.Services;
 
 internal sealed partial class ModelPreviewTextureService
 {
-    [GeneratedRegex(@"[a-z0-9_./\\-]{3,}?\.tex", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex TexturePathRegex();
+    [GeneratedRegex(@"(?:^|/)(v\d{4})(?:/|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex VersionRegex();
+
+    [GeneratedRegex(@"^mt_c(\d{4})([eabfh])(\d{4})_", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex MaterialRootRegex();
 
     private readonly IDataManager _dataManager;
-    private readonly ITextureProvider _textures;
     private readonly PenumbraService _penumbra;
     private readonly IPluginLog _log;
-    private readonly Dictionary<string, string?> _materialGamePaths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string?> _baseTexturePaths = new(StringComparer.OrdinalIgnoreCase);
 
     public ModelPreviewTextureService(IDataManager dataManager, ITextureProvider textures, PenumbraService penumbra, IPluginLog log)
     {
         _dataManager = dataManager;
-        _textures = textures;
         _penumbra = penumbra;
         _log = log;
     }
 
-    public ISharedImmediateTexture? GetBaseTexture(PenumbraV4Document? document, string? groupKey, string? optionKey, ModelRedirect model, string materialReference)
+    // Materials are immutable per inspected model; MainWindow owns the result
+    // and clears it on selection change. No stale global filename cache.
+    public void Clear() { }
+
+    public IReadOnlyDictionary<int, PreviewMaterial> LoadMaterials(PenumbraV4Document document,
+        string groupKey, string optionKey, ModelRedirect model, IReadOnlyList<CustomiseModelPart> parts,
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>>? active, CancellationToken token = default)
     {
+        var context = PreviewResourceContext.Create(document, groupKey, optionKey, active);
+        var byPart = new Dictionary<int, PreviewMaterial>();
+        var byName = new Dictionary<string, PreviewMaterial>(StringComparer.OrdinalIgnoreCase);
+        var textures = new Dictionary<string, PreviewTexture?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in parts)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!byName.TryGetValue(part.Material, out var material))
+            {
+                material = LoadMaterial(context, model.GamePath, part.Material, textures, token);
+                byName[part.Material] = material;
+            }
+            byPart[part.PartIndex] = material;
+        }
+        return byPart;
+    }
+
+    private PreviewMaterial LoadMaterial(PreviewResourceContext context, string modelGamePath, string materialReference,
+        Dictionary<string, PreviewTexture?> textures, CancellationToken token)
+    {
+        var maps = new Dictionary<PreviewSampler, PreviewTexture>();
+        var warnings = new List<string>();
+        PreviewMaterialFile? material = null;
         try
         {
-            var context = $"{document?.MetaPath}|{groupKey}|{optionKey}|{model.GamePath}";
-            var materialKey = $"{context}|{materialReference}";
-            if (!_materialGamePaths.TryGetValue(materialKey, out var materialPath))
+            var materialPath = ResolveMaterialPath(context, modelGamePath, materialReference);
+            var raw = materialPath is null ? null : ReadResource(context, materialPath);
+            if (raw is null) throw new FileNotFoundException("The selected material could not be resolved.");
+            material = PreviewMaterialFile.Parse(raw);
+            foreach (var (role, reference) in material.Samplers)
             {
-                materialPath = ResolveMaterialGamePath(document, groupKey, optionKey, model.GamePath, materialReference);
-                _materialGamePaths[materialKey] = materialPath;
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var path = ResolveTexturePath(context, materialPath!, reference);
+                    if (path is null) { warnings.Add($"Unresolved {role} texture"); continue; }
+                    var resolved = Resolve(context, path);
+                    // Some character materials bind a mask as a deliberate dummy
+                    // diffuse. Do not paint its packed mask channels as real color.
+                    if (role == PreviewSampler.Diffuse && material.Colors.Count > 0 &&
+                        IsAuxiliaryTexture(resolved.Physical ?? resolved.GamePath))
+                    {
+                        warnings.Add("Diffuse sampler points at an auxiliary map; using the material color table.");
+                        continue;
+                    }
+                    if (!textures.TryGetValue(path, out var texture))
+                    {
+                        var native = resolved.Physical is not null
+                            ? File.ReadAllBytes(resolved.Physical)
+                            : _dataManager.GetFile(resolved.GamePath)?.Data;
+                        texture = native is null ? null : PreviewTexDecoder.Decode(native);
+                        textures[path] = texture;
+                    }
+                    if (texture is not null) maps[role] = texture;
+                    else warnings.Add($"Missing {role} texture: {reference}");
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    warnings.Add($"Unreadable {role} texture: {reference}");
+                    _log.Debug(ex, "RavaFit preview texture {Texture} could not be decoded", reference);
+                }
             }
-            if (string.IsNullOrWhiteSpace(materialPath)) return null;
-
-            var textureKey = $"{context}|{materialPath}";
-            if (!_baseTexturePaths.TryGetValue(textureKey, out var texturePath))
-            {
-                var raw = ReadResourceBytes(document, groupKey, optionKey, materialPath);
-                texturePath = raw is null ? null : ResolveBaseTexturePath(materialPath, raw);
-                _baseTexturePaths[textureKey] = texturePath;
-            }
-            if (string.IsNullOrWhiteSpace(texturePath)) return null;
-
-            var mappedTexture = ResolveSelectedPhysical(document, groupKey, optionKey, texturePath);
-            return !string.IsNullOrWhiteSpace(mappedTexture) && File.Exists(mappedTexture)
-                ? _textures.GetFromFile(mappedTexture)
-                : _textures.GetFromGame(texturePath);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
-            _log.Debug(ex, "RavaFit preview could not resolve texture for {Material}", materialReference);
-            return null;
+            warnings.Add(ex.Message);
+            _log.Debug(ex, "RavaFit preview material {Material} could not be resolved", materialReference);
         }
+        var result = new PreviewMaterial(materialReference, material, maps,
+            warnings.Count > 0 ? string.Join("; ", warnings) : null);
+        if (!result.IsResolved && result.Warning is null)
+            result = result with { Warning = "Material has no supported diffuse or color-table texture." };
+        return result;
     }
 
-    public void Clear()
+    private static bool IsAuxiliaryTexture(string path)
     {
-        _materialGamePaths.Clear();
-        _baseTexturePaths.Clear();
+        var name = Path.GetFileNameWithoutExtension(path).ToLowerInvariant();
+        return name.EndsWith("_mask") || name.EndsWith("_m") || name.EndsWith("_mult") ||
+               name.EndsWith("_norm") || name.EndsWith("_n") || name.EndsWith("_normal") ||
+               name.EndsWith("_id") || name.EndsWith("_s") || name.EndsWith("_spec");
     }
 
-    private string? ResolveMaterialGamePath(PenumbraV4Document? document, string? groupKey, string? optionKey, string modelGamePath, string materialReference)
+    private string? ResolveMaterialPath(PreviewResourceContext context, string modelPath, string reference)
     {
-        var material = Normalize(materialReference);
-        if (!material.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase)) return null;
-        if (material.StartsWith("chara/", StringComparison.OrdinalIgnoreCase)) return material;
-
-        var file = Path.GetFileName(material.Replace('/', Path.DirectorySeparatorChar));
-        if (string.IsNullOrWhiteSpace(file)) return null;
-        if (document is not null)
-        {
-            var exact = FindGamePathByFileName(GetSelectedOptionNode(document, groupKey, optionKey), file, ".mtrl")
-                ?? FindGamePathByFileName(PenumbraV4Document.FindProperty(document.Root, "DefaultData"), file, ".mtrl")
-                ?? FindGamePathByFileName(document.Root, file, ".mtrl");
-            if (!string.IsNullOrWhiteSpace(exact)) return exact;
-        }
-
-        var model = Normalize(modelGamePath);
+        var normalized = PreviewResourceContext.Normalize(reference);
+        if (!normalized.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase)) return null;
+        if (normalized.StartsWith("chara/") || normalized.StartsWith("common/")) return normalized;
+        var name = Path.GetFileName(normalized);
+        var model = PreviewResourceContext.Normalize(modelPath);
         var marker = model.IndexOf("/model/", StringComparison.OrdinalIgnoreCase);
-        if (marker <= 0) return null;
-        var basePath = model[..marker];
-        var version = ExtractVersionFolder(material) ?? "v0001";
-        return $"{basePath}/material/{version}/{file}";
-    }
-
-    private string? ResolveBaseTexturePath(string materialGamePath, byte[] raw)
-    {
-        var ascii = Encoding.ASCII.GetString(raw);
-        var candidates = TexturePathRegex().Matches(ascii).Select(match => ResolveTextureCandidate(materialGamePath, match.Value))
-            .Where(path => !string.IsNullOrWhiteSpace(path)).Cast<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (candidates.Length == 0) return null;
-        return candidates.OrderBy(TexturePreference).ThenBy(path => path, StringComparer.OrdinalIgnoreCase).FirstOrDefault(path => ResourceExists(path))
-            ?? candidates.OrderBy(TexturePreference).First();
-    }
-
-    private string? ResolveTextureCandidate(string materialGamePath, string raw)
-    {
-        var value = Normalize(raw);
-        var chara = value.IndexOf("chara/", StringComparison.OrdinalIgnoreCase);
-        if (chara >= 0) return value[chara..];
-        if (value.StartsWith("common/", StringComparison.OrdinalIgnoreCase)) return value;
-
-        var file = Path.GetFileName(value.Replace('/', Path.DirectorySeparatorChar));
-        if (string.IsNullOrWhiteSpace(file)) return null;
-        var marker = materialGamePath.IndexOf("/material/", StringComparison.OrdinalIgnoreCase);
-        if (marker <= 0) return null;
-        var root = materialGamePath[..marker];
-        var version = ExtractVersionFolder(materialGamePath) ?? "v0001";
-        return $"{root}/texture/{version}/{file}";
-    }
-
-    private byte[]? ReadResourceBytes(PenumbraV4Document? document, string? groupKey, string? optionKey, string gamePath)
-    {
-        var selected = ResolveSelectedPhysical(document, groupKey, optionKey, gamePath);
-        if (!string.IsNullOrWhiteSpace(selected) && File.Exists(selected)) return File.ReadAllBytes(selected);
-        var resolved = _penumbra.ResolvePlayerPath(gamePath);
-        if (Path.IsPathRooted(resolved) && File.Exists(resolved)) return File.ReadAllBytes(resolved);
-        return _dataManager.GetFile(Normalize(resolved))?.Data ?? _dataManager.GetFile(gamePath)?.Data;
-    }
-
-    private string? ResolveSelectedPhysical(PenumbraV4Document? document, string? groupKey, string? optionKey, string gamePath)
-    {
-        if (document is null) return null;
-        var relative = FindMappedRelative(GetSelectedOptionNode(document, groupKey, optionKey), gamePath)
-            ?? FindMappedRelative(PenumbraV4Document.FindProperty(document.Root, "DefaultData"), gamePath);
-        if (string.IsNullOrWhiteSpace(relative)) return null;
-        return document.ResolvePhysicalPath(new ModelRedirect(gamePath, relative, false));
-    }
-
-    private static JsonNode? GetSelectedOptionNode(PenumbraV4Document document, string? groupKey, string? optionKey)
-    {
-        if (string.IsNullOrWhiteSpace(groupKey) || string.IsNullOrWhiteSpace(optionKey)) return null;
-        try
+        var root = marker > 0 ? model[..marker] : string.Empty;
+        // Native models can refer to another equipment/body material by filename.
+        var match = MaterialRootRegex().Match(name);
+        if (match.Success)
         {
-            var group = document.GetGroup(groupKey);
-            return document.GetOption(group, optionKey).Node;
-        }
-        catch { return null; }
-    }
-
-    private static string? FindMappedRelative(JsonNode? node, string gamePath)
-    {
-        if (node is not JsonObject obj) return null;
-        if (PenumbraV4Document.FindProperty(obj, "Files") is not JsonObject files) return null;
-        foreach (var pair in files)
-            if (string.Equals(Normalize(pair.Key), Normalize(gamePath), StringComparison.OrdinalIgnoreCase)
-                && pair.Value is JsonValue value && value.TryGetValue<string>(out var relative) && !string.IsNullOrWhiteSpace(relative))
-                return relative;
-        return null;
-    }
-
-    private bool ResourceExists(string gamePath)
-    {
-        var resolved = _penumbra.ResolvePlayerPath(gamePath);
-        return (Path.IsPathRooted(resolved) && File.Exists(resolved)) || _dataManager.FileExists(Normalize(resolved)) || _dataManager.FileExists(gamePath);
-    }
-
-    private static string? FindGamePathByFileName(JsonNode? node, string fileName, string extension)
-    {
-        if (node is JsonObject obj)
-        {
-            foreach (var pair in obj)
+            var race = match.Groups[1].Value;
+            var type = match.Groups[2].Value;
+            var objectId = match.Groups[3].Value;
+            root = type switch
             {
-                if (pair.Key.EndsWith(extension, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(Path.GetFileName(pair.Key.Replace('/', Path.DirectorySeparatorChar)), fileName, StringComparison.OrdinalIgnoreCase))
-                    return Normalize(pair.Key);
-                var nested = FindGamePathByFileName(pair.Value, fileName, extension);
-                if (!string.IsNullOrWhiteSpace(nested)) return nested;
-            }
+                "e" => $"chara/equipment/e{objectId}",
+                "a" => $"chara/accessory/a{objectId}",
+                "b" => $"chara/human/c{race}/obj/body/b{objectId}",
+                "f" => $"chara/human/c{race}/obj/face/f{objectId}",
+                "h" => $"chara/human/c{race}/obj/hair/h{objectId}",
+                _ => root,
+            };
         }
-        else if (node is JsonArray array)
+        var requestedVersion = VersionRegex().Match(normalized);
+        var mapped = context.FindMapped(name);
+        var related = mapped.Where(path => path.StartsWith(root + "/material/", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (related.Length > 0) mapped = related;
+        if (requestedVersion.Success)
+            mapped = mapped.Where(path => path.Contains("/" + requestedVersion.Groups[1].Value + "/", StringComparison.OrdinalIgnoreCase)).ToArray();
+        // Choose the only active material path, even if its version is not v0001.
+        if (mapped.Count == 1) return mapped[0];
+        if (mapped.Count > 1)
         {
-            foreach (var child in array)
-            {
-                var nested = FindGamePathByFileName(child, fileName, extension);
-                if (!string.IsNullOrWhiteSpace(nested)) return nested;
-            }
+            // Several IMC variants can redirect the exact same material file.
+            if (mapped.Select(path => context.Resolve(path).Physical).Where(path => path is not null)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1 &&
+                mapped.All(path => context.Resolve(path).Physical is not null)) return mapped[0];
+            return null; // actual material version ambiguous: don't show the wrong one
         }
-        return null;
+        return string.IsNullOrEmpty(root) ? null : $"{root}/material/{(requestedVersion.Success ? requestedVersion.Groups[1].Value : "v0001")}/{name}";
     }
 
-    private static int TexturePreference(string path)
+    private string? ResolveTexturePath(PreviewResourceContext context, string materialPath, string reference)
     {
-        var file = Path.GetFileName(path).ToLowerInvariant();
-        if (file.Contains("_base.tex") || file.Contains("_d.tex") || file.Contains("_c.tex")) return 0;
-        if (file.Contains("diff") || file.Contains("color") || file.Contains("colour")) return 1;
-        if (file.Contains("_n.tex") || file.Contains("normal")) return 8;
-        if (file.Contains("_s.tex") || file.Contains("spec")) return 7;
-        if (file.Contains("_m.tex") || file.Contains("mask")) return 6;
-        return 3;
+        var normalized = PreviewResourceContext.Normalize(reference);
+        if (normalized.StartsWith("chara/") || normalized.StartsWith("common/")) return normalized;
+        var name = Path.GetFileName(normalized);
+        var marker = materialPath.IndexOf("/material/", StringComparison.OrdinalIgnoreCase);
+        if (marker <= 0) return null;
+        var root = materialPath[..marker];
+        var mapped = context.FindMapped(name).Where(path => path.StartsWith(root + "/texture/", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (mapped.Length == 1) return mapped[0];
+        if (mapped.Length > 1) return null;
+        return $"{root}/texture/{name}";
     }
 
-    private static string? ExtractVersionFolder(string value)
+    private byte[]? ReadResource(PreviewResourceContext context, string gamePath)
     {
-        var match = Regex.Match(value, @"(?:^|/)(v\d{4})(?:/|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        return match.Success ? match.Groups[1].Value.ToLowerInvariant() : null;
+        var resource = Resolve(context, gamePath);
+        return resource.Physical is not null ? File.ReadAllBytes(resource.Physical) : _dataManager.GetFile(resource.GamePath)?.Data;
     }
 
-    private static string Normalize(string value) => value.Trim().Trim('\0').Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+    private (string GamePath, string? Physical) Resolve(PreviewResourceContext context, string gamePath)
+    {
+        var selected = context.Resolve(gamePath);
+        if (selected.Physical is not null)
+        {
+            if (!File.Exists(selected.Physical)) throw new FileNotFoundException("Selected mod resource missing.", gamePath);
+            return (selected.GamePath, selected.Physical);
+        }
+        // Don't accidentally display an inactive option of this very mod, even
+        // if its active collection currently overrides the same game path.
+        if (selected.Swapped || context.IsMentionedByMod(gamePath)) return (selected.GamePath, null);
+        var live = _penumbra.ResolvePlayerPath(selected.GamePath);
+        if (Path.IsPathRooted(live) && File.Exists(live)) return (selected.GamePath, live);
+        return (PreviewResourceContext.Normalize(live), null);
+    }
 }

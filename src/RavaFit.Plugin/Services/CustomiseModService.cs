@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
+using RavaFit.Core.Preview;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -12,9 +14,7 @@ namespace RavaFit.Services;
 
 internal sealed record CustomiseModelPart(int PartIndex, int MeshIndex, int SubmeshIndex, string Material, int VertexCount, int IndexCount, IReadOnlyList<string> Attributes, bool PiercingLike, bool AttributeCapable);
 
-internal sealed record CustomisePreviewTriangle(int PartIndex, Vector3 A, Vector3 B, Vector3 C, Vector3 Normal, Vector2 UvA, Vector2 UvB, Vector2 UvC);
-internal sealed record CustomisePreviewEdge(int PartIndex, Vector3 A, Vector3 B);
-internal sealed record CustomiseModelInspection(IReadOnlyList<CustomiseModelPart> Parts, IReadOnlyList<CustomisePreviewTriangle> Triangles, IReadOnlyList<CustomisePreviewEdge> Edges, Vector3 BoundsMin, Vector3 BoundsMax);
+internal sealed record CustomiseModelInspection(IReadOnlyList<CustomiseModelPart> Parts, IReadOnlyList<PreviewMesh> Meshes, Vector3 BoundsMin, Vector3 BoundsMax);
 
 internal sealed record PiercingAssignmentRequest(PenumbraModInfo Mod, string GroupKey, string OptionKey, ModelRedirect Model, BodyVariantInfo PiercingBody);
 internal sealed record VisibilityToggleDefinition(string ToggleName, IReadOnlyList<int> PartIndices);
@@ -61,7 +61,7 @@ internal sealed class CustomiseModService
         var liveModel = document.GetModelRedirects(groupKey, optionKey).FirstOrDefault(candidate => string.Equals(candidate.GamePath, model.GamePath, StringComparison.OrdinalIgnoreCase)) ?? model;
         var physical = document.ResolvePhysicalPath(liveModel);
         if (!File.Exists(physical)) throw new FileNotFoundException("The selected model does not exist.", physical);
-        using var reply = await _solver.CallAsync("inspect_mdl_parts", new { mdl = physical }, cancellationToken).ConfigureAwait(false);
+        using var reply = await _solver.CallAsync("inspect_mdl_parts", new { mdl = physical, full_preview = true }, cancellationToken).ConfigureAwait(false);
         var output = new List<CustomiseModelPart>();
         if (reply.RootElement.TryGetProperty("parts", out var parts) && parts.ValueKind == JsonValueKind.Array)
         {
@@ -80,41 +80,40 @@ internal sealed class CustomiseModService
                     !part.TryGetProperty("attribute_capable", out var attributeCapable) || attributeCapable.ValueKind is JsonValueKind.True));
             }
         }
-        var triangles = new List<CustomisePreviewTriangle>();
-        var edges = new List<CustomisePreviewEdge>();
+        var meshes = new List<PreviewMesh>();
         var boundsMin = Vector3.Zero;
         var boundsMax = Vector3.One;
         if (reply.RootElement.TryGetProperty("preview", out var preview) && preview.ValueKind == JsonValueKind.Object)
         {
             boundsMin = ReadVector3(preview, "bounds_min", Vector3.Zero);
             boundsMax = ReadVector3(preview, "bounds_max", Vector3.One);
-            if (preview.TryGetProperty("triangles", out var triangleArray) && triangleArray.ValueKind == JsonValueKind.Array)
+            if (preview.TryGetProperty("meshes", out var array) && array.ValueKind == JsonValueKind.Array)
             {
-                foreach (var triangle in triangleArray.EnumerateArray())
+                foreach (var mesh in array.EnumerateArray())
                 {
-                    if (!triangle.TryGetProperty("p", out var points) || points.ValueKind != JsonValueKind.Array) continue;
-                    var values = points.EnumerateArray().Select(value => value.GetSingle()).ToArray();
-                    if (values.Length != 9) continue;
-                    var normal = ReadVector3(triangle, "n", Vector3.UnitZ);
-                    var uvs = triangle.TryGetProperty("uv", out var uvNode) && uvNode.ValueKind == JsonValueKind.Array ? uvNode.EnumerateArray().Select(value => value.GetSingle()).ToArray() : [];
-                    var uvA = uvs.Length >= 6 ? new Vector2(uvs[0], uvs[1]) : Vector2.Zero;
-                    var uvB = uvs.Length >= 6 ? new Vector2(uvs[2], uvs[3]) : Vector2.Zero;
-                    var uvC = uvs.Length >= 6 ? new Vector2(uvs[4], uvs[5]) : Vector2.Zero;
-                    triangles.Add(new CustomisePreviewTriangle(triangle.GetProperty("part_index").GetInt32(), new Vector3(values[0], values[1], values[2]), new Vector3(values[3], values[4], values[5]), new Vector3(values[6], values[7], values[8]), normal, uvA, uvB, uvC));
-                }
-            }
-            if (preview.TryGetProperty("edges", out var edgeArray) && edgeArray.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var edge in edgeArray.EnumerateArray())
-                {
-                    if (!edge.TryGetProperty("p", out var points) || points.ValueKind != JsonValueKind.Array) continue;
-                    var values = points.EnumerateArray().Select(value => value.GetSingle()).ToArray();
-                    if (values.Length != 6) continue;
-                    edges.Add(new CustomisePreviewEdge(edge.GetProperty("part_index").GetInt32(), new Vector3(values[0], values[1], values[2]), new Vector3(values[3], values[4], values[5])));
+                    var positions = ReadPreviewArray<Vector3>(mesh, "positions");
+                    var normals = ReadPreviewArray<Vector3>(mesh, "normals");
+                    var uv = ReadPreviewArray<Vector2>(mesh, "uv0");
+                    var indices = ReadPreviewArray<int>(mesh, "indices");
+                    if (positions.Length != mesh.GetProperty("vertex_count").GetInt32() ||
+                        indices.Length != checked(mesh.GetProperty("triangle_count").GetInt32() * 3) ||
+                        normals.Length != positions.Length || uv.Length != positions.Length ||
+                        indices.Any(index => (uint)index >= positions.Length))
+                        throw new InvalidDataException("Solver returned inconsistent full preview geometry.");
+                    meshes.Add(new(mesh.GetProperty("part_index").GetInt32(), positions, normals, uv, indices,
+                        mesh.GetProperty("has_normal").GetBoolean(), mesh.GetProperty("has_uv0").GetBoolean()));
                 }
             }
         }
-        return new CustomiseModelInspection(output, triangles, edges, boundsMin, boundsMax);
+        return new CustomiseModelInspection(output, meshes, boundsMin, boundsMax);
+    }
+
+    private static T[] ReadPreviewArray<T>(JsonElement obj, string property) where T : unmanaged
+    {
+        var bytes = obj.GetProperty(property).GetBytesFromBase64();
+        if (bytes.Length % Marshal.SizeOf<T>() != 0)
+            throw new InvalidDataException("Invalid packed preview vertex data.");
+        return MemoryMarshal.Cast<byte, T>(bytes.AsSpan()).ToArray();
     }
 
     public async Task AssignPiercingsAsync(PiercingAssignmentRequest request, CancellationToken cancellationToken = default)
