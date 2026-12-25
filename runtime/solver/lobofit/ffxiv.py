@@ -207,7 +207,7 @@ def prepare(spec):
     return src, dst, layers, stitches, layout
 
 
-def run(spec, report=None):
+def run(spec, report=None, optimizer=None):
     """Only geometry is exported. No game file can be replaced with a diagnostic."""
     path = Path(spec['output_geometry']).resolve()
     if path.suffix != '.npz' or path.exists():
@@ -225,7 +225,7 @@ def run(spec, report=None):
     projection_before=projection_stats()
     results = fit_layers(layers[:guides], getattr(src, 'guide_body', src), getattr(dst, 'guide_body', dst),
                          stitches=stitches[:guides], steps=steps,
-                         device=spec.get('device', 'cpu'), report=report, collision_updates=updates, adaptive_optimizer=adaptive_optimizer)
+                         device=spec.get('device', 'cpu'), report=report, collision_updates=updates, adaptive_optimizer=adaptive_optimizer, optimizer=optimizer)
     projection={key:value-projection_before[key] for key,value in projection_stats().items()}
     arrays = {'bones': np.array(KeyBonesNames), 'steps': np.array(steps)}
     for side, body in (('source', src), ('target', dst)):

@@ -207,3 +207,33 @@ def test_covered_known_body_hair_is_not_skin_but_only_if_excluded_from_fitting_s
     rows[0]['target']['support_materials'].append(material)
     review,_,_,plan=production.review_native_clearance(original,{'fabric':cloth},Model(),inserted,rows,payloads,suppress_covered=True)
     assert review['meshes']['fabric']['body_crossing_faces']==1 and not plan
+
+
+def test_guarded_reduced_path_fallback_uses_untouched_input(monkeypatch):
+    from lobofit import production
+    spec=dict(source_glb='untouched.glb',output_glb='result.glb',source_race_code='0201',target_race_code='0201')
+    calls=[]
+    def candidate(specification,export,*,adaptive_optimizer,retry_reason=None,fast_optimizer=False):
+        assert specification is spec
+        calls.append((adaptive_optimizer,fast_optimizer,retry_reason))
+        if fast_optimizer:raise production.FastQualityFallback('new contact')
+        return {'ok':True}
+    monkeypatch.setattr(production,'_convert',candidate)
+    assert production.convert(spec,object())=={'ok':True}
+    assert calls==[(False,True,None),(False,False,'new contact')]
+    calls.clear()
+    spec['target_race_code']='1801'
+    assert production.convert(spec,object())=={'ok':True}
+    assert calls==[(True,False,None)]
+
+
+def test_guarded_quality_gate_rejects_new_anatomy_and_self_contacts():
+    from lobofit.quality_gate import reference_reason
+    row=dict(body_crossing_faces=0,inward_vertices=0,source_self_crossing_faces=4,output_self_crossing_faces=4)
+    review=dict(meshes={'cloth':row},layer_crossings=[])
+    assert reference_reason(review) is None
+    row['output_self_crossing_faces']=5
+    assert reference_reason(review)
+    row['output_self_crossing_faces']=4
+    row['body_crossing_faces']=1
+    assert reference_reason(review)

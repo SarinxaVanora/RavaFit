@@ -5,14 +5,15 @@ bounds the corners of all its triangles. Distances are in model units.
 """
 from __future__ import annotations
 from functools import lru_cache
+from collections import OrderedDict
+from threading import RLock
 
 import numpy as np
 from numba import njit
 from scipy.spatial import cKDTree
 
 
-@lru_cache(maxsize=6)
-def _index(packed):
+def _build_index(packed):
     # Value keys let an edited surface invalidate its own index. Never hold
     # solver arrays alive, or assume that a worker won't recycle a buffer.
     triangles = np.frombuffer(packed, dtype=np.float64).reshape(-1, 3, 3)
@@ -45,6 +46,119 @@ def _index(packed):
         raise ValueError("Surface contains no usable triangles.")
     normals /= np.where(length > 0, length, 1)[:, None]
     return triangles, normals, nodes, bounds, tree.indices, depth + 1
+
+
+_index_entries=OrderedDict()
+_index_lock=RLock()
+_index_bytes=0
+def _index(packed):
+    global _index_bytes
+    with _index_lock:
+        if packed in _index_entries:
+            _index_entries.move_to_end(packed)
+            return _index_entries[packed][0]
+    value=_build_index(packed)
+    size=sum(x.nbytes for x in value[:-1])
+    if size>48*1024*1024:return value
+    with _index_lock:
+        if packed in _index_entries:return _index_entries[packed][0]
+        while _index_entries and (len(_index_entries)>=64 or _index_bytes+size>48*1024*1024):
+            _,(_,n)=_index_entries.popitem(last=False);_index_bytes-=n
+        _index_entries[packed]=(value,size);_index_bytes+=size
+    return value
+def _clear_index():
+    global _index_bytes
+    with _index_lock:
+        _index_entries.clear();_index_bytes=0
+_index.cache_clear=_clear_index
+_index.__wrapped__=_build_index
+
+
+# Only face-set and nearest queries can use a refitted topology. Pair
+# enumeration retains the original centroid-tree order, including first=True.
+# A triangle's position is never assumed to be near its old position: every
+# leaf and internal bound is reconstructed from the new, complete triangles.
+@njit(cache=True)
+def _refit_bounds(triangles, nodes, indices):
+    bounds = np.empty((len(nodes), 2, 3), dtype=np.float64)
+    for i in range(len(nodes) - 1, -1, -1):
+        left, right, start, stop = nodes[i]
+        if left >= 0:
+            for axis in range(3):
+                bounds[i, 0, axis] = min(bounds[left, 0, axis], bounds[right, 0, axis])
+                bounds[i, 1, axis] = max(bounds[left, 1, axis], bounds[right, 1, axis])
+        else:
+            for axis in range(3):
+                lo, hi = np.inf, -np.inf
+                for k in range(start, stop):
+                    for corner in range(3):
+                        value = triangles[indices[k], corner, axis]
+                        lo, hi = min(lo, value), max(hi, value)
+                bounds[i, 0, axis], bounds[i, 1, axis] = lo, hi
+    return bounds
+
+
+_refit_lock = RLock()
+_refit_templates = OrderedDict()
+_refit_values = OrderedDict()
+_REFIT_TEMPLATE_BYTES = 8 * 1024 * 1024
+_REFIT_VALUE_BYTES = 32 * 1024 * 1024
+
+
+def _bounded_put(cache, key, value, size, max_bytes, max_entries):
+    cache[key] = (value, size)
+    cache.move_to_end(key)
+    while len(cache) > max_entries or sum(row[1] for row in cache.values()) > max_bytes:
+        cache.popitem(last=False)
+
+
+def _leaf_area(nodes, bounds):
+    extent = bounds[nodes[:, 0] < 0, 1] - bounds[nodes[:, 0] < 0, 0]
+    return float(np.sum(extent[:, 0] * extent[:, 1] + extent[:, 1] * extent[:, 2]
+                        + extent[:, 0] * extent[:, 2]))
+
+
+def _build_refitted(packed):
+    triangles = np.frombuffer(packed, dtype=np.float64).reshape(-1, 3, 3)
+    key = len(triangles)
+    with _refit_lock:
+        row = _refit_templates.get(key)
+        if row is not None:
+            _refit_templates.move_to_end(key)
+    if row is not None:
+        nodes, indices, depth, proxy = row[0]
+        bounds = _refit_bounds(triangles, nodes, indices)
+        # A poor partition is still geometrically valid, but rebuilding a
+        # substantially less compact tree avoids adversarial traversal cost.
+        if _leaf_area(nodes, bounds) <= 2.0 * max(proxy, 1e-12):
+            normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+            length = np.linalg.norm(normals, axis=1)
+            if not length.any():
+                raise ValueError("Surface contains no usable triangles.")
+            normals /= np.where(length > 0, length, 1)[:, None]
+            return triangles, normals, nodes, bounds, indices, depth
+    result = _index(packed)
+    _, _, nodes, bounds, indices, depth = result
+    template = (nodes, indices, depth, _leaf_area(nodes, bounds))
+    with _refit_lock:
+        _bounded_put(_refit_templates, key, template, nodes.nbytes + indices.nbytes,
+                     _REFIT_TEMPLATE_BYTES, 8)
+    return result
+
+
+def _refit_index(packed):
+    # Unlike an unbounded per-pose cache, this has a fixed byte budget even
+    # for modded meshes with hundreds of thousands of triangles.
+    with _refit_lock:
+        row = _refit_values.get(packed)
+        if row is not None:
+            _refit_values.move_to_end(packed)
+            return row[0]
+    result = _build_refitted(packed)
+    size = sum(value.nbytes for value in result[:-1])
+    with _refit_lock:
+        _bounded_put(_refit_values, packed, result, size, _REFIT_VALUE_BYTES, 6)
+    return result
 
 
 @njit(inline="always")
@@ -131,7 +245,7 @@ def closest_surface(points, triangles):
         raise ValueError("Expected Nx3 points and a nonempty Mx3x3 surface.")
     if not np.all(np.isfinite(points)) or not np.all(np.isfinite(triangles)):
         raise ValueError("Non-finite surface query.")
-    index = _index(triangles.tobytes())
+    index = _refit_index(triangles.tobytes())
     cp, faces = _query(points, *index)
     if (faces < 0).any():
         raise ValueError("Could not find a finite surface witness.")
@@ -159,7 +273,7 @@ def _cuts(a, b, n):
 
 
 @njit(cache=True)
-def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
+def _intersections_reference(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
     result = []
     stack = np.empty(depth, dtype=np.int64)
     for i in range(len(a)):
@@ -187,12 +301,44 @@ def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, fi
     return result
 
 
+@njit(cache=True)
+def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
+    result = []
+    stack = np.empty(depth, dtype=np.int64)
+    bmin = np.empty((len(b),3),dtype=np.float64)
+    bmax = np.empty((len(b),3),dtype=np.float64)
+    for j in range(len(b)):
+        for k in range(3):
+            bmin[j,k]=min(b[j,0,k],b[j,1,k],b[j,2,k])-1e-9
+            bmax[j,k]=max(b[j,0,k],b[j,1,k],b[j,2,k])+1e-9
+    for i in range(len(a)):
+        lx=min(a[i,0,0],a[i,1,0],a[i,2,0]);hx=max(a[i,0,0],a[i,1,0],a[i,2,0])
+        ly=min(a[i,0,1],a[i,1,1],a[i,2,1]);hy=max(a[i,0,1],a[i,1,1],a[i,2,1])
+        lz=min(a[i,0,2],a[i,1,2],a[i,2,2]);hz=max(a[i,0,2],a[i,1,2],a[i,2,2])
+        stack[0]=0;count=1
+        while count:
+            count-=1;node=stack[count]
+            if lx>bounds[node,1,0] or ly>bounds[node,1,1] or lz>bounds[node,1,2] or hx<bounds[node,0,0] or hy<bounds[node,0,1] or hz<bounds[node,0,2]:continue
+            left,right,start,stop=nodes[node]
+            if left>=0:
+                stack[count]=left;stack[count+1]=right;count+=2;continue
+            for k in range(start,stop):
+                j=indices[k]
+                if lx>bmax[j,0] or ly>bmax[j,1] or lz>bmax[j,2] or hx<bmin[j,0] or hy<bmin[j,1] or hz<bmin[j,2]:continue
+                if _cuts(a[i],b[j],normals_b[j]) or _cuts(b[j],a[i],normals_a[i]):
+                    result.append((i,j))
+                    if first:return result
+    return result
+
 def crossings(a, b, *, first=False):
     """Return face pairs with transverse intersections, ignoring mere touches."""
     a, b = (np.asarray(t, dtype=np.float64) for t in (a, b))
     if not len(a) or not len(b) or (a.max((0, 1)) < b.min((0, 1))).any() or (b.max((0, 1)) < a.min((0, 1))).any():
         return np.empty((0, 2), dtype=np.int64)
-    na = _index(a.tobytes())[1]
+    na=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0])
+    length=np.linalg.norm(na,axis=1)
+    if not length.any():raise ValueError("Surface contains no usable triangles.")
+    na/=np.where(length>0,length,1)[:,None]
     pairs = _intersections(a, na, *_index(b.tobytes()), first)
     return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 
@@ -239,4 +385,4 @@ def crossed_faces(a,b):
     # The original point-on-triangle predicate tolerates distances below
     # 1e-10. A conservative margin keeps near-edge numeric witnesses
     # eligible while still rejecting truly separated leaf triangles.
-    return _crossed_faces(a,normals,*_index(b.tobytes()),b.min(1)-1e-9,b.max(1)+1e-9)
+    return _crossed_faces(a,normals,*_refit_index(b.tobytes()),b.min(1)-1e-9,b.max(1)+1e-9)
