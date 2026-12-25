@@ -349,15 +349,65 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     checks={}
                     corrected=audit_motion(original,positions,skinning,source,motion_target,motion_src,motion_tgt,capacity,checks)
                     motion_report={"sampled_pose_crossings":checks,"adjusted_meshes":sorted(corrected)}
-                    if corrected:
-                        for name,val in corrected.items():
-                            skinning[name]["weights"]=val["weights"]
-                            skinning[name]["stage"].update(exact_source_weight_preserve=False,motion_pose_clearance=val["pose_audit"])
+                    for name,val in corrected.items():
+                        skinning[name]["weights"]=val["weights"]
+                        skinning[name]["stage"].update(exact_source_weight_preserve=False,motion_pose_clearance=val["pose_audit"])
+                    changed_names=set(corrected)
+                    # Clear residual unintended pose intersections with a
+                    # tiny, local source-relative allowance, not a bulk
+                    # rescale or source-agnostic weight transfer.
+                    from .motion_clearance import refine as refine_motion
+                    from .batch_seams import _check, _no_new_layer_contacts
+                    external=[export.GLB(Path(p)) for p in spec.get("_motion_batch_sources",[]) if Path(p).is_file()]
+                    refined,motion_refinement_report=refine_motion(original,positions,skinning,motion_target,motion_src,motion_tgt,capacity,external)
+                    if refined:
+                        adjusted={n:r["positions"] for n,r in refined.items()
+                                  if not np.array_equal(r["positions"],positions[n].astype(np.float32))}
+                        all_data={n:original.data(n) for n in positions}
+                        geometry_safe=all(_check(positions[n],v,all_data[n]["F"],body) for n,v in adjusted.items())
+                        if foot_pose is not None:
+                            geometry_safe=geometry_safe and all(_check(positions[n],v,all_data[n]["F"],posed_native_triangles) for n,v in adjusted.items())
+                        # The motion refinement already verifies assembly contacts
+                        # against the untouched source and prior fitted garment.
+                        if geometry_safe:
+                            positions.update(adjusted)
+                            for name,val in refined.items():
+                                if not np.array_equal(skinning[name]["weights"],val["weights"]):
+                                    skinning[name]["weights"]=val["weights"]
+                                    skinning[name]["stage"].update(exact_source_weight_preserve=False,motion_attachment=motion_refinement_report[name])
+                                    corrected[name]=val
+                                if name in adjusted:skinning[name]["stage"]["motion_geometry_clearance"]=motion_refinement_report[name]
+                            changed_names.update(refined)
+                            motion_report["source_relative_pose_refinement"]=motion_refinement_report
+                            motion_report["adjusted_meshes"]=sorted(corrected)
+                            if adjusted:
+                                revised=inspect_final_geometry(original,positions,body)
+                                for name,coords in positions.items():
+                                    ids=np.unique(original.data(name)["F"])
+                                    _,_,signed,target_gap,_=closest_surface(coords[ids],body)
+                                    source_gap=closest_surface(original.data(name)["V"][ids],src_body.vertices[src_body.faces])[3]
+                                    contact=source_gap<.02;row=revised["meshes"][name]
+                                    row["source_contact_vertices"]=int(np.count_nonzero(contact))
+                                    row["inward_vertices"]=int(np.count_nonzero(signed < -1e-5))
+                                    if np.any(contact):
+                                        error=np.abs(target_gap[contact]-source_gap[contact])*1000
+                                        row["source_contact_gap_error_mm"]={"median":float(np.median(error)),"p95":float(np.percentile(error,95)),"max":float(np.max(error))}
+                                    audit_fit_clearance(name,row,retry_reference=False)
+                                review=revised
+                                if foot_pose is not None:
+                                    revised_native=inspect_final_geometry(original,positions,posed_native_triangles)
+                                    for name,coords in positions.items():
+                                        ids=np.unique(original.data(name)["F"])
+                                        revised_native["meshes"][name]["inward_vertices"]=int(np.count_nonzero(closest_surface(coords[ids],posed_native_triangles)[2]<-1e-5))
+                                    foot_evidence["native_clearance"]=revised_native
+                                print(f"[LoBoFit] Source-relative posed clearance refined {len(adjusted)} garment mesh(es).",file=sys.stderr,flush=True)
+                    if changed_names:
                         corrected_path=d/"motion-checked.glb"
-                        changed={n:positions[n] for n in corrected}
-                        export._patch_positions_and_detach_body(final,corrected_path,changed,{n:skinning[n] for n in corrected},set())
-                        # No geometry, UV, topology, material or unrelated
-                        # weights may change during the motion-only pass.
+                        changed={n:positions[n] for n in changed_names}
+                        patched=export._patch_positions_and_detach_body(final,corrected_path,changed,{n:skinning[n] for n in changed_names},set())
+                        for name in changed_names:
+                            detach["retargeted_skinning"][name]=patched["retargeted_skinning"][name]
+                        # No topology, UV, material or unrelated weights may change.
                         graft["garment_integrity"]=export._audit_garment_integrity(src_path,corrected_path,body_meshes,set(retirement)|set(corrected))
                         corrected_path.replace(final)
                         print(f"[LoBoFit] Motion-aware anatomical weights accepted for {len(corrected)} garment mesh(es).",file=sys.stderr,flush=True)

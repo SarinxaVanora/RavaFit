@@ -67,3 +67,24 @@ def test_soft_tissue_probe_translation_and_scale_are_weighted():
     w=np.array([[0,1.],[.5,.5]])
     out=posed(p,w,np.zeros(3),[1],np.eye(3)*1.06,np.array([.006,0,0]))
     assert np.allclose(out[:,0],[1.066,1.033])
+
+
+def test_pose_clearance_local_allowance_does_not_change_rest_topology():
+    from lobofit.motion_clearance import clearance_candidate
+    from lobofit.motion_skin import posed
+    from surface_distance import crossings
+    v=np.array([[-.03,-.03,0],[.03,-.03,0],[.03,.03,0],[-.03,.03,0]],float)
+    f=np.array([[0,1,2],[0,2,3]],int)
+    body_w=np.tile([0.,1.],(4,1))
+    body=(v,f,body_w)
+    p=np.array([[-.01,-.01,.0004],[.01,-.01,.0016],[0,.01,.0016]],float)
+    w=np.tile([1.,0.],(3,1));faces=np.array([[0,1,2]])
+    source={"V":p.copy(),"F":faces,"W":w}
+    probe=("test",np.zeros(3),[1],np.eye(3),np.array([0,0,.001]))
+    shifted=posed(v,body_w,probe[1],probe[2],probe[3],probe[4])[f]
+    assert len(crossings(p[faces],shifted))
+    candidate,report=clearance_candidate(source,p,w,body,body,[(probe,shifted)],[np.array([],dtype=int)],np.array([],dtype=int))
+    assert report and report["source_relative_after"]==0
+    assert not len(crossings(candidate[faces],shifted))
+    assert not len(crossings(candidate[faces],v[f]))
+    assert np.max(np.linalg.norm(candidate-p,axis=1))<=.00201

@@ -650,7 +650,10 @@ def _convert(payload):
         raise FileNotFoundError(spec_path)
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     from lobofit.production import convert
-    from lobofit.batch_seams import finalize
+    from lobofit.batch_seams import finalize,discover_batch
+    batch=discover_batch(spec_path,spec)
+    spec["_motion_batch_sources"]=[row.get("source_rest_glb") or row["source_glb"]
+                                    for path,row in batch.items() if path!=spec_path]
     return finalize(spec_path,spec,convert(spec, production),production)
 
 
