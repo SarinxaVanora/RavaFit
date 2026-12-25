@@ -10,6 +10,7 @@ from multi_primitive_glb import ProductionGLB
 from rbody_v3_loader import get_cached_rbody
 
 from .geometry import build_layer, indexed_surface
+from .seams import joined_layout
 from .layers import Stitch, fit_layers
 from .rig import avatar, landmarks
 from .reference.bone_projection import KeyBonesNames
@@ -151,7 +152,8 @@ def prepare(spec):
     layers, stitches, layout = [], [], []
     used = set()
     for index, row in enumerate(rows):
-        verts, faces, parts, charts = [], [], [], []
+        verts, faces, parts, charts, authored_weights = [], [], [], [], []
+        joint_names = None
         start = 0
         for name in row['meshes']:
             if name in used or source.mesh_names().count(name) != 1:
@@ -165,6 +167,19 @@ def prepare(spec):
                           else uv[data['F'][original], :2])
             verts.append(v)
             faces.append(f + start)
+            w = data.get('W')
+            names = data.get('joint_names')
+            if w is not None and names is not None:
+                if joint_names is None:joint_names=list(names)
+                if set(names)==set(joint_names):
+                    raw_weights=np.asarray(w)[data['F'][original].ravel()][:,[list(names).index(n) for n in joint_names]]
+                    ids=f.ravel();_,first=np.unique(ids,return_index=True)
+                    chosen=raw_weights[first].copy()
+                    bad=ids[np.abs(raw_weights-chosen[ids]).sum(1)>2/255+1e-6]
+                    chosen[bad]=np.nan
+                    authored_weights.append(chosen)
+                else:authored_weights.append(None)
+            else:authored_weights.append(None)
             start += len(v)
         if not verts:
             raise ValueError("Empty garment layer")
@@ -176,9 +191,16 @@ def prepare(spec):
         # UV collapse and intersection checks for an unused representation.
         if guides is not None and index >= guides:
             ratio = 1.0
-        layer = build_layer(np.vstack(verts), np.vstack(faces), row['focus'],
+        authored_v, authored_f = np.vstack(verts), np.vstack(faces)
+        joined_v, joined_f, authored_map, join_count = joined_layout(
+            authored_v, authored_f, [part[3:] for part in parts],
+            np.vstack(authored_weights) if all(w is not None for w in authored_weights) else None)
+        layer = build_layer(joined_v, joined_f, row['focus'],
                             ratio, corner_uv=np.vstack(charts))
-        layers.append(replace(layer, clearance=row.get("clearance", "reference")))
+        layers.append(replace(layer, clearance=row.get("clearance", "reference"),
+                              authored_vertices=authored_v if authored_map is not None else None,
+                              authored_faces=authored_f if authored_map is not None else None,
+                              authored_to_joined=authored_map, joined_edges=join_count))
         stitches.append([Stitch(s['inner'], np.asarray(s['fine']), np.asarray(s['coarse']))
                          for s in row.get('stitches', [])])
         layout.append(parts)
@@ -245,8 +267,19 @@ def run(spec, report=None):
         if guides:
             arrays[prefix + 'fitted'] = assembled[index]
         arrays[prefix + 'clearance'] = np.asarray(layer.clearance)
-        arrays[prefix + 'source'] = layer.vertices
-        arrays[prefix + 'faces'] = layer.faces
+        if layer.authored_to_joined is not None:
+            # Restore the original per-part storage layout only after solving.
+            # Every duplicate endpoint receives the identical fitted position.
+            for field in ('lifted','raw','fitted','blending','individual'):
+                key = prefix + field
+                if key in arrays:
+                    arrays[key] = arrays[key][layer.authored_to_joined]
+            arrays[prefix + 'source'] = layer.authored_vertices
+            arrays[prefix + 'faces'] = layer.authored_faces
+            arrays[prefix + 'joined_edges'] = np.asarray(layer.joined_edges)
+        else:
+            arrays[prefix + 'source'] = layer.vertices
+            arrays[prefix + 'faces'] = layer.faces
         arrays[prefix + 'coarse_faces'] = layer.coarse_faces
         arrays[prefix + 'meshes'] = np.asarray([part[0] for part in parts])
         arrays[prefix + 'ranges'] = np.asarray([part[3:] for part in parts])
@@ -254,7 +287,7 @@ def run(spec, report=None):
         arrays[prefix + 'source_corners'] = np.vstack([part[2] for part in parts])
         summary.append({'meshes': arrays[prefix + 'meshes'].tolist(), 'clearance': layer.clearance,
                         'coarse': len(results[index].initial) if index < len(results) else None,
-                        'fine': len(layer.vertices)})
+                        'fine': len(layer.vertices), 'joined_edges': layer.joined_edges})
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         partial = Path(temp.name)

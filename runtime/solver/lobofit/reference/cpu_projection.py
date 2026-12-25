@@ -30,6 +30,52 @@ def _frame_points(p, joints, scale, x, y, z):
     return points
 
 
+@njit(cache=True,fastmath=False,nogil=True)
+def _frame_project(p,joints,scale,x,y,z,w):
+    """Fuse frame expansion with the ordered 24-bone reduction."""
+    n,k,_=p.shape
+    points=np.empty_like(p)
+    out=np.zeros((n,3),dtype=p.dtype)
+    for i in range(n):
+        for bone in range(k):
+            a=p[i,bone,0]*scale[bone,0]
+            b=p[i,bone,1]*scale[bone,0]
+            c=p[i,bone,2]*scale[bone,0]
+            for axis in range(3):
+                q=joints[bone,axis]+((a*x[bone,axis]+b*y[bone,axis])+c*z[bone,axis])
+                points[i,bone,axis]=q
+                out[i,axis]+=w[i,bone]*q
+    return points,out
+
+
+_forward_available={}
+
+
+def _forward_probe(n,k):
+    gen=torch.Generator(device='cpu').manual_seed(741)
+    coords=torch.randn(n,k,3,generator=gen)
+    w=torch.randn(n,k,generator=gen)
+    j,x,y,z=[torch.randn(k,3,generator=gen)for _ in range(4)]
+    scale=torch.rand(k,1,generator=gen)
+    args=tuple(t.numpy()for t in (coords,j,scale,x,y,z))
+    points=torch.from_numpy(_frame_points(*args))
+    reference=torch.matmul(w.unsqueeze(-2),points).squeeze(-2)
+    gotpoints,got=_frame_project(*args,w.numpy())
+    return torch.equal(points,torch.from_numpy(gotpoints)) and torch.equal(reference,torch.from_numpy(got))
+
+
+def _forward_is_exact(n,k):
+    if os.environ.get('RAVAFIT_CPU_FORWARD')=='reference':
+        return False
+    key=(n,k,torch.get_num_threads())
+    if key not in _forward_available:
+        try:
+            _forward_available[key]=_forward_probe(n,k)
+        except Exception:
+            _forward_available[key]=False
+    return _forward_available[key]
+
+
 @njit(cache=True, fastmath=False, nogil=True)
 def _frame_gradient(gradient, scale, x, y, z):
     n,k,_=gradient.shape
@@ -107,9 +153,16 @@ def _backward_is_exact(n,k):
 class _FixedFrameProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx,p,j,s,x,y,z,w):
-        points=torch.from_numpy(_frame_points(p.detach().numpy(),j.numpy(),s.numpy(),x.numpy(),y.numpy(),z.numpy()))
+        args=tuple(t.detach().numpy()for t in (p,j,s,x,y,z))
+        if _forward_is_exact(*w.shape):
+            pp,out=_frame_project(*args,w.detach().numpy())
+            points=torch.from_numpy(pp)
+            result=torch.from_numpy(out)
+        else:
+            points=torch.from_numpy(_frame_points(*args))
+            result=torch.matmul(w.unsqueeze(-2),points).squeeze(-2)
         ctx.save_for_backward(points,s,x,y,z,w)
-        return torch.matmul(w.unsqueeze(-2),points).squeeze(-2)
+        return result
 
     @staticmethod
     @once_differentiable

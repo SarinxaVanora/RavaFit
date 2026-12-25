@@ -43,7 +43,22 @@ jobs:
           git lfs install --local
           git lfs pull --include="distribution/assets/Bodies.rbody" --exclude=""
 
+      - name: Determine whether plugin distribution changed
+        id: distribution-mode
+        shell: pwsh
+        run: |
+          $published = (git log -1 --format=%H -- distribution/pluginmaster.json).Trim()
+          $runtimeOnly = $false
+          if ($published -and (Test-Path -LiteralPath "distribution/latest.zip") -and (Test-Path -LiteralPath "distribution/pluginmaster.json")) {
+              git diff --quiet $published HEAD -- src '*.sln' '*.slnx' Directory.Build.props Directory.Build.targets
+              if ($LASTEXITCODE -eq 0) { $runtimeOnly = $true }
+              elseif ($LASTEXITCODE -ne 1) { throw "Unable to identify plugin source changes." }
+          }
+          Write-Host "Runtime-only distribution: $runtimeOnly"
+          "runtime-only=$($runtimeOnly.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Setup .NET 10
+        if: steps.distribution-mode.outputs.runtime-only != 'true'
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
@@ -53,6 +68,7 @@ jobs:
       # hydrate the current stable Dalamud distribution into the same Hooks/dev
       # location used by a normal local Windows development environment.
       - name: Install Dalamud build dependencies
+        if: steps.distribution-mode.outputs.runtime-only != 'true'
         shell: pwsh
         run: |
           $dalamudUrl = "https://goatcorp.github.io/dalamud-distrib/latest.zip"
@@ -91,6 +107,12 @@ jobs:
       - name: Build hosted assets and plugin distribution
         shell: pwsh
         run: |
+          if ("${{ steps.distribution-mode.outputs.runtime-only }}" -eq "true") {
+              ./scripts/Build-GitHubAssets.ps1 -GitHubRepository "${{ github.repository }}" -Branch "master"
+              git diff --exit-code -- distribution/latest.zip distribution/pluginmaster.json
+              if ($LASTEXITCODE -ne 0) { throw "Runtime-only build modified the published plugin." }
+              exit 0
+          }
           ./scripts/Build-Distribution.ps1 `
             -GitHubRepository "${{ github.repository }}" `
             -Branch "master"
@@ -110,8 +132,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.7") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.7)."
+          if ($manifest.runtime.version -ne "1.2.8") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.8)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."

@@ -903,3 +903,62 @@ def test_fused_cpu_frame_backward_matches_reference_for_realistic_shapes(monkeyp
         assert cpu_projection._backward_probe(n,24)
     monkeypatch.setenv('RAVAFIT_CPU_BACKWARD','reference')
     assert not cpu_projection._backward_is_exact(257,24)
+def test_fused_forward_projection_reduction_is_exact(monkeypatch):
+    from lobofit.reference import cpu_projection
+    # Known exact CPU row sums can be fused without changing projected points.
+    generator=torch.Generator().manual_seed(33)
+    for n in (257, 2859, 7185):
+        p=torch.randn(n,24,3,generator=generator);w=torch.randn(n,24,generator=generator)
+        j,x,y,z=[torch.randn(24,3,generator=generator) for _ in range(4)]
+        scale=torch.rand(24,1,generator=generator)
+        outcomes=[]
+        for mode in ('reference','fused'):
+            monkeypatch.setenv('RAVAFIT_CPU_FORWARD',mode)
+            a=p.clone().requires_grad_();b=w.clone().requires_grad_()
+            out=cpu_projection.fixed_frame_projection(a,j,scale,x,y,z,b)
+            outcomes.append((out,*torch.autograd.grad(out.sum(),(a,b))))
+        assert all(torch.equal(a,b) for a,b in zip(*outcomes))
+    monkeypatch.setenv('RAVAFIT_CPU_FORWARD','reference')
+    assert not cpu_projection._forward_is_exact(257,24)
+
+
+def test_chain_loss_exact_and_reference_override(monkeypatch):
+    from lobofit.reference.Loss_def import compute_chain_feats_loss
+    gen=torch.Generator().manual_seed(25)
+    feats=[torch.randn(i,generator=gen) for i in (23,18,7,110)]
+    targets=[torch.randn(f.shape,generator=gen) for f in feats]
+    weights=[torch.rand(f.shape,generator=gen) for f in feats]
+    results=[]
+    for mode in ('reference','fast'):
+        monkeypatch.setenv('RAVAFIT_CPU_CHAIN_LOSS',mode)
+        f=[v.clone().requires_grad_() for v in feats]
+        loss=compute_chain_feats_loss(f,targets,len(f),weights)
+        grads=torch.autograd.grad(loss,f)
+        results.append((loss,*grads))
+    assert all(torch.equal(a,b)for a,b in zip(*results))
+
+
+def test_fused_deformer_regularization_matches_reference(monkeypatch):
+    from lobofit.reference.cpu_deformer import _reference,try_deformer_regularized
+    gen=torch.Generator().manual_seed(281)
+    n,k=257,24
+    def rand(*shape):return torch.randn(*shape,generator=gen)
+    d=rand(n,k,3)
+    dw=rand(n,k)
+    source=rand(n,k,3)
+    ini=rand(n,k)
+    j,x,y,z=[rand(k,3)for _ in range(4)]
+    s=rand(k,1)
+    args=(source,ini,j,s,x,y,z,.1)
+    seed=(rand(n,3),rand(1).squeeze(),rand(1).squeeze())
+    values=[]
+    for mode in ('reference','fast'):
+        monkeypatch.setenv('RAVAFIT_CPU_DEFORMER',mode)
+        p=d.clone().requires_grad_();w=dw.clone().requires_grad_()
+        got=try_deformer_regularized(p,w,*args)
+        if mode=='reference':
+            assert got is None
+        if got is None:
+            got=_reference(p,w,*args)
+        values.append((*got,*torch.autograd.grad(got,(p,w),seed)))
+    assert all(torch.equal(a,b)for a,b in zip(*values))

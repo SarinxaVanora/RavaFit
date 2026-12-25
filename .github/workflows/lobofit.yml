@@ -5,6 +5,7 @@ on:
       - "runtime/solver/lobofit/**"
       - "runtime/solver/test_lobofit_reference.py"
       - "runtime/solver/test_lobofit_production.py"
+      - "runtime/solver/test_lobofit_seams.py"
       - "runtime/solver/test_foot_pose.py"
       - "runtime/solver/test_native_body_graft.py"
       - "runtime/solver/native_body_graft.py"
@@ -17,7 +18,11 @@ permissions:
 
 jobs:
   reference:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -26,10 +31,17 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: runtime/solver/lobofit/requirements.txt
-      - name: Install CPU dependencies
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
         run: |
-          python -m pip install 'torch>=2.10,<3' --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -r runtime/solver/lobofit/requirements.txt pytest
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgomp1
+      - name: Install CPU dependencies
+        shell: bash
+        run: |
+          python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.3.5 scipy==1.17.0 trimesh==4.11.1 numba==0.65.1 llvmlite==0.47.0 scikit-learn==1.8.0 pytest
+          if [ "$RUNNER_OS" = "Linux" ]; then python -m pip install open3d-cpu==0.20.0; else python -m pip install open3d==0.20.0; fi
       - name: Exercise the optional solver with synthetic inputs
         working-directory: runtime/solver
         env:
@@ -39,4 +51,4 @@ jobs:
           MKL_NUM_THREADS: "1"
         run: |
           python -c "import open3d, torch"
-          python -m pytest -q test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py test_foot_pose.py test_native_body_graft.py
+          python -m pytest -q test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py test_foot_pose.py test_native_body_graft.py test_lobofit_seams.py

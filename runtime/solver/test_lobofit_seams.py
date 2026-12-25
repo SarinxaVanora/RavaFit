@@ -1,0 +1,103 @@
+import numpy as np
+from lobofit.seams import joined_layout
+
+
+def test_join_only_reversed_unique_cross_part_edges():
+    v=np.array([[0,0,0],[1,0,0],[0,1,0],[1,0,0],[0,0,0],[0,-1,0]],dtype=np.float32)
+    f=np.array([[0,1,2],[3,4,5]])
+    a,b,m,n=joined_layout(v,f,[(0,3),(3,6)])
+    assert n==1 and len(a)==4 and m[0]==m[4] and m[1]==m[3]
+    assert np.array_equal(a[m],v)
+    a,b,m,n=joined_layout(v,f[:,::-1][[0,1]],[(0,3),(3,6)])
+    assert n==1
+    same=np.array([[0,1,2],[4,3,5]])
+    assert joined_layout(v,same,[(0,3),(3,6)])[2] is None
+    v2=np.vstack([v, v[3:]])
+    f2=np.vstack([f,[[6,7,8]]])
+    assert joined_layout(v2,f2,[(0,3),(3,6),(6,9)])[2] is None
+
+
+def test_cross_boundary_matching_and_local_relaxation():
+    from lobofit.seams import cross_domain_edges,seam_groups,relax_boundary
+    a=dict(V=np.array([[0,0,0],[.01,0,0],[0,.01,0]],np.float32),F=np.array([[0,1,2]]))
+    b=dict(V=np.array([[.01,0,0],[0,0,0],[0,-.01,0]],np.float32),F=np.array([[0,1,2]]))
+    pairs=cross_domain_edges({'a':a,'b':b})
+    assert len(pairs)==2 and len(seam_groups(pairs))==2
+    p=np.array([0,0,.001])
+    v=relax_boundary(a,a['V'],{0:p})
+    assert np.allclose(v[0],p) and 0<v[1,2]<.001
+
+def test_batch_membership_requires_shared_work_artifact(tmp_path):
+    import json
+    from lobofit.batch_seams import discover_batch
+    root=tmp_path
+    def make(name,refs,context=None):
+        folder=root/("20260101-000000-outfit-"+name);folder.mkdir()
+        d={"source_glb":str(folder/"source.glb"),"output_glb":str(folder/"solved.glb"),
+           "source_race_code":"0201","target_race_code":"0201","support_context":context or {},
+           "target_body_glbs":refs}
+        p=folder/"conversion.json";p.write_text(json.dumps(d))
+        return p,d
+    a,ad=make("a",{})
+    shared=str(a.parent/"target-body-legs.glb");ad["target_body_glbs"]={"Legs":shared};a.write_text(json.dumps(ad))
+    b,bd=make("b",{"Legs":shared})
+    c,cd=make("c",{"Legs":str(root/"20260101-000000-outfit-c"/"target-body-legs.glb")})
+    e,ed=make("d",{"Legs":shared},{"different":True})
+    assert set(discover_batch(a,ad))=={a,b}
+    assert set(discover_batch(b,bd))=={a,b}
+    assert set(discover_batch(c,cd))=={c}
+    assert set(discover_batch(e,ed))=={e}
+
+
+def test_motion_skin_preserves_nonbody_weights():
+    from lobofit.motion_skin import candidate
+    v=np.array([[0,0,0],[.05,0,0],[0,.05,0]])
+    f=np.array([[0,1,2]])
+    sw=np.tile([.8,.2,0.],(3,1));tw=np.tile([.6,.4,0.],(3,1))
+    p=np.array([[.01,.01,.001],[.02,.01,.001],[.01,.02,.03]])
+    w=np.vstack(([.8,.2,0.],[0,0,1.],[.8,.2,0.]))
+    proposed=candidate(p,p,w,(v,f,sw),(v,f,tw),4)
+    assert np.allclose(proposed[0],[.6,.4,0],atol=1/255)
+    assert np.array_equal(proposed[1:],w[1:])
+
+
+def test_soft_tissue_probe_translation_and_scale_are_weighted():
+    from lobofit.motion_skin import posed
+    p=np.array([[1.,0,0],[1.,0,0]])
+    w=np.array([[0,1.],[.5,.5]])
+    out=posed(p,w,np.zeros(3),[1],np.eye(3)*1.06,np.array([.006,0,0]))
+    assert np.allclose(out[:,0],[1.066,1.033])
+
+
+def test_pose_clearance_local_allowance_does_not_change_rest_topology():
+    from lobofit.motion_clearance import clearance_candidate
+    from lobofit.motion_skin import posed
+    from surface_distance import crossings
+    v=np.array([[-.03,-.03,0],[.03,-.03,0],[.03,.03,0],[-.03,.03,0]],float)
+    f=np.array([[0,1,2],[0,2,3]],int)
+    body_w=np.tile([0.,1.],(4,1))
+    body=(v,f,body_w)
+    p=np.array([[-.01,-.01,.0004],[.01,-.01,.0016],[0,.01,.0016]],float)
+    w=np.tile([1.,0.],(3,1));faces=np.array([[0,1,2]])
+    source={"V":p.copy(),"F":faces,"W":w}
+    probe=("test",np.zeros(3),[1],np.eye(3),np.array([0,0,.001]))
+    shifted=posed(v,body_w,probe[1],probe[2],probe[3],probe[4])[f]
+    assert len(crossings(p[faces],shifted))
+    candidate,report=clearance_candidate(source,p,w,body,body,[(probe,shifted)],[np.array([],dtype=int)],np.array([],dtype=int))
+    assert report and report["source_relative_after"]==0
+    assert not len(crossings(candidate[faces],shifted))
+    assert not len(crossings(candidate[faces],v[f]))
+    assert np.max(np.linalg.norm(candidate-p,axis=1))<=.00201
+
+
+def test_incremental_pose_witnesses_equal_full_queries():
+    from lobofit.motion_clearance import changed_hits,changed_pairs
+    from surface_distance import crossings
+    body=np.array([[[-1,-1,0],[1,-1,0],[1,1,0]],[[-1,-1,0],[1,1,0],[-1,1,0]]],float)
+    old=np.array([[[-.4,-.3,-.1],[-.1,-.3,.1],[-.1,.2,.1]],[[.1,.1,.1],[.4,.1,.1],[.4,.4,.1]]])
+    new=old.copy();new[0,:,2]+=.3;new[1,0,2]-=.2
+    known=np.unique(crossings(old,body)[:,0])
+    assert np.array_equal(changed_hits(old,new,body,known),np.unique(crossings(new,body)[:,0]))
+    body2=body.copy();body2[1,:,2]+=.15
+    pairs=set(map(tuple,crossings(old,body).tolist()))
+    assert changed_pairs(old,body,new,body2,pairs)==set(map(tuple,crossings(new,body2).tolist()))
