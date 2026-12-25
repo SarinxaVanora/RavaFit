@@ -64,6 +64,9 @@ jobs:
           Write-Host "Runtime-only distribution: $runtimeOnly; Plugin-only distribution: $pluginOnly"
           "runtime-only=$($runtimeOnly.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "plugin-only=$($pluginOnly.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # A git diff exit code of 1 means a valid changed-source state.
+          # Do not let PowerShell propagate that native exit code as a failed step.
+          exit 0
 
       - name: Setup .NET 10
         if: steps.distribution-mode.outputs.runtime-only != 'true'
