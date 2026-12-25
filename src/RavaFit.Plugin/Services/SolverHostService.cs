@@ -178,7 +178,12 @@ internal sealed class SolverHostService : IDisposable
                     using var reply = await host.CallAsync("convert", new { spec }, token).ConfigureAwait(false);
                     host._fitProgress = "complete";
                     return reply.RootElement.Clone();
-                }, completed, cancellationToken).ConfigureAwait(false);
+                }, completed, cancellationToken, workerFinished: worker =>
+                {
+                    if (worker == 0) return; // Keep the main RPC host warm.
+                    try { peers[worker - 1].Dispose(); }
+                    catch (Exception ex) { _log.Debug(ex, "RavaFit could not release an idle fit worker immediately."); }
+                }).ConfigureAwait(false);
         }
         finally
         {

@@ -40,14 +40,18 @@ public static class OrderedFitBatch
                 if (estimate > budget) return false;
                 budget -= estimate;
             }
-            // Keep the previous two-worker minimum; only lower the three
-            // worker gate when the actual submitted assets justify it.
-            return workers != 2 || availableMemoryBytes >= 5 * GiB;
+            return true;
         }
 
-        if (itemCount >= 3 && logicalProcessors >= 8 && totalMemoryBytes >= 24 * GiB && FitsMemory(3))
+        // For known workloads, the live physical/commit budget is already
+        // bounded by total RAM. Don't require a nominal 24 GiB machine when
+        // a smaller machine has the same genuinely available memory.
+        bool EnoughTotal(int workers) => known
+            ? totalMemoryBytes > 0 && availableMemoryBytes <= totalMemoryBytes
+            : totalMemoryBytes >= (workers == 3 ? 24 : 12) * GiB;
+        if (itemCount >= 3 && logicalProcessors >= 8 && EnoughTotal(3) && FitsMemory(3))
             return 3;
-        return itemCount >= 2 && logicalProcessors >= 4 && totalMemoryBytes >= 12 * GiB && FitsMemory(2) ? 2 : 1;
+        return itemCount >= 2 && logicalProcessors >= 4 && EnoughTotal(2) && FitsMemory(2) ? 2 : 1;
     }
 
     public static async Task<TResult[]> RunAsync<TInput, TResult>(
@@ -55,7 +59,8 @@ public static class OrderedFitBatch
         int workerCount,
         Func<int, int, TInput, CancellationToken, Task<TResult>> solve,
         Action<int>? completed = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<int>? workerFinished = null)
     {
         if (workerCount < 1) throw new ArgumentOutOfRangeException(nameof(workerCount));
         cancellationToken.ThrowIfCancellationRequested();
@@ -87,6 +92,10 @@ public static class OrderedFitBatch
                     Interlocked.CompareExchange(ref firstFailure, ExceptionDispatchInfo.Capture(error), null);
                 stop.Cancel();
                 throw;
+            }
+            finally
+            {
+                workerFinished?.Invoke(worker);
             }
         }
 
