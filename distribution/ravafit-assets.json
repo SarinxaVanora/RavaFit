@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "runtime": {
-    "version": "1.2.10",
-    "url": "https://media.githubusercontent.com/media/SarinxaVanora/RavaFit/master/distribution/assets/RavaFit.Runtime.win-x64.1.2.10.zip",
-    "sha256": "8f55e596d26c731172248d70ccd2b744adce14a351bd88a18acf30722c4dbcfd",
-    "size": 315643699,
-    "productionRevision": "1.2.10-lobofit-native",
+    "version": "1.2.11",
+    "url": "https://media.githubusercontent.com/media/SarinxaVanora/RavaFit/master/distribution/assets/RavaFit.Runtime.win-x64.1.2.11.zip",
+    "sha256": "148448901579173ae5945057bf57649877747b6b3fdfcff83c636d96ae601b46",
+    "size": 315645278,
+    "productionRevision": "1.2.11-lobofit-native",
     "minimumPluginVersion": "1.1.7"
   },
   "bodies": {
