@@ -43,3 +43,16 @@ def test_combined_pose_transforms_each_influence_before_blending():
          ("parent",np.zeros(3),[0,1],R,np.zeros(3))]
     result=blend_pose(v,w,prs)
     np.testing.assert_allclose(result,[[-.5,0.,0.],[-2.,0.,0.]])
+
+
+def test_hip_stress_retains_original_witnesses_and_extends_angles():
+    from scipy.spatial.transform import Rotation
+    from lobofit.outfit_layers import _hip_stress_context
+    R=Rotation.from_euler('x',35,degrees=True).as_matrix()
+    o=np.zeros(3);p=('j_asi_a_l',np.zeros(3),[0],R,o)
+    k=(p[0],R.tobytes(),o.tobytes());original={'model':{k:p}}
+    _,_,target,source=_hip_stress_context((['joint'],{},original,original))
+    assert len(original['model'])==1
+    assert target['model'][k]is p and source['model'][k]is p
+    angles=sorted(np.rad2deg(Rotation.from_matrix(q[3]).magnitude()) for q in target['model'].values())
+    np.testing.assert_allclose(angles,[35,52.5,70])

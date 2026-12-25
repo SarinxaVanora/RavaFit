@@ -3,7 +3,7 @@ from itertools import combinations
 import numpy as np
 from surface_distance import crossings, closest_surface, crossed_faces
 from .contact_delta import new_pairs
-from .motion_clearance import _chart_graph, changed_pairs
+from .motion_clearance import _chart_graph, _connectivity, changed_pairs
 from .motion_skin import _remap, pose_probes, posed, sample, surface
 from .local_check import check as static_safe
 from .seams import cross_domain_edges
@@ -106,7 +106,7 @@ def _anatomy(rows,batch,export,names,model):
     return tuple(np.vstack([p[i]for p in parts])for i in range(3))if parts else None
 
 
-def _motion_safe(rows,batch,export,sources,fitted,baseline,proposal,pair,context):
+def _motion_safe(rows,batch,export,sources,fitted,baseline,proposal,pair,context,qualified_keys=()):
     names,weights,probes,source_probes=context
     anatomy={k:_anatomy(rows,batch,export,names,k[0])for k in proposal}
     if any(v is None for v in anatomy.values()):return False,0,0
@@ -128,7 +128,7 @@ def _motion_safe(rows,batch,export,sources,fitted,baseline,proposal,pair,context
             if len(hits)and len(np.setdiff1d(hits,crossed_faces(old[k][ids],body))):return False,0,0
         for i,j in combinations(fitted,2):
             if i not in proposal and j not in proposal:continue
-            if {i,j}!=set(pair):
+            if {i,j}!=set(pair) or key in qualified_keys:
                 if new_pairs(old[i],old[j],new[i],new[j]):return False,0,0
                 continue
             # For the repaired pair preserve original posed contacts, but
@@ -143,6 +143,74 @@ def _motion_safe(rows,batch,export,sources,fitted,baseline,proposal,pair,context
             if after:return False,0,0
             total_before+=len(before);total_after+=len(after)
     return True,len(keys),total_before-total_after
+
+
+def _hip_stress_context(context):
+    """Extend proximal leg articulation without changing ordinary pose witnesses."""
+    from scipy.spatial.transform import Rotation
+    names,weights,probes,source_probes=context
+    def extended(mapping):
+        result={model:dict(pr) for model,pr in mapping.items()}
+        for model,pr in result.items():
+            for k,p in list(pr.items()):
+                bone,pivot,cols,R,o=p
+                if not bone.startswith("j_asi_a_"):continue
+                for factor in (1.5,2.):
+                    rot=Rotation.from_rotvec(Rotation.from_matrix(R).as_rotvec()*factor).as_matrix()
+                    pr[(bone,rot.tobytes(),o.tobytes())]=(bone,pivot,cols,rot,o)
+        return result
+    return names,weights,extended(probes),extended(source_probes)
+
+
+def _stress_margin(rows,batch,export,sources,fitted,baseline,outer,inner,locks,context):
+    """Repair small residual contacts under deeper hip motion, only at witnessed charts."""
+    from scipy.sparse.csgraph import dijkstra
+    stress=_hip_stress_context(context)
+    names,weights,probes,source_probes=stress
+    source_outer,source_inner=sources[outer],sources[inner]
+    F,G=source_outer["F"],source_inner["F"]
+    current={k:dict(d,V=baseline[k])for k,d in fitted.items()}
+    W0,W1=(_remap(sources[k],names)for k in (outer,inner))
+    refs=[];seeds=[];count=0
+    qualified_keys=set().union(*(set(p)for p in context[2].values()))
+    keys=(set(probes[outer[0]])&set(probes[inner[0]]))-qualified_keys
+    for key in sorted(keys):
+        op=probes[outer[0]][key];ip=probes[inner[0]][key]
+        sp=source_probes[outer[0]].get(key);si=source_probes[inner[0]].get(key)
+        if sp is None or si is None:continue
+        transform=lambda v,p=op:posed(v,weights[outer],*p[1:])
+        body=posed(baseline[inner],weights[inner],*ip[1:])[G]
+        observed=set(map(tuple,crossings(transform(baseline[outer])[F],body).tolist()))
+        if not observed:continue
+        authored=set(map(tuple,crossings(posed(source_outer["V"],W0,*sp[1:])[F],
+                                          posed(source_inner["V"],W1,*si[1:])[G]).tolist()))
+        novel=observed-authored
+        if not novel:continue
+        i,j=np.array(sorted(novel)).T
+        if _source_order(source_outer,source_inner,i)<.8 or _source_order(source_inner,source_outer,j)>.2:continue
+        seeds.extend(F[i].ravel());count+=len(novel)
+        refs.append((transform,body,authored))
+    if not seeds:return {},{}
+    near,first,raw=_eligible(source_outer,source_inner,current[outer],locks[outer])
+    seeds=np.unique(seeds)
+    if not np.all(near[seeds]):return {},{}
+    P=baseline[outer];graph=_connectivity(F,raw,P,first)
+    normal=closest_surface(P,baseline[inner][G])[1]
+    for radius,mm in ((.008,.25),(.008,.5),(.015,.5),(.015,.75),(.025,1.),(.025,1.5)):
+        dist=dijkstra(graph,directed=False,indices=np.unique(raw[seeds]),min_only=True,limit=radius)[raw]
+        strength=np.maximum(1-dist/radius,0)**2;strength[~near]=0
+        q=(P+(strength*mm/1000)[:,None]*normal).astype(np.float32)[first][raw]
+        if any(set(map(tuple,crossings(transform(q)[F],body).tolist()))-authored for transform,body,authored in refs):continue
+        proposal=_follow_layers(sources,current,baseline,{outer:q},locks,inner)
+        if any(not static_safe(baseline[k],v,sources[k]["F"],rows[k[0]][-1])for k,v in proposal.items()):continue
+        if any(new_pairs(baseline[i][sources[i]["F"]],baseline[j][sources[j]["F"]],
+            proposal.get(i,baseline[i])[sources[i]["F"]],proposal.get(j,baseline[j])[sources[j]["F"]])
+            for i,j in combinations(sources,2)if i in proposal or j in proposal):continue
+        ok,poses,removed=_motion_safe(rows,batch,export,sources,current,baseline,proposal,(outer,inner),stress,qualified_keys)
+        if not ok:continue
+        return proposal,{"stress_pose_crossings_removed":removed,"stress_sampled_poses":poses,
+            "stress_maximum_adjustment_mm":max(float(np.linalg.norm(v-baseline[k],axis=1).max()*1000)for k,v in proposal.items())}
+    return {},{"stress_pose_crossings_remaining":count}
 
 
 def repair(rows,batch,export,sources,fitted):
@@ -186,9 +254,11 @@ def repair(rows,batch,export,sources,fitted):
             ok,poses,removed=_motion_safe(rows,batch,export,sources,current,baseline,proposal,(outer,inner),context)
             if not ok:continue
             baseline.update(proposal)
-            reports.append({"outer_slot":batch[outer[0]].get("model_slot"),"outer":outer[1],
+            margin,stress_report=_stress_margin(rows,batch,export,sources,fitted,baseline,outer,inner,locks,context)
+            baseline.update(margin)
+            reports.append({**stress_report,"outer_slot":batch[outer[0]].get("model_slot"),"outer":outer[1],
                             "inner_slot":batch[inner[0]].get("model_slot"),"inner":inner[1],"rest_crossings_removed":len(hits),
                             "sampled_poses":poses,"pose_crossings_removed":removed,
-                            "maximum_adjustment_mm":max(float(np.linalg.norm(v-initial[k],axis=1).max()*1000)for k,v in proposal.items())})
+                            "maximum_adjustment_mm":max(float(np.linalg.norm(v-initial[k],axis=1).max()*1000)for k,v in {**proposal,**margin}.items())})
             break
     return {k:v for k,v in baseline.items()if not np.array_equal(v,initial[k])},reports
