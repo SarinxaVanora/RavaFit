@@ -58,7 +58,7 @@ def main():
             print(label, output.strip(), flush=True)
             # Same conservative budget as OrderedFitBatch; source asset size
             # alone is a stricter lower bound than the real prepared workload.
-            memory_budget = 3 * 1024**3 // 2 + 16 * args.source.stat().st_size
+            memory_budget = 5 * 1024**3 // 4 + 16 * args.source.stat().st_size
             print("LOBOFIT_WORKER_MEMORY", json.dumps({
                 "label": label, "peak_rss_mib": round(peak_rss / 2**20,1),
                 "peak_private_mib": round(peak_private / 2**20,1),

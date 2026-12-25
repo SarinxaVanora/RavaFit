@@ -36,15 +36,17 @@ public sealed class OrderedFitBatchTests
     }
 
     [Fact]
-    public void SmallPreparedModelsCanUseThreeWorkersWithSevenGiBFree()
+    public void SmallPreparedModelsCanUseThreeWorkersWithSixGiBFree()
     {
         long MiB = GiB / 1024;
         var assets = new[] { 5 * MiB, 4 * MiB, 3 * MiB };
         Assert.Equal(3, OrderedFitBatch.WorkerCount(3, 16, 32 * GiB, 7 * GiB, assets));
-        Assert.Equal(2, OrderedFitBatch.WorkerCount(3, 16, 32 * GiB, 6 * GiB, assets));
+        Assert.Equal(3, OrderedFitBatch.WorkerCount(3, 16, 32 * GiB, 6 * GiB, assets));
+        Assert.Equal(2, OrderedFitBatch.WorkerCount(3, 16, 32 * GiB, 5 * GiB, assets));
         Assert.Equal(3, OrderedFitBatch.WorkerCount(3, 16, 16 * GiB, 7 * GiB, assets));
-        Assert.Equal(2, OrderedFitBatch.WorkerCount(3, 8, 8 * GiB, 6 * GiB, assets));
-        Assert.Equal(1, OrderedFitBatch.WorkerCount(3, 8, 8 * GiB, 5 * GiB, assets));
+        Assert.Equal(3, OrderedFitBatch.WorkerCount(3, 8, 8 * GiB, 6 * GiB, assets));
+        Assert.Equal(2, OrderedFitBatch.WorkerCount(3, 8, 8 * GiB, 5 * GiB, assets));
+        Assert.Equal(1, OrderedFitBatch.WorkerCount(3, 8, 8 * GiB, 4 * GiB, assets));
         Assert.Equal(1, OrderedFitBatch.WorkerCount(3, 8, 0, 7 * GiB, assets));
         Assert.Equal(1, OrderedFitBatch.WorkerCount(3, 8, 4 * GiB, 7 * GiB, assets));
         Assert.Equal(2, OrderedFitBatch.WorkerCount(3, 16, 32 * GiB, 7 * GiB, [5 * MiB, 0, 3 * MiB]));
@@ -56,8 +58,8 @@ public sealed class OrderedFitBatchTests
         long MiB = GiB / 1024;
         var assets = new[] { 5 * MiB, 4 * MiB, 3 * MiB, 192 * MiB };
         Assert.Equal(1, OrderedFitBatch.WorkerCount(4, 16, 32 * GiB, 7 * GiB, assets));
-        Assert.Equal(2, OrderedFitBatch.WorkerCount(4, 16, 32 * GiB, 9 * GiB, assets));
-        Assert.Equal(3, OrderedFitBatch.WorkerCount(4, 16, 32 * GiB, 11 * GiB, assets));
+        Assert.Equal(2, OrderedFitBatch.WorkerCount(4, 16, 32 * GiB, 8 * GiB, assets));
+        Assert.Equal(3, OrderedFitBatch.WorkerCount(4, 16, 32 * GiB, 9 * GiB, assets));
         Assert.Equal(long.MaxValue, OrderedFitBatch.EstimateWorkerMemory(long.MaxValue));
     }
 

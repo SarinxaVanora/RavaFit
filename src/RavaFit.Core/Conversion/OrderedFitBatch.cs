@@ -16,7 +16,7 @@ public static class OrderedFitBatch
     // optimizer and native-export buffers. Use the largest possible
     // overlapping workloads, not just the first three in the queue.
     private const long GameReserve = 2 * GiB;
-    private const long RuntimeAllowance = 3 * GiB / 2;
+    private const long RuntimeAllowance = 5 * GiB / 4;
     private const long AssetExpansion = 16;
 
     public static long EstimateWorkerMemory(long artifactBytes)
