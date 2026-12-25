@@ -91,3 +91,16 @@ def test_refit_bounds_cover_every_triangle_and_bound_cache_memory():
                     np.testing.assert_array_equal(bounds[i, 1], np.maximum(bounds[left, 1], bounds[right, 1]))
         assert len(_refit_values) <= 6 and sum(row[1] for row in _refit_values.values()) <= _REFIT_VALUE_BYTES
         assert len(_refit_templates) <= 8 and sum(row[1] for row in _refit_templates.values()) <= _REFIT_TEMPLATE_BYTES
+
+
+def test_accelerated_ordered_pairs_match_reference():
+    from surface_distance import _index, _intersections_reference, crossings
+    rng=np.random.default_rng(257)
+    for i in range(48):
+        a=rng.normal(size=(32,3,3));b=rng.normal(size=(37,3,3))
+        if i%4==0:b[:10]=a[:10]+rng.normal(size=(10,3,3))*1e-9
+        if i%4==1:b[:8,2]=b[:8,1]
+        na=_index(a.tobytes())[1]
+        for first in (False,True):
+            expected=np.asarray(_intersections_reference(a,na,*_index(b.tobytes()),first),dtype=np.int64).reshape(-1,2)
+            np.testing.assert_array_equal(crossings(a,b,first=first),expected)

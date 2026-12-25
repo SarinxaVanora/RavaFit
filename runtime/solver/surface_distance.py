@@ -13,8 +13,7 @@ from numba import njit
 from scipy.spatial import cKDTree
 
 
-@lru_cache(maxsize=6)
-def _index(packed):
+def _build_index(packed):
     # Value keys let an edited surface invalidate its own index. Never hold
     # solver arrays alive, or assume that a worker won't recycle a buffer.
     triangles = np.frombuffer(packed, dtype=np.float64).reshape(-1, 3, 3)
@@ -47,6 +46,32 @@ def _index(packed):
         raise ValueError("Surface contains no usable triangles.")
     normals /= np.where(length > 0, length, 1)[:, None]
     return triangles, normals, nodes, bounds, tree.indices, depth + 1
+
+
+_index_entries=OrderedDict()
+_index_lock=RLock()
+_index_bytes=0
+def _index(packed):
+    global _index_bytes
+    with _index_lock:
+        if packed in _index_entries:
+            _index_entries.move_to_end(packed)
+            return _index_entries[packed][0]
+    value=_build_index(packed)
+    size=sum(x.nbytes for x in value[:-1])
+    if size>48*1024*1024:return value
+    with _index_lock:
+        if packed in _index_entries:return _index_entries[packed][0]
+        while _index_entries and (len(_index_entries)>=64 or _index_bytes+size>48*1024*1024):
+            _,(_,n)=_index_entries.popitem(last=False);_index_bytes-=n
+        _index_entries[packed]=(value,size);_index_bytes+=size
+    return value
+def _clear_index():
+    global _index_bytes
+    with _index_lock:
+        _index_entries.clear();_index_bytes=0
+_index.cache_clear=_clear_index
+_index.__wrapped__=_build_index
 
 
 # Only face-set and nearest queries can use a refitted topology. Pair
@@ -248,7 +273,7 @@ def _cuts(a, b, n):
 
 
 @njit(cache=True)
-def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
+def _intersections_reference(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
     result = []
     stack = np.empty(depth, dtype=np.int64)
     for i in range(len(a)):
@@ -276,12 +301,44 @@ def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, fi
     return result
 
 
+@njit(cache=True)
+def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
+    result = []
+    stack = np.empty(depth, dtype=np.int64)
+    bmin = np.empty((len(b),3),dtype=np.float64)
+    bmax = np.empty((len(b),3),dtype=np.float64)
+    for j in range(len(b)):
+        for k in range(3):
+            bmin[j,k]=min(b[j,0,k],b[j,1,k],b[j,2,k])-1e-9
+            bmax[j,k]=max(b[j,0,k],b[j,1,k],b[j,2,k])+1e-9
+    for i in range(len(a)):
+        lx=min(a[i,0,0],a[i,1,0],a[i,2,0]);hx=max(a[i,0,0],a[i,1,0],a[i,2,0])
+        ly=min(a[i,0,1],a[i,1,1],a[i,2,1]);hy=max(a[i,0,1],a[i,1,1],a[i,2,1])
+        lz=min(a[i,0,2],a[i,1,2],a[i,2,2]);hz=max(a[i,0,2],a[i,1,2],a[i,2,2])
+        stack[0]=0;count=1
+        while count:
+            count-=1;node=stack[count]
+            if lx>bounds[node,1,0] or ly>bounds[node,1,1] or lz>bounds[node,1,2] or hx<bounds[node,0,0] or hy<bounds[node,0,1] or hz<bounds[node,0,2]:continue
+            left,right,start,stop=nodes[node]
+            if left>=0:
+                stack[count]=left;stack[count+1]=right;count+=2;continue
+            for k in range(start,stop):
+                j=indices[k]
+                if lx>bmax[j,0] or ly>bmax[j,1] or lz>bmax[j,2] or hx<bmin[j,0] or hy<bmin[j,1] or hz<bmin[j,2]:continue
+                if _cuts(a[i],b[j],normals_b[j]) or _cuts(b[j],a[i],normals_a[i]):
+                    result.append((i,j))
+                    if first:return result
+    return result
+
 def crossings(a, b, *, first=False):
     """Return face pairs with transverse intersections, ignoring mere touches."""
     a, b = (np.asarray(t, dtype=np.float64) for t in (a, b))
     if not len(a) or not len(b) or (a.max((0, 1)) < b.min((0, 1))).any() or (b.max((0, 1)) < a.min((0, 1))).any():
         return np.empty((0, 2), dtype=np.int64)
-    na = _index(a.tobytes())[1]
+    na=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0])
+    length=np.linalg.norm(na,axis=1)
+    if not length.any():raise ValueError("Surface contains no usable triangles.")
+    na/=np.where(length>0,length,1)[:,None]
     pairs = _intersections(a, na, *_index(b.tobytes()), first)
     return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 

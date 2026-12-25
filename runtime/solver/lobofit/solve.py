@@ -76,7 +76,7 @@ def _check_mesh(v, f):
 
 
 def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=8000,
-          connections=None, report=None, collision_updates=2, adaptive_optimizer=False):
+          connections=None, report=None, collision_updates=2, adaptive_optimizer=False, optimizer=None):
     """One garment layer. Return both pre- and post-displacement positions."""
     if layer.focus not in ("all", "waist", "torso", "torso_waist"):
         raise ValueError("Unknown fit region")
@@ -123,7 +123,7 @@ def solve(layer, source, target, *, canonical_body=None, device="cpu", steps=800
         adam = torch.optim.AdamW(model.parameters(), lr=lr, betas=(.9, .999),
                                  amsgrad=True, fused=True)
         callback = None if report is None else lambda i, loss: report(name, i, loss)
-        result = optimize_garment_deformer(
+        result = (optimizer or optimize_garment_deformer)(
             model, adam, blend, start, v, topology, lap, focus, source, target,
             iterations=steps, iter_update_hits=hits, update_factor=collision_updates, if_opt_w=True,
             connection=None if connections is None else connections.get(name),

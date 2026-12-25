@@ -156,10 +156,24 @@ def audit_fit_clearance(name, row, *, retry_reference):
     return None
 
 
+class FastQualityFallback(FitClearanceError):
+    """Reduced candidate failed its source-relative acceptance gate."""
+
+
 def convert(spec, export):
     adaptive=spec.get("adaptive_optimizer",True)
     if type(adaptive) is not bool:
         raise ValueError("Adaptive optimizer must be boolean")
+    from .quality_gate import eligible_race_context
+    fast=spec.get("fast_optimizer",adaptive)
+    if type(fast) is not bool:
+        raise ValueError("Fast optimizer must be boolean")
+    if fast and eligible_race_context(spec):
+        try:
+            return _convert(spec,export,adaptive_optimizer=False,fast_optimizer=True)
+        except (FitClearanceError, FloatingPointError, np.linalg.LinAlgError) as failure:
+            print(f"[LoBoFit] Fast quality gate: {failure}; full reference fallback from untouched inputs.",file=sys.stderr,flush=True)
+            return _convert(spec,export,adaptive_optimizer=False,retry_reason=str(failure))
     try:
         return _convert(spec,export,adaptive_optimizer=adaptive)
     except FitClearanceError as failure:
@@ -169,7 +183,7 @@ def convert(spec, export):
         return _convert(spec,export,adaptive_optimizer=False,retry_reason=str(failure))
 
 
-def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
+def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimizer=False):
     src_path = Path(spec["source_glb"]).resolve()
     out = Path(spec["output_glb"]).resolve()
     if src_path == out:
@@ -259,7 +273,21 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
             fit_spec["output_geometry"]=str(d/"geometry.npz")
             def progress(layer,level,step,loss):
                 print(f"[LoBoFit] layer {layer} {level} iteration {step}: {loss}",file=sys.stderr,flush=True)
-            diagnostic=run(fit_spec,report=progress)
+            uv=None
+            if fast_optimizer:
+                from functools import partial
+                from .reduced_uv import optimize_reduced
+                from .uv_anchor import UVAnchor
+                if transplant and model_slot in export_targets:
+                    try:
+                        trial=UVAnchor(src_path,export_targets[model_slot],sorted(body_meshes),sorted(expected))
+                        if (trial.map[:,0]>=0).any():uv=trial
+                    except (ValueError,KeyError,IndexError):
+                        pass
+                print("[LoBoFit] Guarded reduced CPU optimizer.",file=sys.stderr,flush=True)
+                diagnostic=run(fit_spec,report=progress,optimizer=partial(optimize_reduced,uv_anchor=uv))
+            else:
+                diagnostic=run(fit_spec,report=progress)
             if diagnostic.get("solver") != BACKEND:
                 raise ValueError("Unexpected geometry backend")
             full_schedule=complete_reference_schedule(diagnostic.get("optimization"),
@@ -369,6 +397,13 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                         motion_report["local_weight_pose_refinement"]=local_weight_report
                         motion_report["adjusted_meshes"]=sorted(corrected)
                     refined,motion_refinement_report=refine_motion(original,positions,skinning,motion_target,motion_src,motion_tgt,capacity,external)
+                    if fast_optimizer and uv is not None:
+                        from .quality_refit import quality_refit
+                        draftP={n:refined.get(n,{}).get("positions",p)for n,p in positions.items()}
+                        draftS={n:dict(skinning[n],weights=refined.get(n,{}).get("weights",skinning[n]["weights"]))for n in positions}
+                        proposed,quality_report=quality_refit(original,draftP,draftS,motion_target,motion_src,motion_tgt,capacity,external,uv)
+                        refined.update(proposed)
+                        motion_refinement_report.update(quality_report)
                     if refined:
                         adjusted={n:r["positions"] for n,r in refined.items()
                                   if not np.array_equal(r["positions"],positions[n].astype(np.float32))}
@@ -448,7 +483,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                             if len(hit):
                                 witnesses.append(dict(garment=name,body=item["name"],material=item["material"],
                                     slot=item["slot"],kind=item["adornment_kind"],garment_faces=np.unique(hit[:,0]).tolist(),body_face_count=int(len(np.unique(hit[:,1])))))
-                    suffix=".adaptive.failed-native" if retry_reference else ".failed-native"
+                    suffix=".reduced.failed-native" if fast_optimizer else (".adaptive.failed-native" if retry_reference else ".failed-native")
                     preview=out.with_suffix(suffix+".glb")
                     report=out.with_suffix(suffix+".ravafit.json")
                     if preview.exists() or report.exists():
@@ -464,6 +499,10 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     warning=f"Optional target-body adornments contact {count} garment faces. Skin clearance passed separately; check exposed jewellery or body-hair options if visible."
                     warnings.append(warning)
                     print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
+            if fast_optimizer:
+                from .quality_gate import reference_reason
+                reason=reference_reason(review)
+                if reason:raise FastQualityFallback(reason,retry_reference=True)
             checked=export.GLBEditor(final)
             export._validate_float_accessor_bounds(checked)
             skin_audit=export._validate_xiv_weighted_bone_budget(checked)
@@ -475,7 +514,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     "target_body_materials_by_slot":{k:sorted(v) for k,v in target_materials.items()},
                     "target_mesh_materials_by_slot":{k:list(v.values()) for k,v in target_mesh_materials.items()},
                     "solve":{"backend":BACKEND,"adaptive_optimizer":adaptive_optimizer,"optimization":diagnostic.get("optimization",[]),"cpu_projection":diagnostic.get("cpu_projection",{}),
-                             "full_reference_retry_reason":retry_reason,"reference_schedule_complete":full_schedule,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
+                             "fast_optimizer":fast_optimizer,"full_reference_retry_reason":retry_reason,"reference_schedule_complete":full_schedule,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
                              "omitted_redundant_anatomical_shells":omitted_overlay,"authored_foot_pose":foot_evidence,
                              "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement,
                              "motion_skinning":motion_report,"authored_seams":seam_report},
