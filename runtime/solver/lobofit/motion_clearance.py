@@ -71,6 +71,27 @@ def _pose_hits(v,w,f,probe,body):
     return np.unique(crossings(tri,body)[:,0])
 
 
+def changed_hits(before,after,body,known):
+    """Exact face witnesses, querying only triangles whose coordinates changed."""
+    changed=np.any(before!=after,axis=(1,2))
+    ids=np.flatnonzero(changed)
+    if not len(ids):return np.asarray(known,dtype=int)
+    hit=crossings(after[ids],body)
+    return np.unique(np.r_[np.asarray(known)[~changed[np.asarray(known,dtype=int)]],ids[np.unique(hit[:,0])]]).astype(int)
+
+
+def changed_pairs(old_a,old_b,new_a,new_b,known):
+    """Exact pair witnesses, without re-testing unchanged triangle pairs."""
+    ca=np.any(old_a!=new_a,axis=(1,2));cb=np.any(old_b!=new_b,axis=(1,2))
+    ia=np.flatnonzero(ca);ib=np.flatnonzero(cb);stable=np.flatnonzero(~ca)
+    out={(i,j) for i,j in known if not ca[i] and not cb[j]}
+    if len(ia):
+        out.update((int(ia[i]),int(j)) for i,j in crossings(new_a[ia],new_b))
+    if len(stable) and len(ib):
+        out.update((int(stable[i]),int(ib[j])) for i,j in crossings(new_a[stable],new_b[ib]))
+    return out
+
+
 def clearance_candidate(source,fit,W,source_body,target_body,probes,source_hits,locked,max_mm=2.):
     """Move only source-attached or lost-clearance cloth, less than 2 mm.
 
@@ -90,16 +111,17 @@ def clearance_candidate(source,fit,W,source_body,target_body,probes,source_hits,
     # Entire chart groups must agree on whether they can move.
     forbidden=np.unique(raw[~allowed]);allowed[np.isin(raw,forbidden)]=False
     graph=_connectivity(F,raw,P,first)
-    old=[_pose_hits(P,W,F,probe,body) for probe,body in probes]
+    base_tri=[posed(P,W,probe[1],probe[2],probe[3],probe[4])[F] for probe,_ in probes]
+    old=[np.unique(crossings(tri,body)[:,0]) for tri,(_,body) in zip(base_tri,probes)]
     before=[len(np.setdiff1d(h,s)) for h,s in zip(old,source_hits)]
     if not sum(before):return P,None
     Q=P.copy();accum=np.zeros(len(P));best=P.copy();best_counts=before;best_total=sum(before)
     for _ in range(3):
         need=np.zeros(len(P))
-        for (probe,body),src in zip(probes,source_hits):
+        for (probe,body),src,base,h0 in zip(probes,source_hits,base_tri,old):
             _,pivot,cols,R,offset=probe
             v=posed(Q,W,pivot,cols,R,offset)
-            hit=np.setdiff1d(np.unique(crossings(v[F],body)[:,0]),src)
+            hit=np.setdiff1d(changed_hits(base,v[F],body,h0),src)
             if not len(hit):continue
             tri=v[F[hit]]
             pts=np.concatenate((tri,(tri+tri[:,[1,2,0]])*.5,tri.mean(1)[:,None,:]),axis=1)
@@ -125,7 +147,8 @@ def clearance_candidate(source,fit,W,source_body,target_body,probes,source_hits,
         if not np.any(move>1e-7):break
         Q+=norm*move[:,None];accum+=move
         Q=Q[first][raw]
-        counts=[len(np.setdiff1d(_pose_hits(Q,W,F,probe,body),s)) for (probe,body),s in zip(probes,source_hits)]
+        counts=[len(np.setdiff1d(changed_hits(base,posed(Q,W,p[1],p[2],p[3],p[4])[F],body,h0),src))
+                for (p,body),src,base,h0 in zip(probes,source_hits,base_tri,old)]
         if (sum(counts)<best_total and all(a<=b for a,b in zip(counts,before))
                 and _check(P,Q,F,rest)):
             best=Q.copy();best_counts=counts;best_total=sum(counts)
@@ -153,7 +176,7 @@ def _attachment_candidate(source, guide, guide_weights, guide_displacement, base
 
 def _contact_safe(source_a,source_b,old_a,old_b,new_a,new_b,fa,fb):
     before=set(map(tuple,crossings(old_a,old_b).tolist()))
-    after=set(map(tuple,crossings(new_a,new_b).tolist()))
+    after=changed_pairs(old_a,old_b,new_a,new_b,before)
     if not (after-before):return True
     authored=set(map(tuple,crossings(source_a,source_b).tolist()))
     if not authored or len(after)>max(len(before),len(authored)):return False
@@ -211,47 +234,81 @@ def refine(original,positions,skinning,target_glb,source_body,target_body,capaci
                 break
     if not updates:return {},{}
     rest=tv[tf]
-    # Whole-outfit gates: no new rest crossings, no new self-crossing or
-    # inverted triangles. Motion is tested again after propagation.
-    moved={n:x["positions"] for n,x in updates.items() if not np.array_equal(x["positions"],positions[n].astype(np.float32))}
-    if any(not _check(positions[n],v,source[n]["F"],rest) for n,v in moved.items()):return {},{}
-    from itertools import combinations
-    for a,b in combinations(names,2):
-        if a not in moved and b not in moved:continue
-        fa,fb=source[a]["F"],source[b]["F"]
-        if not _contact_safe(source[a]["V"][fa],source[b]["V"][fb],
-                             positions[a][fa],positions[b][fb],
-                             moved.get(a,positions[a])[fa],moved.get(b,positions[b])[fb],fa,fb):
-            return {},{}
-    # Recheck full posed anatomy and neighbouring cloth after propagating
-    # attachment movement. A body correction cannot trade clipping for a
-    # new penetration of decorative layers in the same stress pose.
-    from itertools import combinations
-    for p,prior_body,body in all_probe:
-        _,pivot,cols,R,offset=p
-        old_tri={};new_tri={}
-        for n in names:
-            d=source[n];previous=skinning[n]["weights"]
-            x=updates.get(n,{"positions":positions[n],"weights":previous})
-            old_v=posed(positions[n],previous,pivot,cols,R,offset)
-            new_v=posed(x["positions"],x["weights"],pivot,cols,R,offset)
-            old_tri[n]=old_v[d["F"]];new_tri[n]=new_v[d["F"]]
-            if n not in updates or np.array_equal(old_v,new_v):continue
-            old=np.unique(crossings(old_tri[n],body)[:,0])
-            new=np.unique(crossings(new_tri[n],body)[:,0])
-            if len(new)>len(old):return {},{}
-            if n in moved:
-                def inward(v):
-                    _,_,signed,distance,_=closest_surface(v,body)
-                    return np.count_nonzero((signed<-.0001)&(distance<.012))
-                if inward(new_v)>inward(old_v):return {},{}
+
+    def validate(trial):
+        from itertools import combinations
+        moved={n:x["positions"] for n,x in trial.items()
+               if not np.array_equal(x["positions"],positions[n].astype(np.float32))}
+        if any(not _check(positions[n],v,source[n]["F"],rest) for n,v in moved.items()):return None
         for a,b in combinations(names,2):
-            if a not in updates and b not in updates:continue
-            if np.array_equal(old_tri[a],new_tri[a]) and np.array_equal(old_tri[b],new_tri[b]):continue
-            av,bv=new_tri[a],new_tri[b]
-            if np.any(av.max((0,1))<bv.min((0,1))) or np.any(bv.max((0,1))<av.min((0,1))):continue
-            da,db=source[a],source[b]
-            sa=posed(da["V"],da["W"],pivot,cols,R,offset)[da["F"]]
-            sb=posed(db["V"],db["W"],pivot,cols,R,offset)[db["F"]]
-            if not _contact_safe(sa,sb,old_tri[a],old_tri[b],av,bv,da["F"],db["F"]):return {},{}
-    return updates,records
+            if a not in moved and b not in moved:continue
+            fa,fb=source[a]["F"],source[b]["F"]
+            if not _contact_safe(source[a]["V"][fa],source[b]["V"][fb],
+                                 positions[a][fa],positions[b][fb],
+                                 moved.get(a,positions[a])[fa],moved.get(b,positions[b])[fb],fa,fb):
+                return None
+        relative={n:[0,0] for n in trial if "source_relative_before" in records[n]}
+        # Recheck full posed anatomy and neighbouring cloth after propagating
+        # attachment movement. A body correction cannot trade clipping for
+        # a new penetration of decorative layers in the same stress pose.
+        for p,prior_body,body in all_probe:
+            _,pivot,cols,R,offset=p
+            old_tri={};new_tri={}
+            for n in names:
+                d=source[n];previous=skinning[n]["weights"]
+                x=trial.get(n,{"positions":positions[n],"weights":previous})
+                old_v=posed(positions[n],previous,pivot,cols,R,offset)
+                new_v=posed(x["positions"],x["weights"],pivot,cols,R,offset)
+                old_tri[n]=old_v[d["F"]];new_tri[n]=new_v[d["F"]]
+                if n not in trial:continue
+                if np.array_equal(old_v,new_v) and n not in relative:continue
+                old=np.unique(crossings(old_tri[n],body)[:,0])
+                new=changed_hits(old_tri[n],new_tri[n],body,old)
+                if len(new)>len(old):return None
+                if n in relative:
+                    src=_pose_hits(d["V"],d["W"],d["F"],p,prior_body)
+                    before=len(np.setdiff1d(old,src));after=len(np.setdiff1d(new,src))
+                    if after>before:return None
+                    relative[n][0]+=before;relative[n][1]+=after
+                if n in moved:
+                    changed_vertices=np.any(old_v!=new_v,axis=1)
+                    def inward(v):
+                        if not np.any(changed_vertices):return 0
+                        _,_,signed,distance,_=closest_surface(v[changed_vertices],body)
+                        return np.count_nonzero((signed<-.0001)&(distance<.012))
+                    if inward(new_v)>inward(old_v):return None
+            for a,b in combinations(names,2):
+                if a not in trial and b not in trial:continue
+                if np.array_equal(old_tri[a],new_tri[a]) and np.array_equal(old_tri[b],new_tri[b]):continue
+                av,bv=new_tri[a],new_tri[b]
+                if np.any(av.max((0,1))<bv.min((0,1))) or np.any(bv.max((0,1))<av.min((0,1))):continue
+                da,db=source[a],source[b]
+                sa=posed(da["V"],da["W"],pivot,cols,R,offset)[da["F"]]
+                sb=posed(db["V"],db["W"],pivot,cols,R,offset)[db["F"]]
+                if not _contact_safe(sa,sb,old_tri[a],old_tri[b],av,bv,da["F"],db["F"]):return None
+        if relative and not any(b<a for a,b in relative.values()):return None
+        checked={n:dict(records[n]) for n in trial}
+        for n,row in checked.items():
+            row["max_displacement_mm"]=float(np.linalg.norm(trial[n]["positions"]-positions[n],axis=1).max()*1000)
+            if n in relative:
+                row["source_relative_before"],row["source_relative_after"]=relative[n]
+                row["no_sampled_pose_worsened"]=True
+        return checked
+
+    # A full correction can press into a nearby authored layer in motion.
+    # Retain the largest safe fraction instead of throwing away every gain.
+    for fraction in (1.,.75,.5,.25):
+        if fraction==1.:
+            trial=updates
+        else:
+            trial={}
+            for n,x in updates.items():
+                baseline=skinning[n]["weights"]
+                w=_packed(baseline+fraction*(x["weights"]-baseline),capacity(n),baseline)
+                v=(positions[n]+fraction*(x["positions"]-positions[n])).astype(np.float32)
+                trial[n]={"positions":v,"weights":w}
+        checked=validate(trial)
+        if checked is not None:
+            for r in checked.values():r["accepted_fraction"]=fraction
+            return trial,checked
+    return {},{}

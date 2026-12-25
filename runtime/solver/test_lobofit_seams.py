@@ -88,3 +88,16 @@ def test_pose_clearance_local_allowance_does_not_change_rest_topology():
     assert not len(crossings(candidate[faces],shifted))
     assert not len(crossings(candidate[faces],v[f]))
     assert np.max(np.linalg.norm(candidate-p,axis=1))<=.00201
+
+
+def test_incremental_pose_witnesses_equal_full_queries():
+    from lobofit.motion_clearance import changed_hits,changed_pairs
+    from surface_distance import crossings
+    body=np.array([[[-1,-1,0],[1,-1,0],[1,1,0]],[[-1,-1,0],[1,1,0],[-1,1,0]]],float)
+    old=np.array([[[-.4,-.3,-.1],[-.1,-.3,.1],[-.1,.2,.1]],[[.1,.1,.1],[.4,.1,.1],[.4,.4,.1]]])
+    new=old.copy();new[0,:,2]+=.3;new[1,0,2]-=.2
+    known=np.unique(crossings(old,body)[:,0])
+    assert np.array_equal(changed_hits(old,new,body,known),np.unique(crossings(new,body)[:,0]))
+    body2=body.copy();body2[1,:,2]+=.15
+    pairs=set(map(tuple,crossings(old,body).tolist()))
+    assert changed_pairs(old,body,new,body2,pairs)==set(map(tuple,crossings(new,body2).tolist()))
