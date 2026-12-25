@@ -415,6 +415,13 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
                         for n,row in stress_report.items():
                             motion_refinement_report.setdefault(n,{})["soft_tissue_stress"]=row
                         print(f"[LoBoFit] Soft-tissue and combined-pose clearance refined {len(stress_fixed)} garment mesh(es).",file=sys.stderr,flush=True)
+                    from .motion_detail import refine as refine_detail
+                    draftP={n:refined.get(n,{}).get("positions",p)for n,p in positions.items()}
+                    draftS={n:dict(skinning[n],weights=refined.get(n,{}).get("weights",skinning[n]["weights"]))for n in positions}
+                    detail_fixed,detail_report=refine_detail(original,draftP,draftS,motion_target,motion_src,motion_tgt,external)
+                    if detail_fixed:
+                        refined.update(detail_fixed)
+                        for n,row in detail_report.items():motion_refinement_report.setdefault(n,{})["source_clear_motion_detail"]=row
                     if refined:
                         adjusted={n:r["positions"] for n,r in refined.items()
                                   if not np.array_equal(r["positions"],positions[n].astype(np.float32))}

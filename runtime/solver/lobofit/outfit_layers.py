@@ -261,4 +261,22 @@ def repair(rows,batch,export,sources,fitted):
                             "sampled_poses":poses,"pose_crossings_removed":removed,
                             "maximum_adjustment_mm":max(float(np.linalg.norm(v-initial[k],axis=1).max()*1000)for k,v in {**proposal,**margin}.items())})
             break
+    # A source-separated pair can be clean at rest yet clip only under its
+    # own cloth controls. This pass is deliberately independent of the rest
+    # contact entry gate, and preserves a source-authorized inner standoff.
+    from .layer_gap import repair as repair_gap
+    for outer,inner in ((a,b)for a in sources for b in sources if a[0]!=b[0]):
+        data=sources[outer];other=sources[inner]
+        if not any(n.startswith("j_sk_") and np.any(data["W"][:,i]>.01) for i,n in enumerate(data["joint_names"])):continue
+        if np.any(data["V"].max(0)+.008<other["V"].min(0))or np.any(other["V"].max(0)+.008<data["V"].min(0)):continue
+        if context is None:context=_poses(rows,fitted)
+        changes,detail=repair_gap(rows,batch,export,sources,fitted,baseline,outer,inner,locks,context)
+        if not changes:continue
+        baseline.update(changes)
+        report=next((r for r in reports if r.get("outer_slot")==batch[outer[0]].get("model_slot")and r.get("outer")==outer[1] and r.get("inner_slot")==batch[inner[0]].get("model_slot")and r.get("inner")==inner[1]),None)
+        if report is None:
+            report={"outer_slot":batch[outer[0]].get("model_slot"),"outer":outer[1],"inner_slot":batch[inner[0]].get("model_slot"),"inner":inner[1],"rest_crossings_removed":0}
+            reports.append(report)
+        report["cloth_control_clearance"]=detail
+        report["maximum_adjustment_mm"]=max(report.get("maximum_adjustment_mm",0.),max(float(np.linalg.norm(v-initial[k],axis=1).max()*1000)for k,v in changes.items()))
     return {k:v for k,v in baseline.items()if not np.array_equal(v,initial[k])},reports
