@@ -16,8 +16,7 @@ import sys
 import numpy as np
 
 from .seams import cross_domain_edges, seam_groups, relax_boundary
-from surface_distance import closest_surface, crossings
-from final_geometry_review import _nonadjacent
+from surface_distance import closest_surface
 
 
 def _read(p):return json.loads(p.read_text(encoding="utf-8-sig"))
@@ -99,22 +98,10 @@ def _anatomy(g,report):
 
 
 def _check(before,after,faces,body):
-    old=before[faces];new=after[faces]
-    hit_before=set(map(tuple,crossings(old,body).tolist()))
-    hit_after=set(map(tuple,crossings(new,body).tolist()))
-    if hit_after-hit_before:return False
-    moved=np.linalg.norm(after-before,axis=1)>1e-7
-    if moved.any():
-        old_s=closest_surface(before[moved],body)[2]
-        new_s=closest_surface(after[moved],body)[2]
-        if np.any(new_s<np.minimum(old_s,-1e-5)-1e-6):return False
-    a,b,c=old.transpose(1,0,2);x,y,z=new.transpose(1,0,2)
-    normals=np.cross(b-a,c-a);updated=np.cross(y-x,z-x)
-    valid=np.linalg.norm(normals,axis=1)>1e-12
-    if np.any(np.sum(normals[valid]*updated[valid],axis=1)<=0):return False
-    old_self=set(map(tuple,_nonadjacent(before.astype(float),faces).tolist()))
-    new_self=set(map(tuple,_nonadjacent(after.astype(float),faces).tolist()))
-    return not (new_self-old_self)
+    # Check precisely the changed faces, including the same self-contact,
+    # winding and signed-clearance witnesses as the full-mesh test.
+    from .local_check import check
+    return check(before,after,faces,body)
 
 
 def _no_new_layer_contacts(sources,baseline,changed):
@@ -126,11 +113,101 @@ def _no_new_layer_contacts(sources,baseline,changed):
         new_a,new_b=changed.get(a,baseline[a])[fa],changed.get(b,baseline[b])[fb]
         # Disjoint bounding boxes guarantee no transverse crossing.
         if np.any(new_a.max((0,1))<new_b.min((0,1))) or np.any(new_b.max((0,1))<new_a.min((0,1))):continue
-        old=set(map(tuple,crossings(old_a,old_b).tolist()))
-        new=set(map(tuple,crossings(new_a,new_b).tolist()))
-        if new-old:return False
+        from .contact_delta import new_pairs
+        if new_pairs(old_a,old_b,new_a,new_b):return False
     return True
 
+
+def _narrow_join_motion_safe(rows,fitted,changed,batch,export):
+    """The local join cannot introduce a new contact in sampled poses."""
+    from .motion_skin import surface,pose_probes,posed,_remap
+    from surface_distance import crossed_faces
+    from .contact_delta import new_pairs
+    from itertools import combinations
+    names=sorted({n for d in fitted.values() for n in d["joint_names"]})
+    if not names:return True
+    weights={k:_remap(d,names) for k,d in fitted.items()}
+    probes={}
+    anatomy={}
+    for p,(_,_,_,dst,report,_) in rows.items():
+        probes[p]={(a,r.tobytes(),o.tobytes()):(a,pi,c,r,o)
+                   for a,pi,c,r,o in pose_probes(dst,names)}
+        if not any(k[0]==p for k in changed):continue
+        body_names=[r["name"] for r in report.get("transplant",{}).get("inserted",[])]
+        anatomy[p]=surface(dst,body_names,names)
+        if anatomy[p] is None:
+            # Garment-only exports can use the prepared, contact-only target
+            # body witness. This never writes support geometry to the result.
+            parts=[];offset=0
+            for path in (batch[p].get("target_body_glbs") or {}).values():
+                path=Path(path)
+                if not path.is_file():continue
+                support=export.GLB(path)
+                part=surface(support,support.mesh_names(),names)
+                if part is None:continue
+                v,f,w=part;parts.append((v,f+offset,w));offset+=len(v)
+            if not parts:return False
+            anatomy[p]=tuple(np.vstack([part[i] for part in parts]) for i in range(3))
+    all_probes=set().union(*(set(x) for x in probes.values()))
+    for key in sorted(all_probes):
+        prior={};after={}
+        for k,d in fitted.items():
+            pr=probes[k[0]].get(key)
+            if pr is None:
+                prior[k]=after[k]=d["V"][d["F"]]
+                continue
+            old=posed(d["V"],weights[k],*pr[1:])[d["F"]]
+            prior[k]=old
+            if k not in changed:
+                after[k]=old;continue
+            new=posed(changed[k],weights[k],*pr[1:])[d["F"]]
+            after[k]=new
+            ids=np.flatnonzero(np.any(old!=new,axis=(1,2)))
+            if not len(ids):continue
+            v,f,w=anatomy[k[0]]
+            body=posed(v,w,*pr[1:])[f]
+            hit=crossed_faces(new[ids],body)
+            if len(hit) and len(np.setdiff1d(hit,crossed_faces(old[ids],body))):
+                return False
+        for a,b in combinations(fitted,2):
+            if a not in changed and b not in changed:continue
+            if new_pairs(prior[a],prior[b],after[a],after[b]):return False
+    return True
+
+
+def _choose_join(sources,fitted,pairs,groups,bodies,body,motion_safe):
+    """Try a bounded, smaller neighborhood without relaxing any gate."""
+    # Test a symmetric join first, then each original fitted model as a
+    # possible anchor authority. A seam attached to rigid hardware may
+    # require retaining the already valid side without any displacement.
+    alternatives=[None]+sorted({k[0] for g in groups for k,_ in g})
+    changed=None
+    baseline={k:v["V"] for k,v in fitted.items()}
+    chosen_radius=None
+    for shared_push in (None,0.,.0005,.001,.002,.004):
+        for radius in (.04,.02,.01):
+            for owner in alternatives:
+                anchors={}
+                for group in groups:
+                    preferred=[fitted[k]["V"][i] for k,i in group if k[0]==owner]
+                    p=np.mean(preferred or [fitted[k]["V"][i] for k,i in group],axis=0)
+                    if shared_push is not None:
+                        q,n,s,_,_=closest_surface(p[None],body)
+                        if s[0]<shared_push:p=p+n[0]*(shared_push-s[0])
+                    for k,i in group:anchors.setdefault(k,{})[i]=p.astype(np.float32)
+                proposed={k:relax_boundary(sources[k],fitted[k]["V"],a,radius=radius) for k,a in anchors.items()}
+                if not all(np.linalg.norm(proposed[a][i]-proposed[b][j])<=1e-7 for a,i,b,j in pairs):
+                    continue
+                if (all(_check(fitted[k]["V"],v,sources[k]["F"],bodies[k[0]]) for k,v in proposed.items())
+                        and _no_new_layer_contacts(sources,baseline,proposed)):
+                    # A tighter propagation region must still pass the
+                    # articulated check; it is not a relaxed quality gate.
+                    if radius!=.04 and not motion_safe(proposed):
+                        continue
+                    changed=proposed;chosen_radius=radius;break
+            if changed is not None:break
+        if changed is not None:break
+    return changed,chosen_radius
 
 def reconcile(batch,export):
     rows={};sources={};fitted={};groups_by_model={}
@@ -166,26 +243,9 @@ def reconcile(batch,export):
     if all(np.linalg.norm(fitted[a]["V"][i]-fitted[b]["V"][j])<=1e-7 for a,i,b,j in pairs):
         return False
     body=np.vstack([row[-1] for row in rows.values()])
-    # Test a symmetric join first, then each original fitted model as a
-    # possible anchor authority. A seam attached to rigid hardware may
-    # require retaining the already valid side without any displacement.
-    alternatives=[None]+sorted({k[0] for g in groups for k,_ in g})
-    changed=None
-    for shared_push in (None,0.,.0005,.001,.002,.004):
-        for owner in alternatives:
-            anchors={}
-            for group in groups:
-                preferred=[fitted[k]["V"][i] for k,i in group if k[0]==owner]
-                p=np.mean(preferred or [fitted[k]["V"][i] for k,i in group],axis=0)
-                if shared_push is not None:
-                    q,n,s,_,_=closest_surface(p[None],body)
-                    if s[0]<shared_push:p=p+n[0]*(shared_push-s[0])
-                for k,i in group:anchors.setdefault(k,{})[i]=p.astype(np.float32)
-            proposed={k:relax_boundary(sources[k],fitted[k]["V"],a) for k,a in anchors.items()}
-            if (all(_check(fitted[k]["V"],v,sources[k]["F"],rows[k[0]][-1]) for k,v in proposed.items())
-                    and _no_new_layer_contacts(sources,{k:v["V"] for k,v in fitted.items()},proposed)):
-                changed=proposed;break
-        if changed is not None:break
+    changed,chosen_radius=_choose_join(sources,fitted,pairs,groups,
+        {p:row[-1] for p,row in rows.items()},body,
+        lambda proposed:_narrow_join_motion_safe(rows,fitted,proposed,batch,export))
     if changed is None:
         raise ValueError("Cannot preserve the source cross-model garment seam without creating new intersections")
     with TemporaryDirectory(prefix="outfit-seams-",dir=next(iter(rows.values()))[0].parent) as tmp:
@@ -201,7 +261,7 @@ def reconcile(batch,export):
                 if not np.array_equal(checked.data(n)["V"].astype(np.float32),v):raise ValueError("Cross-model seam export changed position storage")
                 if not np.array_equal(checked.data(n)["W"],dst.data(n)["W"]):raise ValueError("Cross-model seam export changed authored skinning")
             export._validate_xiv_weighted_bone_budget(export.GLBEditor(stage))
-            report["solve"]["cross_model_seams"]={"joined_edges":len(pairs)//2,"joined_vertices":len(groups),"max_adjustment_mm":max(float(np.linalg.norm(pos[n]-dst.data(n)["V"],axis=1).max()*1000) for n in pos)}
+            report["solve"]["cross_model_seams"]={"joined_edges":len(pairs)//2,"joined_vertices":len(groups),"relaxation_radius_mm":chosen_radius*1000,"max_adjustment_mm":max(float(np.linalg.norm(pos[n]-dst.data(n)["V"],axis=1).max()*1000) for n in pos)}
             stage_rep=stage.with_suffix(".json");stage_rep.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
             staged.append((stage,out,stage_rep,rep))
         for a,b,c,d in staged:a.replace(b);c.replace(d)
