@@ -166,3 +166,49 @@ def test_face_only_crossings_matches_random_and_near_contact_cases():
     a=np.array([[[0.,0.,-1.],[0.,0.,1.],[1.,0.,1.]]])
     b=np.array([[[1e-11,-1.,0.],[1.,-1.,0.],[1e-11,1.,0.]],[[0.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]])
     assert np.array_equal(crossed_faces(a,b),np.unique(crossings(a,b)[:,0]))
+
+
+def test_batch_join_shrinks_neighborhood_when_broad_relaxation_hits_another_layer():
+    from lobofit.seams import cross_domain_edges,seam_groups,relax_boundary
+    from lobofit.batch_seams import _choose_join,_check,_no_new_layer_contacts
+    def grid(xs,ys,z):
+        v=np.array([[x,y,z] for y in ys for x in xs],np.float32)
+        f=[]
+        for y in range(len(ys)-1):
+            for x in range(len(xs)-1):
+                i=y*len(xs)+x;j=i+len(xs)
+                f.extend(((i,i+1,j+1),(i,j+1,j)))
+        return {"V":v,"F":np.array(f)}
+    ys=np.linspace(-.02,.02,5)
+    left=grid(np.linspace(-.05,0,11),ys,.01)
+    right=grid(np.linspace(0,.05,11),ys,.01)
+    # Separate thin layers lie outside the 20 mm join neighborhood.
+    # Either broad anchor authority moves the opposite side into one.
+    left_obstacle=grid([-.046,-.023],[-.025,.025],.0102)
+    right_obstacle=grid([.023,.046],[-.025,.025],.0138)
+    sources={("left","cloth"):left,("right","cloth"):right,
+             ("left","trim"):left_obstacle,("right","trim"):right_obstacle}
+    fitted={k:dict(d,V=d["V"].copy()) for k,d in sources.items()}
+    fitted["right","cloth"]["V"][:,2]+=.004
+    pairs=[q for q in cross_domain_edges(sources) if q[0][0]!=q[2][0]]
+    groups=seam_groups(pairs,sources)
+    body=grid([-.2,.2],[-.2,.2],-.02)
+    body=body["V"][body["F"]]
+    baseline={k:d["V"] for k,d in fitted.items()}
+    anchors={}
+    for group in groups:
+        p=np.mean([baseline[k][i] for k,i in group],axis=0)
+        for k,i in group:anchors.setdefault(k,{})[i]=p
+    broad={k:relax_boundary(sources[k],baseline[k],v,.04) for k,v in anchors.items()}
+    assert not _no_new_layer_contacts(sources,baseline,broad)
+    checked=[]
+    def motion_safe(proposal):
+        checked.append(proposal)
+        return True
+    proposed,radius=_choose_join(sources,fitted,pairs,groups,{"left":body,"right":body},body,motion_safe)
+    assert radius==.02 and checked
+    assert all(np.array_equal(proposed[a][i],proposed[b][j]) for a,i,b,j in pairs)
+    assert all(_check(baseline[k],v,sources[k]["F"],body) for k,v in proposed.items())
+    assert _no_new_layer_contacts(sources,baseline,proposed)
+    rejected,radius=_choose_join(sources,fitted,pairs,groups,{"left":body,"right":body},body,lambda proposed:False)
+    assert rejected is None and radius is None
