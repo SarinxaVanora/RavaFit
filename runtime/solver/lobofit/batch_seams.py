@@ -238,16 +238,23 @@ def reconcile(batch,export):
             key=(p,name);sources[key]=src.data(name);fitted[key]=dst.data(name)
     pairs=cross_domain_edges(sources)
     pairs=[pair for pair in pairs if pair[0][0]!=pair[2][0]]
-    if not pairs:return False
     groups=seam_groups(pairs,sources)
-    if all(np.linalg.norm(fitted[a]["V"][i]-fitted[b]["V"][j])<=1e-7 for a,i,b,j in pairs):
-        return False
-    body=np.vstack([row[-1] for row in rows.values()])
-    changed,chosen_radius=_choose_join(sources,fitted,pairs,groups,
-        {p:row[-1] for p,row in rows.items()},body,
-        lambda proposed:_narrow_join_motion_safe(rows,fitted,proposed,batch,export))
-    if changed is None:
-        raise ValueError("Cannot preserve the source cross-model garment seam without creating new intersections")
+    changed={};chosen_radius=None
+    if pairs and not all(np.linalg.norm(fitted[a]["V"][i]-fitted[b]["V"][j])<=1e-7 for a,i,b,j in pairs):
+        body=np.vstack([row[-1] for row in rows.values()])
+        changed,chosen_radius=_choose_join(sources,fitted,pairs,groups,
+            {p:row[-1] for p,row in rows.items()},body,
+            lambda proposed:_narrow_join_motion_safe(rows,fitted,proposed,batch,export))
+        if changed is None:
+            raise ValueError("Cannot preserve the source cross-model garment seam without creating new intersections")
+    seam_changed=set(changed)
+    from .outfit_layers import repair
+    working={k:dict(d,V=changed.get(k,d["V"]))for k,d in fitted.items()}
+    layers,layer_report=repair(rows,batch,export,sources,working)
+    changed.update(layers)
+    if not changed:return False
+    if any(np.linalg.norm(changed.get(a,fitted[a]["V"])[i]-changed.get(b,fitted[b]["V"])[j])>1e-7 for a,i,b,j in pairs):
+        raise ValueError("Outfit layer refinement changed an authored garment join")
     with TemporaryDirectory(prefix="outfit-seams-",dir=next(iter(rows.values()))[0].parent) as tmp:
         staged=[]
         for p,(out,rep,src,dst,report,body) in rows.items():
@@ -261,11 +268,17 @@ def reconcile(batch,export):
                 if not np.array_equal(checked.data(n)["V"].astype(np.float32),v):raise ValueError("Cross-model seam export changed position storage")
                 if not np.array_equal(checked.data(n)["W"],dst.data(n)["W"]):raise ValueError("Cross-model seam export changed authored skinning")
             export._validate_xiv_weighted_bone_budget(export.GLBEditor(stage))
-            report["solve"]["cross_model_seams"]={"joined_edges":len(pairs)//2,"joined_vertices":len(groups),"relaxation_radius_mm":chosen_radius*1000,"max_adjustment_mm":max(float(np.linalg.norm(pos[n]-dst.data(n)["V"],axis=1).max()*1000) for n in pos)}
+            if any(k[0]==p for k in seam_changed):
+                report["solve"]["cross_model_seams"]={"joined_edges":len(pairs)//2,"joined_vertices":len(groups),"relaxation_radius_mm":chosen_radius*1000,"max_adjustment_mm":max(float(np.linalg.norm(pos[n]-dst.data(n)["V"],axis=1).max()*1000) for n in pos if (p,n) in seam_changed)}
+            if any(k[0]==p for k in layers):
+                report["solve"]["outfit_layer_clearance"]=layer_report
             stage_rep=stage.with_suffix(".json");stage_rep.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
             staged.append((stage,out,stage_rep,rep))
         for a,b,c,d in staged:a.replace(b);c.replace(d)
-    print(f"[LoBoFit] Preserved {len(groups)} cross-model garment seam vertices.",file=sys.stderr,flush=True)
+    if seam_changed:
+        print(f"[LoBoFit] Preserved {len(groups)} cross-model garment seam vertices.",file=sys.stderr,flush=True)
+    if layer_report:
+        print(f"[LoBoFit] Restored clearance for {len(layer_report)} cross-model garment layer pair(s).",file=sys.stderr,flush=True)
     return True
 
 

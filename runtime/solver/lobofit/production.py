@@ -404,6 +404,17 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
                         proposed,quality_report=quality_refit(original,draftP,draftS,motion_target,motion_src,motion_tgt,capacity,external,uv)
                         refined.update(proposed)
                         motion_refinement_report.update(quality_report)
+                    # Large soft-tissue and combined upper-body motion can
+                    # exceed the single-joint moderate QA sweeps.
+                    from .stress_refit import refine as refine_stress
+                    draftP={n:refined.get(n,{}).get("positions",p) for n,p in positions.items()}
+                    draftS={n:dict(skinning[n],weights=refined.get(n,{}).get("weights",skinning[n]["weights"])) for n in positions}
+                    stress_fixed,stress_report=refine_stress(original,draftP,draftS,motion_target,motion_src,motion_tgt,capacity,external)
+                    if stress_fixed:
+                        refined.update(stress_fixed)
+                        for n,row in stress_report.items():
+                            motion_refinement_report.setdefault(n,{})["soft_tissue_stress"]=row
+                        print(f"[LoBoFit] Soft-tissue and combined-pose clearance refined {len(stress_fixed)} garment mesh(es).",file=sys.stderr,flush=True)
                     if refined:
                         adjusted={n:r["positions"] for n,r in refined.items()
                                   if not np.array_equal(r["positions"],positions[n].astype(np.float32))}
