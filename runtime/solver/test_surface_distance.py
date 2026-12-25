@@ -51,3 +51,43 @@ def test_transverse_contacts_ignore_coplanar_faces_and_touches():
     np.testing.assert_array_equal(crossings(np.vstack((tri + 1, tri)), wall), [[1, 0]])
     assert not len(crossings(tri, tri))
     assert not len(crossings(wall + [0, 0, .1], tri))
+
+
+def test_refitted_tree_is_exact_after_pose_and_triangle_reordering():
+    from surface_distance import _index, _query, crossed_faces, crossings
+    rng = np.random.default_rng(498)
+    points = rng.normal(size=(88, 3))
+    a = rng.normal(size=(50, 3, 3))
+    base = rng.normal(size=(257, 3, 3))
+    for triangles in (base, base + rng.normal(size=base.shape) * .002,
+                      base[::-1], base * 4., base + 10, base):
+        p, n, s, d, ids = closest_surface(points, triangles)
+        original = _index(triangles.tobytes())
+        expected, faces = _query(points, *original)
+        np.testing.assert_array_equal(p, expected)
+        np.testing.assert_array_equal(ids, faces)
+        np.testing.assert_array_equal(n, original[1][faces])
+        np.testing.assert_array_equal(s, np.einsum("ij,ij->i", points - expected, original[1][faces]))
+        np.testing.assert_array_equal(d, np.linalg.norm(points - expected, axis=1))
+        np.testing.assert_array_equal(crossed_faces(a, triangles),
+                                      np.unique(crossings(a, triangles)[:, 0]))
+
+
+def test_refit_bounds_cover_every_triangle_and_bound_cache_memory():
+    from surface_distance import (_refit_index, _refit_templates, _refit_values,
+                                  _REFIT_TEMPLATE_BYTES, _REFIT_VALUE_BYTES)
+    rng = np.random.default_rng(67)
+    for count in (8, 33, 81, 127, 257, 503, 101, 95, 283):
+        base = rng.normal(size=(count, 3, 3))
+        for t in (base, base + .015, base * 1.1):
+            tri, _, nodes, bounds, indices, _ = _refit_index(t.tobytes())
+            for i, (left, right, start, stop) in enumerate(nodes):
+                if left < 0:
+                    leaf = tri[indices[start:stop]]
+                    np.testing.assert_array_equal(bounds[i, 0], leaf.min((0, 1)))
+                    np.testing.assert_array_equal(bounds[i, 1], leaf.max((0, 1)))
+                else:
+                    np.testing.assert_array_equal(bounds[i, 0], np.minimum(bounds[left, 0], bounds[right, 0]))
+                    np.testing.assert_array_equal(bounds[i, 1], np.maximum(bounds[left, 1], bounds[right, 1]))
+        assert len(_refit_values) <= 6 and sum(row[1] for row in _refit_values.values()) <= _REFIT_VALUE_BYTES
+        assert len(_refit_templates) <= 8 and sum(row[1] for row in _refit_templates.values()) <= _REFIT_TEMPLATE_BYTES
