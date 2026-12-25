@@ -101,3 +101,68 @@ def test_incremental_pose_witnesses_equal_full_queries():
     body2=body.copy();body2[1,:,2]+=.15
     pairs=set(map(tuple,crossings(old,body).tolist()))
     assert changed_pairs(old,body,new,body2,pairs)==set(map(tuple,crossings(new,body2).tolist()))
+
+
+def test_local_source_supported_weight_refinement_resolves_pose_without_moving_cloth(monkeypatch):
+    import lobofit.motion_clearance as mc
+    from lobofit.motion_skin import posed
+    from surface_distance import crossings
+    v=np.array([[-.03,-.03,0],[.03,-.03,0],[.03,.03,0],[-.03,.03,0]],float)
+    f=np.array([[0,1,2],[0,2,3]],int)
+    src_body=(v,f,np.tile([.8,.2],(4,1)))
+    tgt_body=(v,f,np.tile([.6,.4],(4,1)))
+    p=np.array([[-.01,-.01,.0005],[.01,-.01,.0016],[0,.01,.0016]],float)
+    cloth={"V":p,"F":np.array([[0,1,2]]),"W":np.tile([.8,.2],(3,1)),"joint_names":["root","body"]}
+    class Model:
+        def __init__(self,data):self._data=data
+        def mesh_names(self):return ["authored"]
+        def data(self,name):return self._data
+    source=Model(cloth)
+    external=Model(dict(cloth,V=p+1))
+    skin={"authored":{"weights":cloth["W"].copy(),"joint_names":cloth["joint_names"],"stage":{}}}
+    probe=("body",np.zeros(3),[1],np.eye(3),np.array([0,0,.006]))
+    monkeypatch.setattr(mc,"pose_probes",lambda *args:[probe])
+    out,records=mc.refine_contact_weights(source,{"authored":p.copy()},skin,source,src_body,tgt_body,lambda n:4,[external])
+    assert records["authored"]["source_relative_before"]==1
+    assert records["authored"]["source_relative_after"]==0
+    assert records["authored"]["no_sampled_pose_worsened"]
+    posed_body=posed(v,tgt_body[2],*probe[1:])[f]
+    assert not len(crossings(posed(p,out["authored"],*probe[1:])[cloth["F"]],posed_body))
+    # Without independent counterpart information, protected open edges
+    # retain their source weights; do not introduce a possible seam split.
+    locked,_=mc.refine_contact_weights(source,{"authored":p.copy()},skin,source,src_body,tgt_body,lambda n:4)
+    assert locked=={}
+
+
+def test_thigh_physics_pose_probes_cover_translation_and_scaling():
+    from lobofit.motion_skin import pose_probes
+    class GLB:
+        js={"skins":[{"joints":[0],"inverseBindMatrices":0}],"nodes":[{"name":"iv_daitai_phys_l"}]}
+        def accessor(self,i):return np.eye(4,dtype=np.float32).reshape(1,16)
+    probes=pose_probes(GLB(),["iv_daitai_phys_l"])
+    assert len(probes)==8
+    assert sum(np.any(p[4]) for p in probes)==6
+    assert sum(not np.array_equal(p[3],np.eye(3)) for p in probes)==2
+
+
+def test_face_only_crossings_exactly_match_full_witnesses():
+    from surface_distance import crossings,crossed_faces
+    a=np.array([[[-.4,-.3,-.1],[-.1,-.3,.1],[-.1,.2,.1]],[[.1,.1,0],[.4,.1,0],[.1,.2,0]],[[.2,.2,.1],[.4,.2,.1],[.2,.4,.1]]])
+    b=np.array([[[-1,-1,0],[1,-1,0],[1,1,0]],[[-1,-1,0],[1,1,0],[-1,1,0]]],float)
+    assert np.array_equal(crossed_faces(a,b),np.unique(crossings(a,b)[:,0]))
+    assert np.array_equal(crossed_faces(b,a),np.unique(crossings(b,a)[:,0]))
+    assert not len(crossed_faces(a+8,b))
+
+
+def test_face_only_crossings_matches_random_and_near_contact_cases():
+    from surface_distance import crossings,crossed_faces
+    rng=np.random.default_rng(281)
+    for shift in (0.,.1,1.,1e-11):
+        a=rng.normal(size=(53,3,3))
+        b=rng.normal(size=(61,3,3))+shift
+        assert np.array_equal(crossed_faces(a,b),np.unique(crossings(a,b)[:,0]))
+    # A transverse edge within the original predicate's point tolerance
+    # must not be dropped merely because the individual AABBs separate.
+    a=np.array([[[0.,0.,-1.],[0.,0.,1.],[1.,0.,1.]]])
+    b=np.array([[[1e-11,-1.,0.],[1.,-1.,0.],[1e-11,1.,0.]],[[0.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]])
+    assert np.array_equal(crossed_faces(a,b),np.unique(crossings(a,b)[:,0]))

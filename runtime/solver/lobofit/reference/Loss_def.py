@@ -93,7 +93,7 @@ def compute_reg_feats(feats, method = 'mean'):
     return loss
 
 
-def compute_loss_collision(base_verts, base_norms, verts, d_thre=0.001, wei=None, if_gate=False):
+def compute_loss_collision(base_verts, base_norms, verts, d_thre=0.001, wei=None, if_gate=False, *, weight_sum=None):
 
     diff = verts - base_verts
     proj = diff * base_norms
@@ -104,7 +104,9 @@ def compute_loss_collision(base_verts, base_norms, verts, d_thre=0.001, wei=None
         if if_gate:
             gate = (cc > 0).to(cc.dtype)
             wei = wei * gate
-        sw = torch.sum(wei).clamp_min(1e-12)
+        # The production solver's hit weights are fixed within each
+        # collision phase. Reuse their exact normalizer only in that case.
+        sw = weight_sum if weight_sum is not None and not if_gate else torch.sum(wei).clamp_min(1e-12)
         loss = torch.sum(wei * cc) / sw
     else:
         loss = torch.sum(cc)

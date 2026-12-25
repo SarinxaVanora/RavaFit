@@ -57,12 +57,15 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
         bnn_rm = torch.isin(fit_focus, valid_abk_ids)
         gt_fit_id = torch.nonzero(bnn_rm, as_tuple=False).squeeze(1).to(torch.int32)
         gt_bnn_sdf_focus = gt_sdf_focus[gt_fit_id]
+        bone_weight_sum=hit_face_wei.sum().clamp_min(1e-12)
+        bone_fitness_weights=hit_face_wei[bnn_fit_focus]
     else:
         bnn_fit_focus = None
         gt_bnn_sdf_focus = None
 
     dhits_fidx, dhits_pnts, dhits_norms, dhits_weights = None, None, None, None
     dhits_update = False
+    distance_weight_sum = distance_fitness_weights = None
     garment_faces = mesh_topo.faces
 
     num_cc = (iterations - iter_update_hits) // update_factor
@@ -109,19 +112,22 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
         # collision penalty
         if itt < iter_update_hits:
             loss_collision, sdf = compute_loss_collision(base_verts=hit_body_verts, base_norms=hit_body_norms,
-                                                         verts=new_inv[valid_abk_ids, :], d_thre=0.008, wei=hit_face_wei)
+                                                         verts=new_inv[valid_abk_ids, :], d_thre=0.008, wei=hit_face_wei,
+                                                         weight_sum=bone_weight_sum)
             fit_sdf = sdf[bnn_fit_focus]
-            loss_fitness = compute_feats_loss(fit_sdf, gt_bnn_sdf_focus, hit_face_wei[bnn_fit_focus])
+            loss_fitness = compute_feats_loss(fit_sdf, gt_bnn_sdf_focus, bone_fitness_weights)
         else:
             if dhits_update is not True:
                 dhits_fidx, dhits_pnts, dhits_norms, dhits_weights = tar_body.query_pontential_collision(new_inv)
+                distance_weight_sum=dhits_weights.sum().clamp_min(1e-12)
+                distance_fitness_weights=dhits_weights[fit_focus]
                 dhits_update = True
             loss_collision, sdf = compute_loss_collision(base_verts=dhits_pnts,
                                                          base_norms=dhits_norms,
                                                          verts=new_inv,
-                                                         d_thre=0.008, wei=dhits_weights)
+                                                         d_thre=0.008, wei=dhits_weights,weight_sum=distance_weight_sum)
             fit_sdf = sdf[fit_focus]
-            loss_fitness = compute_feats_loss(fit_sdf, gt_sdf_focus, dhits_weights[fit_focus])
+            loss_fitness = compute_feats_loss(fit_sdf, gt_sdf_focus, distance_fitness_weights)
 
         loss = 10 * loss_collision + 1e2 * loss_fitness + \
                1. * loss_bend + 1 * loss_curve + 0.5 * loss_laplacian + \

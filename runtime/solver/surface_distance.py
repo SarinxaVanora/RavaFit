@@ -195,3 +195,48 @@ def crossings(a, b, *, first=False):
     na = _index(a.tobytes())[1]
     pairs = _intersections(a, na, *_index(b.tobytes()), first)
     return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+
+
+@njit(cache=True)
+def _crossed_faces(a, normals_a, b, normals_b, nodes, bounds, indices, depth,bmin,bmax):
+    """Same transverse intersection predicate, stop once each face is witnessed."""
+    result = np.empty(len(a),dtype=np.int64)
+    n_results=0
+    stack=np.empty(depth,dtype=np.int64)
+    for i in range(len(a)):
+        # Scalar AABB tests avoid allocating tiny temporary arrays at every
+        # tree node. The per-triangle box check is an exact rejection, not
+        # an approximation or a different intersection predicate.
+        lx=min(a[i,0,0],a[i,1,0],a[i,2,0]);hx=max(a[i,0,0],a[i,1,0],a[i,2,0])
+        ly=min(a[i,0,1],a[i,1,1],a[i,2,1]);hy=max(a[i,0,1],a[i,1,1],a[i,2,1])
+        lz=min(a[i,0,2],a[i,1,2],a[i,2,2]);hz=max(a[i,0,2],a[i,1,2],a[i,2,2])
+        stack[0]=0;count=1;found=False
+        while count and not found:
+            count-=1;node=stack[count]
+            if (lx>bounds[node,1,0] or ly>bounds[node,1,1] or lz>bounds[node,1,2] or
+                hx<bounds[node,0,0] or hy<bounds[node,0,1] or hz<bounds[node,0,2]):continue
+            left,right,start,stop=nodes[node]
+            if left>=0:
+                stack[count]=left;stack[count+1]=right;count+=2;continue
+            for k in range(start,stop):
+                j=indices[k]
+                if (lx>bmax[j,0] or ly>bmax[j,1] or lz>bmax[j,2] or
+                    hx<bmin[j,0] or hy<bmin[j,1] or hz<bmin[j,2]):continue
+                if _cuts(a[i],b[j],normals_b[j]) or _cuts(b[j],a[i],normals_a[i]):
+                    result[n_results]=i;n_results+=1;found=True;break
+    return result[:n_results]
+
+
+def crossed_faces(a,b):
+    """Return unique first-surface crossing face IDs, exactly as crossings(...)."""
+    a,b=(np.asarray(t,dtype=np.float64) for t in (a,b))
+    if not len(a) or not len(b) or (a.max((0,1))<b.min((0,1))).any() or (b.max((0,1))<a.min((0,1))).any():
+        return np.empty(0,dtype=np.int64)
+    normals=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0])
+    length=np.linalg.norm(normals,axis=1)
+    if not length.any():raise ValueError("Surface contains no usable triangles.")
+    normals/=np.where(length>0,length,1)[:,None]
+    # The original point-on-triangle predicate tolerates distances below
+    # 1e-10. A conservative margin keeps near-edge numeric witnesses
+    # eligible while still rejecting truly separated leaf triangles.
+    return _crossed_faces(a,normals,*_index(b.tobytes()),b.min(1)-1e-9,b.max(1)+1e-9)

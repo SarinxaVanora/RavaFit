@@ -346,8 +346,8 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     def capacity(name):
                         _,domains,_=mesh_domains(source,name)
                         return min(4*sum(j is not None for j in domain.joints_accessors) for domain in domains)
-                    checks={}
-                    corrected=audit_motion(original,positions,skinning,source,motion_target,motion_src,motion_tgt,capacity,checks)
+                    checks={};motion_candidates={}
+                    corrected=audit_motion(original,positions,skinning,source,motion_target,motion_src,motion_tgt,capacity,checks,motion_candidates)
                     motion_report={"sampled_pose_crossings":checks,"adjusted_meshes":sorted(corrected)}
                     for name,val in corrected.items():
                         skinning[name]["weights"]=val["weights"]
@@ -356,9 +356,18 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None):
                     # Clear residual unintended pose intersections with a
                     # tiny, local source-relative allowance, not a bulk
                     # rescale or source-agnostic weight transfer.
-                    from .motion_clearance import refine as refine_motion
+                    from .motion_clearance import refine as refine_motion, refine_contact_weights
                     from .batch_seams import _check, _no_new_layer_contacts
                     external=[export.GLB(Path(p)) for p in spec.get("_motion_batch_sources",[]) if Path(p).is_file()]
+                    locally_weighted,local_weight_report=refine_contact_weights(original,positions,skinning,motion_target,motion_src,motion_tgt,capacity,external,motion_candidates)
+                    if locally_weighted:
+                        for name,weights in locally_weighted.items():
+                            skinning[name]["weights"]=weights
+                            skinning[name]["stage"].update(exact_source_weight_preserve=False,motion_local_weight_clearance=local_weight_report[name])
+                            corrected[name]={"weights":weights,"pose_audit":local_weight_report[name]}
+                        changed_names.update(locally_weighted)
+                        motion_report["local_weight_pose_refinement"]=local_weight_report
+                        motion_report["adjusted_meshes"]=sorted(corrected)
                     refined,motion_refinement_report=refine_motion(original,positions,skinning,motion_target,motion_src,motion_tgt,capacity,external)
                     if refined:
                         adjusted={n:r["positions"] for n,r in refined.items()

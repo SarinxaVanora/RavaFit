@@ -42,6 +42,7 @@ class _DeformerRegularized(torch.autograd.Function):
         reg_w=(scaled*scaled).sum(-1).sum()
         ctx.save_for_backward(points,s,x,y,z,w,t,scaled,sw,sum0,k)
         ctx.scale=scale
+        ctx.use_inplace=_inplace_available.get((*w.shape,torch.get_num_threads()),False)
         return out,reg_k,reg_w
 
     @staticmethod
@@ -53,6 +54,23 @@ class _DeformerRegularized(torch.autograd.Function):
             dp,dw=_fast_backward(g,points,s,x,y,z,w)
         else:
             dp,dw=_reference_backward(g,points,s,x,y,z,w)
+        if ctx.use_inplace:
+            # These are newly owned backward gradients and temporaries, not
+            # saved inputs. Reuse their storage without reordering arithmetic.
+            # The enclosing exact per-shape forward/gradient probe still gates
+            # the whole fused implementation on this machine.
+            term=(w/sw).mul_(dw).neg_()
+            denom=term.sum(-1,keepdim=True).masked_fill_(~(sum0>=1e-12),0.)
+            dw.div_(sw).add_(denom).mul_(scale)
+            dw=torch.ops.aten.tanh_backward(dw,t)
+            reg=scaled*gw
+            reg.add_(reg).mul_(scale)
+            reg=torch.ops.aten.tanh_backward(reg,t)
+            dw.add_(reg)
+            add=k*gk
+            add.add_(add)
+            dp[:,:,-1].add_(add)
+            return dp,dw,None,None,None,None,None,None,None,None
         # Normalization: exact Torch division denominator derivative.
         denom=(-dw*(w/sw)).sum(-1,keepdim=True)
         denom=torch.where(sum0>=1e-12,denom,0.)
@@ -67,6 +85,7 @@ class _DeformerRegularized(torch.autograd.Function):
 
 
 _available={}
+_inplace_available={}
 
 
 def _probe(n,k):
@@ -102,7 +121,18 @@ def try_deformer_regularized(delta,dw,source,ini,j,s,x,y,z,scale):
         counts=(_projection._fused_calls,_projection._reference_calls)
         try:
             with torch.inference_mode(False),torch.enable_grad():
+                # Preserve the existing fused route when a machine cannot
+                # prove the new storage-reuse variant. Do not fall all the
+                # way back to unfused Torch merely due to an in-place probe.
+                _inplace_available[key]=False
                 _available[key]=_probe(*dw.shape)
+                if (_available[key] and dw.shape[0]>=2000
+                        and os.environ.get('RAVAFIT_CPU_DEFORMER_INPLACE')!='reference'):
+                    _inplace_available[key]=True
+                    try:
+                        _inplace_available[key]=_probe(*dw.shape)
+                    except Exception:
+                        _inplace_available[key]=False
         except Exception:
             _available[key]=False
         finally:
