@@ -337,6 +337,10 @@ internal sealed class SolverHostService : IDisposable
         start.Environment["OPENBLAS_NUM_THREADS"] = "1";
         start.Environment["MKL_NUM_THREADS"] = "1";
         start.Environment["NUMEXPR_NUM_THREADS"] = "1";
+        // The only inner parallel operations partition independent output
+        // rows. Three fits with two such threads each still reserve CPU
+        // capacity on an eight-or-more logical CPU system.
+        start.Environment["NUMBA_NUM_THREADS"] = Environment.ProcessorCount >= 8 ? "2" : "1";
 
         var process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch RavaFit SolverHost.");
         _process = process;

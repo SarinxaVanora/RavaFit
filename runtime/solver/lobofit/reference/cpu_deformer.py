@@ -118,7 +118,7 @@ def try_deformer_regularized(delta,dw,source,ini,j,s,x,y,z,scale):
         return None
     key=(*dw.shape,torch.get_num_threads())
     if key not in _available:
-        counts=(_projection._fused_calls,_projection._reference_calls)
+        counts=(_projection._fused_calls,_projection._reference_calls,_projection._parallel_calls)
         try:
             with torch.inference_mode(False),torch.enable_grad():
                 # Preserve the existing fused route when a machine cannot
@@ -137,7 +137,7 @@ def try_deformer_regularized(delta,dw,source,ini,j,s,x,y,z,scale):
             _available[key]=False
         finally:
             # Synthetic capability probes must not count as garment work.
-            _projection._fused_calls,_projection._reference_calls=counts
+            _projection._fused_calls,_projection._reference_calls,_projection._parallel_calls=counts
     if _available[key]:
         _projection._fused_calls+=1
         return _DeformerRegularized.apply(*args,scale)

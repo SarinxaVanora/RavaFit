@@ -22,6 +22,7 @@ jobs:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
       MKL_NUM_THREADS: '1'
+      NUMBA_NUM_THREADS: '2'
       PYTHONHASHSEED: '0'
     steps:
       - uses: actions/checkout@v7
@@ -60,4 +61,4 @@ jobs:
             --baseline-runtime "_baseline/runtime" \
             --candidate-runtime runtime \
             --catalogue distribution/assets/Bodies.rbody \
-            --source runtime/b14_frozen/inputs/Original_outfit.glb
+            --source runtime/b14_frozen/inputs/Original_outfit.glb --require-parallel-rows

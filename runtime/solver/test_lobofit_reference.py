@@ -1025,3 +1025,36 @@ def test_cached_phase_collision_weights_preserve_exact_values_and_gradients():
         grad=torch.autograd.grad(result,v)[0]
         results.append((result,grad))
     assert all(torch.equal(a,b) for a,b in zip(*results))
+
+
+def test_parallel_projection_rows_exact_with_two_threads(monkeypatch):
+    from lobofit.reference import cpu_projection as m
+    from numba import get_num_threads
+    if get_num_threads()!=2:
+        pytest.skip("parallel row test requires NUMBA_NUM_THREADS=2")
+    monkeypatch.setenv('NUMBA_NUM_THREADS','2')
+    monkeypatch.delenv('RAVAFIT_CPU_PARALLEL_ROWS',raising=False)
+    rng=np.random.default_rng(952)
+    def rand(*shape):return rng.standard_normal(shape).astype(np.float32)
+    n,k=2859,24
+    p=rand(n,k,3);w=rand(n,k);g=rand(n,3)
+    j=rand(k,3);scale=rand(k,1);x,y,z=[rand(k,3)for _ in range(3)]
+    a,b=m._frame_project_serial(p,j,scale,x,y,z,w)
+    c,d=m._frame_project(p,j,scale,x,y,z,w)
+    assert np.array_equal(a,c) and np.array_equal(b,d)
+    a,b=m._frame_backward_serial(g,w,c,scale,x,y,z)
+    q,r=m._frame_backward(g,w,c,scale,x,y,z)
+    assert np.array_equal(a,q) and np.array_equal(b,r)
+    assert m.projection_stats()['parallel_row_calls']>0
+    # Failed per-shape local probe must keep the serial fused kernel, not
+    # alter the mathematical objective or fall back to slower unfused Torch.
+    def invalid(p,j,s,x,y,z,w):
+        pp,oo=m._frame_project_serial(p,j,s,x,y,z,w)
+        oo=oo.copy();oo[0,0]+=1
+        return pp,oo
+    m._parallel_rows_available.clear()
+    monkeypatch.setattr(m,'_frame_project_parallel',invalid)
+    pp,oo=m._frame_project(p,j,scale,x,y,z,w)
+    rp,ro=m._frame_project_serial(p,j,scale,x,y,z,w)
+    assert np.array_equal(pp,rp) and np.array_equal(oo,ro)
+    m._parallel_rows_available.clear()
