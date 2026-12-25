@@ -8,7 +8,7 @@ an improvement to a weight-distance score.
 """
 import numpy as np
 from scipy.spatial.transform import Rotation
-from surface_distance import closest_surface,crossings
+from surface_distance import closest_surface,crossed_faces
 
 def _remap(data,names):
     out=np.zeros((len(data["V"]),len(names)),dtype=float)
@@ -105,7 +105,7 @@ def pose_probes(glb,names):
     # Exercise both directions at modest magnitudes wherever those body
     # controls exist; these are synthetic stress poses, not game animations.
     for n in names:
-        if not (n.startswith("j_mune_") or n.startswith("iv_kyokin_phys_") or n.startswith("iv_shiri_") or n=="iv_fukubu_phys"):continue
+        if not (n.startswith("j_mune_") or n.startswith("iv_kyokin_phys_") or n.startswith("iv_shiri_") or n.startswith("iv_daitai_phys_") or n=="iv_fukubu_phys"):continue
         if n not in pivots or n not in by_name:continue
         descendant=children(by_name[n])
         cols=[i for i,name in enumerate(names) if by_name.get(name) in descendant]
@@ -122,7 +122,7 @@ def posed(v,w,pivot,cols,R,offset=None):
     mass=w[:,cols].sum(1)[:,None]
     return v+mass*((v-pivot)@R.T+pivot-v+(0 if offset is None else offset))
 
-def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,capacity,diagnostics=None):
+def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,capacity,diagnostics=None,candidate_cache=None):
     names=next(iter(skinning.values()))["joint_names"]
     if any(s["joint_names"]!=names for s in skinning.values()):return {}
     probes=pose_probes(target_glb,names)
@@ -136,6 +136,7 @@ def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,ca
         # do not conflate that proven transfer with this optional candidate.
         if not np.allclose(sw,W,rtol=0,atol=1e-7):continue
         proposal=candidate(d["V"],pos,W,src_body,tgt_body,capacity(name))
+        if candidate_cache is not None:candidate_cache[name]=proposal.copy()
         # Keep the original weights at physical part boundaries, even if
         # this invocation does not know a complementary equipment model.
         # This also prevents two independently fitted slots from tearing
@@ -155,7 +156,7 @@ def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,ca
             W=skinning[name]["weights"];p=positions[name];f=orig.data(name)["F"]
             if not np.any((weights[:,cols]-W[:,cols])!=0):continue
             a=posed(p,W,pivot,cols,R,offset)[f];b=posed(p,weights,pivot,cols,R,offset)[f]
-            before=len(np.unique(crossings(a,body)[:,0]));after=len(np.unique(crossings(b,body)[:,0]))
+            before=len(crossed_faces(a,body));after=len(crossed_faces(b,body))
             st=stats[name];st["before"]+=before;st["after"]+=after;st["probes"]+=1
             if after>before:st["worse"]=True
     # Whole joined garment parts are selected as one physical component.

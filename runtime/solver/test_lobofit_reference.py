@@ -962,3 +962,99 @@ def test_fused_deformer_regularization_matches_reference(monkeypatch):
             got=_reference(p,w,*args)
         values.append((*got,*torch.autograd.grad(got,(p,w),seed)))
     assert all(torch.equal(a,b)for a,b in zip(*values))
+
+
+def test_dense_inplace_deformer_exact_and_falls_back_to_existing_fusion(monkeypatch):
+    from lobofit.reference import cpu_deformer as mod
+    monkeypatch.delenv('RAVAFIT_CPU_DEFORMER',raising=False)
+    monkeypatch.delenv('RAVAFIT_CPU_DEFORMER_INPLACE',raising=False)
+    gen=torch.Generator().manual_seed(932)
+    n,k=2859,24
+    key=(n,k,torch.get_num_threads())
+    def rand(*shape):return torch.randn(*shape,generator=gen)
+    base=rand(n,k,3);weights=rand(n,k)
+    source=rand(n,k,3);ini=rand(n,k)
+    j,x,y,z=[rand(k,3)for _ in range(4)]
+    s=rand(k,1)
+    args=(source,ini,j,s,x,y,z,.1)
+    seed=(rand(n,3),rand(1).squeeze(),rand(1).squeeze())
+    def evaluate(fn):
+        p=base.clone().requires_grad_();w=weights.clone().requires_grad_()
+        result=fn(p,w,*args)
+        assert result is not None
+        grad=torch.autograd.grad(result,(p,w),seed)
+        # Storage reuse must not mutate saved source or parameter inputs.
+        assert torch.equal(p,base) and torch.equal(w,weights)
+        return (*result,*grad)
+    try:
+        mod._available.pop(key,None);mod._inplace_available.pop(key,None)
+        reference=evaluate(mod._reference)
+        got=evaluate(mod.try_deformer_regularized)
+        assert all(torch.equal(a,b) for a,b in zip(reference,got))
+        assert mod._available[key]
+        # Simulate a platform where the dense in-place path is not exact.
+        original_probe=mod._probe
+        monkeypatch.setattr(mod,'_probe',lambda n,k: False if mod._inplace_available.get(key) else original_probe(n,k))
+        mod._available.pop(key,None);mod._inplace_available.pop(key,None)
+        fallback=evaluate(mod.try_deformer_regularized)
+        assert mod._available[key] and not mod._inplace_available[key]
+        assert all(torch.equal(a,b) for a,b in zip(reference,fallback))
+    finally:
+        mod._available.pop(key,None);mod._inplace_available.pop(key,None)
+
+
+def test_cached_phase_collision_weights_preserve_exact_values_and_gradients():
+    from lobofit.reference.Loss_def import compute_loss_collision, compute_feats_loss
+    gen=torch.Generator().manual_seed(821)
+    n=321
+    base=torch.rand((n,3),generator=gen)
+    normal=torch.nn.functional.normalize(torch.randn((n,3),generator=gen),dim=-1)
+    source=torch.rand((n,3),generator=gen)
+    target=torch.rand(n,generator=gen)
+    weights=torch.rand(n,generator=gen)
+    focus=torch.arange(0,n,3)
+    normalizer=weights.sum().clamp_min(1e-12)
+    fitness_weights=weights[focus]
+    results=[]
+    for cached in (False,True):
+        v=source.clone().requires_grad_()
+        collision,sdf=compute_loss_collision(base,normal,v,d_thre=.008,wei=weights,
+                                             weight_sum=normalizer if cached else None)
+        fit=compute_feats_loss(sdf[focus],target[focus],fitness_weights if cached else weights[focus])
+        result=10*collision+100*fit
+        grad=torch.autograd.grad(result,v)[0]
+        results.append((result,grad))
+    assert all(torch.equal(a,b) for a,b in zip(*results))
+
+
+def test_parallel_projection_rows_exact_with_two_threads(monkeypatch):
+    from lobofit.reference import cpu_projection as m
+    from numba import get_num_threads
+    if get_num_threads()!=2:
+        pytest.skip("parallel row test requires NUMBA_NUM_THREADS=2")
+    monkeypatch.setenv('NUMBA_NUM_THREADS','2')
+    monkeypatch.delenv('RAVAFIT_CPU_PARALLEL_ROWS',raising=False)
+    rng=np.random.default_rng(952)
+    def rand(*shape):return rng.standard_normal(shape).astype(np.float32)
+    n,k=2859,24
+    p=rand(n,k,3);w=rand(n,k);g=rand(n,3)
+    j=rand(k,3);scale=rand(k,1);x,y,z=[rand(k,3)for _ in range(3)]
+    a,b=m._frame_project_serial(p,j,scale,x,y,z,w)
+    c,d=m._frame_project(p,j,scale,x,y,z,w)
+    assert np.array_equal(a,c) and np.array_equal(b,d)
+    a,b=m._frame_backward_serial(g,w,c,scale,x,y,z)
+    q,r=m._frame_backward(g,w,c,scale,x,y,z)
+    assert np.array_equal(a,q) and np.array_equal(b,r)
+    assert m.projection_stats()['parallel_row_calls']>0
+    # Failed per-shape local probe must keep the serial fused kernel, not
+    # alter the mathematical objective or fall back to slower unfused Torch.
+    def invalid(p,j,s,x,y,z,w):
+        pp,oo=m._frame_project_serial(p,j,s,x,y,z,w)
+        oo=oo.copy();oo[0,0]+=1
+        return pp,oo
+    m._parallel_rows_available.clear()
+    monkeypatch.setattr(m,'_frame_project_parallel',invalid)
+    pp,oo=m._frame_project(p,j,scale,x,y,z,w)
+    rp,ro=m._frame_project_serial(p,j,scale,x,y,z,w)
+    assert np.array_equal(pp,rp) and np.array_equal(oo,ro)
+    m._parallel_rows_available.clear()

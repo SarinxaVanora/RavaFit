@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import os
 from pathlib import Path
 
 # SolverHost is launched with Python -I in production. Isolated mode deliberately
@@ -11,6 +12,9 @@ _solver_tools = str(SOLVER_TOOLS)
 if _solver_tools not in sys.path:
     sys.path.insert(0, _solver_tools)
 
+# The host also sets this before launch. Direct CPU/Linux invocations use
+# the same conservative limit to avoid oversubscribing independent fits.
+os.environ.setdefault("NUMBA_NUM_THREADS","2" if (os.cpu_count() or 1)>=8 else "1")
 import server_core as _server
 from core_fit_entrypoint import install_core_fit_entrypoint
 

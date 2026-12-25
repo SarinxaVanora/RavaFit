@@ -1282,9 +1282,10 @@ internal sealed class ConversionService
 
     private async Task FitPreparedOutfitAsync(IReadOnlyList<PreparedOutfitFit> fits, CancellationToken cancellationToken)
     {
-        var workers = _solver.FitWorkerCount(fits.Count);
+        var specs = fits.Select(fit => fit.SpecPath).ToArray();
+        var workers = _solver.FitWorkerCount(specs);
         SetProgress(ConversionStage.Fitting, 0.25f, $"Fitting {fits.Count} model(s) on {workers} CPU worker(s)");
-        var replies = await _solver.ConvertBatchAsync(fits.Select(fit => fit.SpecPath).ToArray(), workers,
+        var replies = await _solver.ConvertBatchAsync(specs, workers,
             finished => SetProgress(ConversionStage.Fitting, 0.25f + 0.50f * finished / fits.Count,
                 $"Fitting {finished}/{fits.Count} model(s) complete"), cancellationToken).ConfigureAwait(false);
 

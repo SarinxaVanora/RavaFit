@@ -54,8 +54,19 @@ jobs:
               if ($LASTEXITCODE -eq 0) { $runtimeOnly = $true }
               elseif ($LASTEXITCODE -ne 1) { throw "Unable to identify plugin source changes." }
           }
-          Write-Host "Runtime-only distribution: $runtimeOnly"
+          $pluginOnly = $false
+          $publishedRuntime = (git log -1 --format=%H -- distribution/ravafit-assets.json).Trim()
+          if (-not $runtimeOnly -and $publishedRuntime -and (Test-Path -LiteralPath "distribution/ravafit-assets.json")) {
+              git diff --quiet $publishedRuntime HEAD -- runtime scripts/Install-DevRuntime.ps1 scripts/Prepare-DevEnvironment.ps1 scripts/Package-PrivateRuntime.ps1 scripts/Build-GitHubAssets.ps1
+              if ($LASTEXITCODE -eq 0) { $pluginOnly = $true }
+              elseif ($LASTEXITCODE -ne 1) { throw "Unable to identify runtime source changes." }
+          }
+          Write-Host "Runtime-only distribution: $runtimeOnly; Plugin-only distribution: $pluginOnly"
           "runtime-only=$($runtimeOnly.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "plugin-only=$($pluginOnly.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # A git diff exit code of 1 means a valid changed-source state.
+          # Do not let PowerShell propagate that native exit code as a failed step.
+          exit 0
 
       - name: Setup .NET 10
         if: steps.distribution-mode.outputs.runtime-only != 'true'
@@ -113,6 +124,18 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "Runtime-only build modified the published plugin." }
               exit 0
           }
+          if ("${{ steps.distribution-mode.outputs.plugin-only }}" -eq "true") {
+              # Test the previously published runtime rather than regenerating
+              # the same version with a different ZIP hash.
+              $manifest = Get-Content -LiteralPath "distribution/ravafit-assets.json" -Raw | ConvertFrom-Json
+              $runtimeName = [IO.Path]::GetFileName(([Uri]$manifest.runtime.url).AbsolutePath)
+              git lfs pull --include="distribution/assets/$runtimeName" --exclude=""
+              if ($LASTEXITCODE -ne 0) { throw "Unable to hydrate the published runtime." }
+              ./scripts/Build.ps1
+              git diff --exit-code -- distribution/ravafit-assets.json distribution/assets
+              if ($LASTEXITCODE -ne 0) { throw "Plugin-only build modified the published runtime assets." }
+              exit 0
+          }
           ./scripts/Build-Distribution.ps1 `
             -GitHubRepository "${{ github.repository }}" `
             -Branch "master"
@@ -132,8 +155,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.8") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.8)."
+          if ($manifest.runtime.version -ne "1.2.9") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.9)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."

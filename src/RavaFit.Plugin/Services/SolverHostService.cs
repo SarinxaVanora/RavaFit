@@ -97,8 +97,49 @@ internal sealed class SolverHostService : IDisposable
         catch (EntryPointNotFoundException) { return false; }
     }
 
-    public int FitWorkerCount(int itemCount)
+    private static long EstimateFitArtifactBytes(string specPath)
     {
+        // Specs and GLBs were prepared by ConversionService before queueing.
+        // Inspect metadata only; never load model bytes into the game process.
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(specPath));
+            var spec = doc.RootElement;
+            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool AddPath(JsonElement element)
+            {
+                if (element.ValueKind == JsonValueKind.Null) return true;
+                if (element.ValueKind != JsonValueKind.String) return false;
+                var path = element.GetString();
+                if (string.IsNullOrWhiteSpace(path)) return false;
+                paths.Add(Path.GetFullPath(path));
+                return true;
+            }
+            if (!spec.TryGetProperty("source_glb", out var source) || !AddPath(source)) return 0;
+            foreach (var property in new[] { "source_rest_glb", "target_rig_glb", "target_body_glb" })
+                if (spec.TryGetProperty(property, out var item) && !AddPath(item)) return 0;
+            foreach (var property in new[] { "source_body_glbs", "target_body_glbs" })
+            {
+                if (!spec.TryGetProperty(property, out var item) || item.ValueKind == JsonValueKind.Null) continue;
+                if (item.ValueKind != JsonValueKind.Object) return 0;
+                foreach (var entry in item.EnumerateObject())
+                    if (!AddPath(entry.Value)) return 0;
+            }
+            long bytes = 0;
+            foreach (var path in paths)
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length <= 0) return 0;
+                bytes = checked(bytes + info.Length);
+            }
+            return bytes;
+        }
+        catch (Exception) { return 0; }
+    }
+
+    public int FitWorkerCount(IReadOnlyList<string> specs)
+    {
+        var itemCount = specs.Count;
         var live = TryGetPhysicalMemory(out var total, out var available);
         if (!live)
         {
@@ -109,11 +150,15 @@ internal sealed class SolverHostService : IDisposable
             available = memory.MemoryLoadBytes > 0 ? Math.Max(0, total - memory.MemoryLoadBytes) : 0;
         }
         var processors = Environment.ProcessorCount;
-        var workers = OrderedFitBatch.WorkerCount(itemCount, processors, total, available);
+        var artifacts = live ? specs.Select(EstimateFitArtifactBytes).ToArray() : null;
+        var workers = OrderedFitBatch.WorkerCount(itemCount, processors, total, available, artifacts);
         if (!live) workers = Math.Min(workers, 2);
         const double gib = 1024.0 * 1024 * 1024;
         _log.Information("RavaFit fit batch: {Models} model(s), {Workers} worker(s), {Processors} logical CPU(s), {TotalGiB:F1} GiB total, {AvailableGiB:F1} GiB available ({MemorySource}).",
             itemCount, workers, processors, total / gib, available / gib, live ? "live RAM/commit" : "GC fallback");
+        if (artifacts is not null && artifacts.Length > 0 && artifacts.All(size => size > 0))
+            _log.Debug("RavaFit workload-aware fit memory estimates: {WorkerGiB}.",
+                string.Join(", ", artifacts.Select(size => (OrderedFitBatch.EstimateWorkerMemory(size) / gib).ToString("F2"))));
         return workers;
     }
 
@@ -133,7 +178,12 @@ internal sealed class SolverHostService : IDisposable
                     using var reply = await host.CallAsync("convert", new { spec }, token).ConfigureAwait(false);
                     host._fitProgress = "complete";
                     return reply.RootElement.Clone();
-                }, completed, cancellationToken).ConfigureAwait(false);
+                }, completed, cancellationToken, workerFinished: worker =>
+                {
+                    if (worker == 0) return; // Keep the main RPC host warm.
+                    try { peers[worker - 1].Dispose(); }
+                    catch (Exception ex) { _log.Debug(ex, "RavaFit could not release an idle fit worker immediately."); }
+                }).ConfigureAwait(false);
         }
         finally
         {
@@ -287,6 +337,10 @@ internal sealed class SolverHostService : IDisposable
         start.Environment["OPENBLAS_NUM_THREADS"] = "1";
         start.Environment["MKL_NUM_THREADS"] = "1";
         start.Environment["NUMEXPR_NUM_THREADS"] = "1";
+        // The only inner parallel operations partition independent output
+        // rows. Three fits with two such threads each still reserve CPU
+        // capacity on an eight-or-more logical CPU system.
+        start.Environment["NUMBA_NUM_THREADS"] = Environment.ProcessorCount >= 8 ? "2" : "1";
 
         var process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch RavaFit SolverHost.");
         _process = process;

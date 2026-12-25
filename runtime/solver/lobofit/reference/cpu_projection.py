@@ -10,14 +10,14 @@ import os
 import sys
 import numpy as np
 import torch
-from numba import njit
+from numba import njit, prange, get_num_threads
 from torch.autograd.function import once_differentiable
 
 from .bone_projection import Inverse_Relative_Projection
 
 
 @njit(cache=True, fastmath=False, nogil=True)
-def _frame_points(p, joints, scale, x, y, z):
+def _frame_points_serial(p, joints, scale, x, y, z):
     n,k,_=p.shape
     points=np.empty_like(p)
     for i in range(n):
@@ -31,7 +31,7 @@ def _frame_points(p, joints, scale, x, y, z):
 
 
 @njit(cache=True,fastmath=False,nogil=True)
-def _frame_project(p,joints,scale,x,y,z,w):
+def _frame_project_serial(p,joints,scale,x,y,z,w):
     """Fuse frame expansion with the ordered 24-bone reduction."""
     n,k,_=p.shape
     points=np.empty_like(p)
@@ -47,6 +47,117 @@ def _frame_project(p,joints,scale,x,y,z,w):
                 out[i,axis]+=w[i,bone]*q
     return points,out
 
+
+@njit(cache=True,parallel=True,fastmath=False,nogil=True)
+def _frame_points_parallel(p, joints, scale, x, y, z):
+    n,k,_=p.shape
+    points=np.empty_like(p)
+    for i in prange(n):
+        for bone in range(k):
+            a=p[i,bone,0]*scale[bone,0]
+            b=p[i,bone,1]*scale[bone,0]
+            c=p[i,bone,2]*scale[bone,0]
+            for axis in range(3):
+                points[i,bone,axis]=joints[bone,axis]+((a*x[bone,axis]+b*y[bone,axis])+c*z[bone,axis])
+    return points
+
+@njit(cache=True,parallel=True,fastmath=False,nogil=True)
+def _frame_project_parallel(p,joints,scale,x,y,z,w):
+    """Fuse frame expansion with the ordered 24-bone reduction."""
+    n,k,_=p.shape
+    points=np.empty_like(p)
+    out=np.zeros((n,3),dtype=p.dtype)
+    for i in prange(n):
+        for bone in range(k):
+            a=p[i,bone,0]*scale[bone,0]
+            b=p[i,bone,1]*scale[bone,0]
+            c=p[i,bone,2]*scale[bone,0]
+            for axis in range(3):
+                q=joints[bone,axis]+((a*x[bone,axis]+b*y[bone,axis])+c*z[bone,axis])
+                points[i,bone,axis]=q
+                out[i,axis]+=w[i,bone]*q
+    return points,out
+
+@njit(cache=True,parallel=True,fastmath=False,nogil=True)
+def _frame_gradient_parallel(gradient, scale, x, y, z):
+    n,k,_=gradient.shape
+    out=np.empty_like(gradient)
+    for i in prange(n):
+        for bone in range(k):
+            a,b,c=gradient[i,bone,0],gradient[i,bone,1],gradient[i,bone,2]
+            out[i,bone,0]=((a*x[bone,0]+b*x[bone,1])+c*x[bone,2])*scale[bone,0]
+            out[i,bone,1]=((a*y[bone,0]+b*y[bone,1])+c*y[bone,2])*scale[bone,0]
+            out[i,bone,2]=((a*z[bone,0]+b*z[bone,1])+c*z[bone,2])*scale[bone,0]
+    return out
+
+@njit(cache=True,parallel=True,fastmath=False,nogil=True)
+def _frame_backward_parallel(g,w,points,s,x,y,z):
+    """Fuse rank-one weight products, frame transpose and 3-term dot products."""
+    n,k=w.shape
+    dp=np.empty_like(points)
+    dw=np.empty_like(w)
+    for i in prange(n):
+        a,b,c=g[i,0],g[i,1],g[i,2]
+        for j in range(k):
+            dw[i,j]=(a*points[i,j,0]+b*points[i,j,1])+c*points[i,j,2]
+            q,r,t=w[i,j]*a,w[i,j]*b,w[i,j]*c
+            dp[i,j,0]=((q*x[j,0]+r*x[j,1])+t*x[j,2])*s[j,0]
+            dp[i,j,1]=((q*y[j,0]+r*y[j,1])+t*y[j,2])*s[j,0]
+            dp[i,j,2]=((q*z[j,0]+r*z[j,1])+t*z[j,2])*s[j,0]
+    return dp,dw
+
+
+# Limit inner parallelism to two threads; the host deliberately reserves
+# capacity for other fits and the game. Existing serial kernels remain the
+# fallback when the pool is unavailable or exactness cannot be established.
+_parallel_rows_available={}
+_parallel_calls=0
+
+def _rows(serial,parallel,*args):
+    global _parallel_calls
+    if (args[0].shape[0]<2000
+            or os.environ.get('RAVAFIT_CPU_PARALLEL_ROWS')=='reference'
+            or os.environ.get('NUMBA_NUM_THREADS')!='2'):
+        return serial(*args)
+    try:
+        threads=get_num_threads()
+        if threads!=2:return serial(*args)
+        key=(serial.__name__,args[0].shape,tuple(a.shape for a in args[1:]),threads)
+        if key not in _parallel_rows_available:
+            reference=serial(*args)
+            try:
+                candidate=parallel(*args)
+                a=reference if isinstance(reference,tuple) else (reference,)
+                b=candidate if isinstance(candidate,tuple) else (candidate,)
+                _parallel_rows_available[key]=all(np.array_equal(x,y) for x,y in zip(a,b))
+            except Exception:
+                _parallel_rows_available[key]=False
+            if _parallel_rows_available[key]:
+                _parallel_calls+=1
+                return candidate
+            return reference
+        if _parallel_rows_available[key]:
+            try:
+                result=parallel(*args)
+                _parallel_calls+=1
+                return result
+            except Exception:
+                _parallel_rows_available[key]=False
+    except Exception:
+        pass
+    return serial(*args)
+
+def _frame_points(*args):
+    return _rows(_frame_points_serial,_frame_points_parallel,*args)
+
+def _frame_project(*args):
+    return _rows(_frame_project_serial,_frame_project_parallel,*args)
+
+def _frame_gradient(*args):
+    return _rows(_frame_gradient_serial,_frame_gradient_parallel,*args)
+
+def _frame_backward(*args):
+    return _rows(_frame_backward_serial,_frame_backward_parallel,*args)
 
 _forward_available={}
 
@@ -77,7 +188,7 @@ def _forward_is_exact(n,k):
 
 
 @njit(cache=True, fastmath=False, nogil=True)
-def _frame_gradient(gradient, scale, x, y, z):
+def _frame_gradient_serial(gradient, scale, x, y, z):
     n,k,_=gradient.shape
     out=np.empty_like(gradient)
     for i in range(n):
@@ -90,7 +201,7 @@ def _frame_gradient(gradient, scale, x, y, z):
 
 
 @njit(cache=True,fastmath=False,nogil=True)
-def _frame_backward(g,w,points,s,x,y,z):
+def _frame_backward_serial(g,w,points,s,x,y,z):
     """Fuse rank-one weight products, frame transpose and 3-term dot products."""
     n,k=w.shape
     dp=np.empty_like(points)
@@ -181,7 +292,7 @@ _reference_calls=0
 
 
 def projection_stats():
-    return dict(fused_calls=_fused_calls,reference_calls=_reference_calls)
+    return dict(fused_calls=_fused_calls,reference_calls=_reference_calls,parallel_row_calls=_parallel_calls)
 
 
 def _exact_local_probe():
