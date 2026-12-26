@@ -6,6 +6,9 @@ on:
       - 'src/RavaFit.Core.Tests/**'
       - 'src/RavaFit.Plugin/**'
       - '.github/workflows/plugin-core-tests.yml'
+      - 'distribution/skeletons.json'
+      - 'distribution/assets/Skeletons.*.zip'
+      - 'scripts/Build-SkeletonCatalogue.py'
   push:
     branches: [master]
     paths:
@@ -13,6 +16,9 @@ on:
       - 'src/RavaFit.Core.Tests/**'
       - 'src/RavaFit.Plugin/**'
       - '.github/workflows/plugin-core-tests.yml'
+      - 'distribution/skeletons.json'
+      - 'distribution/assets/Skeletons.*.zip'
+      - 'scripts/Build-SkeletonCatalogue.py'
 permissions:
   contents: read
 jobs:

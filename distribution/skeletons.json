@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "skeletons": {
+    "version": "1.0.0",
+    "url": "https://raw.githubusercontent.com/SarinxaVanora/RavaFit/master/distribution/assets/Skeletons.1.0.0.zip",
+    "sha256": "8aae3cb0cd4bcbfada5fc7d209f905a916cf0388e6c9b0231fa31772322aa36a",
+    "size": 12574808,
+    "minimumPluginVersion": "1.1.20"
+  }
+}

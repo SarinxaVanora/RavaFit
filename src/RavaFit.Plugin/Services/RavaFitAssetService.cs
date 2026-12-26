@@ -2,10 +2,12 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Dalamud.Plugin.Services;
+using RavaFit.Core.Skeletons;
 
 namespace RavaFit.Services;
 
@@ -22,7 +24,9 @@ internal sealed record RavaFitAssetStatus(
     string BodiesVersion,
     string RemoteRuntimeVersion,
     string RemoteBodiesVersion,
-    string LastError);
+    string LastError,
+    string SkeletonsVersion = "",
+    string RemoteSkeletonsVersion = "");
 
 internal sealed record RavaFitAssetActivation(
     string RuntimeDirectory,
@@ -54,6 +58,7 @@ internal sealed class RavaFitAssetService : IDisposable
     private readonly string _assetRoot;
     private readonly string _runtimeRoot;
     private readonly string _bodiesRoot;
+    private readonly string _skeletonsRoot;
     private readonly string _downloadRoot;
     private readonly string _statePath;
     private RavaFitAssetManifest? _manifest;
@@ -67,10 +72,12 @@ internal sealed class RavaFitAssetService : IDisposable
         _assetRoot = Path.Combine(localRoot, "Assets");
         _runtimeRoot = Path.Combine(_assetRoot, "Runtime");
         _bodiesRoot = Path.Combine(_assetRoot, "Bodies");
+        _skeletonsRoot = Path.Combine(_assetRoot, "Skeletons");
         _downloadRoot = Path.Combine(_assetRoot, "Downloads");
         _statePath = Path.Combine(_assetRoot, "installed-assets.json");
         Directory.CreateDirectory(_runtimeRoot);
         Directory.CreateDirectory(_bodiesRoot);
+        Directory.CreateDirectory(_skeletonsRoot);
         Directory.CreateDirectory(_downloadRoot);
         Directory.CreateDirectory(FallbackRuntimeDirectory);
         Directory.CreateDirectory(FallbackBodyDirectory);
@@ -83,6 +90,8 @@ internal sealed class RavaFitAssetService : IDisposable
     }
 
     internal event Action<RavaFitAssetActivation>? ActivationReady;
+    internal event Action<string>? SkeletonCatalogueReady;
+    internal string? InstalledSkeletonDirectory => ValidateInstalledSkeletons(_installed.Skeletons, out var directory) ? directory : null;
 
     internal string FallbackRuntimeDirectory => Path.Combine(_assetRoot, "UnavailableRuntime");
     internal string FallbackBodyDirectory => Path.Combine(_assetRoot, "UnavailableBodies");
@@ -110,6 +119,7 @@ internal sealed class RavaFitAssetService : IDisposable
             Ready = runtimeValid && bodiesValid,
             RuntimeVersion = runtimeValid ? _installed.Runtime!.Version : string.Empty,
             BodiesVersion = bodiesValid ? _installed.Bodies!.Version : string.Empty,
+            SkeletonsVersion = InstalledSkeletonDirectory is not null ? _installed.Skeletons!.Version : string.Empty,
             Stage = runtimeValid && bodiesValid ? "Ready" : "Setup required",
             Detail = runtimeValid && bodiesValid ? "RavaFit assets are installed." : "RavaFit needs its runtime and body catalogue.",
             LastError = string.Empty,
@@ -123,6 +133,8 @@ internal sealed class RavaFitAssetService : IDisposable
             await RefreshManifestAsync(cancellationToken).ConfigureAwait(false);
             if (!GetStatus().Ready)
                 await InstallAvailableAsync(cancellationToken).ConfigureAwait(false);
+            else if (_manifest?.Skeletons is { } skeletons && NeedsSkeletonInstall(skeletons))
+                await InstallSkeletonCatalogueOnlyAsync(skeletons, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception ex)
@@ -149,7 +161,7 @@ internal sealed class RavaFitAssetService : IDisposable
         try
         {
             ThrowIfDisposed();
-            SetBusy("Checking GitHub", "Checking runtime and body catalogue versions...", 0d, 0, 0);
+            SetBusy("Checking GitHub", "Checking runtime, body and reference skeleton catalogue versions...", 0d, 0, 0);
             var manifestUri = $"{RavaFitDistribution.AssetManifestUrl}?ravafit={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
             using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
             request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true, MaxAge = TimeSpan.Zero };
@@ -159,9 +171,31 @@ internal sealed class RavaFitAssetService : IDisposable
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             var manifest = await JsonSerializer.DeserializeAsync<RavaFitAssetManifest>(stream, JsonOptions, cancellationToken).ConfigureAwait(false)
                 ?? throw new InvalidDataException("GitHub returned an empty RavaFit asset manifest.");
+            // The reference catalogue has its own version and release cycle.
+            // A temporarily unavailable skeleton manifest must not prevent
+            // installing or using the solver and body catalogue.
+            string skeletonCheckError = string.Empty;
+            try
+            {
+                var skeletonUri = $"{RavaFitDistribution.SkeletonManifestUrl}?ravafit={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+                using var skeletonResponse = await _http.GetAsync(skeletonUri, cancellationToken).ConfigureAwait(false);
+                skeletonResponse.EnsureSuccessStatusCode();
+                var skeletonManifest = await skeletonResponse.Content.ReadFromJsonAsync<SkeletonAssetManifest>(JsonOptions, cancellationToken).ConfigureAwait(false);
+                if (skeletonManifest is not { Schema: 1, Skeletons: { } descriptor })
+                    throw new InvalidDataException("Invalid reference skeleton asset manifest.");
+                ValidateDescriptor("skeletons", descriptor, requireProductionRevision: false);
+                EnsurePluginCompatible(descriptor.MinimumPluginVersion, "reference skeleton catalogue");
+                manifest.Skeletons = descriptor;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                _log.Warning(ex, "RavaFit could not check the reference skeleton catalogue.");
+                skeletonCheckError = "Could not check reference skeletons. Retry the asset check.";
+            }
             ValidateManifest(manifest);
             _manifest = manifest;
-            var updateAvailable = NeedsInstall(manifest.Runtime, _installed.Runtime) || NeedsInstall(manifest.Bodies, _installed.Bodies);
+            var updateAvailable = NeedsInstall(manifest.Runtime, _installed.Runtime) || NeedsInstall(manifest.Bodies, _installed.Bodies)
+                || (manifest.Skeletons is { } skeletons && NeedsSkeletonInstall(skeletons));
             var ready = ValidateInstalledRuntime(_installed.Runtime, out _) && ValidateInstalledBodies(_installed.Bodies, out _);
             UpdateStatus(status => status with
             {
@@ -170,14 +204,15 @@ internal sealed class RavaFitAssetService : IDisposable
                 UpdateAvailable = updateAvailable,
                 Stage = ready ? (updateAvailable ? "Update available" : "Ready") : "Setup required",
                 Detail = ready
-                    ? (updateAvailable ? "A newer RavaFit runtime or body catalogue is available." : "RavaFit assets are up to date.")
+                    ? (!string.IsNullOrEmpty(skeletonCheckError) ? skeletonCheckError : (updateAvailable ? "A newer RavaFit asset is available." : "RavaFit assets are up to date."))
                     : "RavaFit needs its runtime and body catalogue.",
                 Progress = 0d,
                 CurrentBytes = 0,
                 TotalBytes = 0,
                 RemoteRuntimeVersion = manifest.Runtime.Version,
                 RemoteBodiesVersion = manifest.Bodies.Version,
-                LastError = string.Empty,
+                RemoteSkeletonsVersion = manifest.Skeletons?.Version ?? string.Empty,
+                LastError = skeletonCheckError,
             });
         }
         catch
@@ -219,15 +254,19 @@ internal sealed class RavaFitAssetService : IDisposable
 
             var runtime = _installed.Runtime;
             var bodies = _installed.Bodies;
+            var skeletons = _installed.Skeletons;
             if (NeedsInstall(manifest.Runtime, runtime) || !ValidateInstalledRuntime(runtime, out _))
                 runtime = await InstallRuntimeAsync(manifest.Runtime, cancellationToken).ConfigureAwait(false);
             if (NeedsInstall(manifest.Bodies, bodies) || !ValidateInstalledBodies(bodies, out _))
                 bodies = await InstallBodiesAsync(manifest.Bodies, cancellationToken).ConfigureAwait(false);
 
+            if (manifest.Skeletons is { } skeletonDescriptor && NeedsSkeletonInstall(skeletonDescriptor))
+                skeletons = await InstallSkeletonsAsync(skeletonDescriptor, cancellationToken).ConfigureAwait(false);
+
             if (runtime is null || bodies is null)
                 throw new InvalidOperationException("RavaFit could not establish a complete runtime + body catalogue installation.");
 
-            _installed = new InstalledAssetState { Schema = 1, Runtime = runtime, Bodies = bodies };
+            _installed = new InstalledAssetState { Schema = 1, Runtime = runtime, Bodies = bodies, Skeletons = skeletons };
             WriteInstalledState(_installed);
 
             if (!ValidateInstalledRuntime(runtime, out var runtimeDirectory) || !ValidateInstalledBodies(bodies, out var bodiesDirectory))
@@ -245,11 +284,14 @@ internal sealed class RavaFitAssetService : IDisposable
                 TotalBytes = 0,
                 RuntimeVersion = runtime.Version,
                 BodiesVersion = bodies.Version,
+                SkeletonsVersion = skeletons?.Version ?? string.Empty,
                 RemoteRuntimeVersion = manifest.Runtime.Version,
                 RemoteBodiesVersion = manifest.Bodies.Version,
+                RemoteSkeletonsVersion = manifest.Skeletons?.Version ?? string.Empty,
                 LastError = string.Empty,
             });
 
+            if (skeletons is not null) SkeletonCatalogueReady?.Invoke(skeletons.Directory);
             ActivationReady?.Invoke(new RavaFitAssetActivation(runtimeDirectory, bodiesDirectory, runtime.ProductionRevision, runtime.Version, bodies.Version));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -264,6 +306,59 @@ internal sealed class RavaFitAssetService : IDisposable
         {
             _operationGate.Release();
         }
+    }
+
+    private bool NeedsSkeletonInstall(RavaFitAssetDescriptor asset)
+        => NeedsInstall(asset, _installed.Skeletons) || !ValidateInstalledSkeletons(_installed.Skeletons, out _);
+
+    private async Task InstallSkeletonCatalogueOnlyAsync(RavaFitAssetDescriptor asset, CancellationToken cancellationToken)
+    {
+        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            if (!NeedsSkeletonInstall(asset)) return;
+            var state = await InstallSkeletonsAsync(asset, cancellationToken).ConfigureAwait(false);
+            _installed.Skeletons = state;
+            WriteInstalledState(_installed);
+            SkeletonCatalogueReady?.Invoke(state.Directory);
+            var updates = _manifest is not null && (NeedsInstall(_manifest.Runtime, _installed.Runtime)
+                || NeedsInstall(_manifest.Bodies, _installed.Bodies));
+            UpdateStatus(status => status with { Busy = false, UpdateAvailable = updates, Stage = updates ? "Update available" : "Ready",
+                Detail = "Reference skeleton catalogue installed.", SkeletonsVersion = state.Version,
+                RemoteSkeletonsVersion = asset.Version, Progress = 1d, LastError = string.Empty });
+        }
+        finally { _operationGate.Release(); }
+    }
+
+    private async Task<InstalledAsset> InstallSkeletonsAsync(RavaFitAssetDescriptor asset, CancellationToken cancellationToken)
+    {
+        var directory = Path.Combine(_skeletonsRoot, $"{SafeSegment(asset.Version)}-{NormaliseHash(asset.Sha256)[..12]}");
+        var state = new InstalledAsset { Version = asset.Version, Sha256 = NormaliseHash(asset.Sha256),
+            Directory = directory, InstalledUtc = DateTime.UtcNow };
+        if (ValidateInstalledSkeletons(state, out _)) return state;
+        var partial = Path.Combine(_downloadRoot, $"Skeletons-{SafeSegment(asset.Version)}-{NormaliseHash(asset.Sha256)[..12]}.zip.part");
+        await DownloadAsync(asset, partial, "Downloading reference skeletons", cancellationToken).ConfigureAwait(false);
+        await VerifyHashAsync(partial, asset.Sha256, "reference skeleton catalogue", cancellationToken).ConfigureAwait(false);
+        var staging = directory + ".staging-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            SetBusy("Installing reference skeletons", "Verifying exact race variants and SKLB payloads...", 0d, 0, 0);
+            SkeletonCatalogue.Extract(partial, staging);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+            Directory.Move(staging, directory);
+        }
+        finally { TryDeleteDirectory(staging); TryDeleteFile(partial); }
+        return state;
+    }
+
+    private bool ValidateInstalledSkeletons(InstalledAsset? asset, out string directory)
+    {
+        directory = asset?.Directory ?? string.Empty;
+        if (asset is null || !Directory.Exists(directory)) return false;
+        try { _ = SkeletonCatalogue.ValidateDirectory(directory); return true; }
+        catch (Exception ex) { _log.Warning(ex, "RavaFit ignored invalid installed reference skeletons at {Directory}", directory); return false; }
     }
 
     private async Task<InstalledRuntimeAsset> InstallRuntimeAsync(RavaFitAssetDescriptor asset, CancellationToken cancellationToken)
@@ -596,6 +691,11 @@ internal sealed class RavaFitAssetService : IDisposable
         ValidateDescriptor("bodies", manifest.Bodies, requireProductionRevision: false);
         EnsurePluginCompatible(manifest.Runtime.MinimumPluginVersion, "runtime");
         EnsurePluginCompatible(manifest.Bodies.MinimumPluginVersion, "body catalogue");
+        if (manifest.Skeletons is { } skeletons)
+        {
+            ValidateDescriptor("skeletons", skeletons, requireProductionRevision: false);
+            EnsurePluginCompatible(skeletons.MinimumPluginVersion, "reference skeleton catalogue");
+        }
     }
 
     private static void ValidateDescriptor(string name, RavaFitAssetDescriptor descriptor, bool requireProductionRevision)
@@ -772,6 +872,13 @@ internal sealed class RavaFitAssetService : IDisposable
         public int Schema { get; set; }
         public RavaFitAssetDescriptor Runtime { get; set; } = new();
         public RavaFitAssetDescriptor Bodies { get; set; } = new();
+        public RavaFitAssetDescriptor? Skeletons { get; set; }
+    }
+
+    private sealed class SkeletonAssetManifest
+    {
+        public int Schema { get; set; }
+        public RavaFitAssetDescriptor? Skeletons { get; set; }
     }
 
     private sealed class RavaFitAssetDescriptor
@@ -807,5 +914,6 @@ internal sealed class RavaFitAssetService : IDisposable
         public int Schema { get; set; } = 1;
         public InstalledRuntimeAsset? Runtime { get; set; }
         public InstalledBodiesAsset? Bodies { get; set; }
+        public InstalledAsset? Skeletons { get; set; }
     }
 }

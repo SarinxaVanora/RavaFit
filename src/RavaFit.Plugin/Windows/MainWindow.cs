@@ -392,6 +392,7 @@ internal sealed partial class MainWindow : Window, IDisposable
                 ImGuiHelpers.ScaledDummy(5f);
                 if (!string.IsNullOrWhiteSpace(assets.RuntimeVersion)) RavaFitUiChrome.DrawMutedText($"Installed runtime: {assets.RuntimeVersion}");
                 if (!string.IsNullOrWhiteSpace(assets.BodiesVersion)) RavaFitUiChrome.DrawMutedText($"Installed bodies: {assets.BodiesVersion}");
+                if (!string.IsNullOrWhiteSpace(assets.SkeletonsVersion)) RavaFitUiChrome.DrawMutedText($"Installed skeletons: {assets.SkeletonsVersion}");
                 if (!string.IsNullOrWhiteSpace(assets.RemoteRuntimeVersion) && assets.RemoteRuntimeVersion != assets.RuntimeVersion)
                     RavaFitUiChrome.DrawMutedText($"Available runtime: {assets.RemoteRuntimeVersion}");
             }
@@ -3741,7 +3742,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void DrawSkeletonLibraryTab()
     {
-        RavaFitUiChrome.DrawSectionTitle("Reference skeletons", "Import a local Penumbra skeleton archive without enabling it.");
+        RavaFitUiChrome.DrawSectionTitle("Reference skeletons", "Built-in reference rigs are downloaded automatically. You can import additional local rigs.");
         using (RavaFitUiChrome.BeginCard("##RavaFitSkeletonImport", GetWorkCardHeight(150f), allowScroll: true, resetScroll: _resetScrollThisFrame))
         {
             ImGui.SetNextItemWidth(Math.Max(100f, ImGui.GetContentRegionAvail().X - 100f * ImGuiHelpers.GlobalScale));
@@ -3772,7 +3773,7 @@ internal sealed partial class MainWindow : Window, IDisposable
                     });
                 }
             }
-            RavaFitUiChrome.DrawMutedWrappedText($"{_plugin.Skeletons.Variants.Count} local skeleton variants. Reference rigs are independent of Penumbra activation. The target must match the rig used in-game.");
+            RavaFitUiChrome.DrawMutedWrappedText($"{_plugin.Skeletons.BuiltInCount} built-in and {_plugin.Skeletons.Variants.Count - _plugin.Skeletons.BuiltInCount} imported skeleton variants. Reference rigs are independent of Penumbra activation. The target must match the rig used in-game.");
             DrawMessage();
             ImGuiHelpers.ScaledDummy(6f);
             if (ImGui.BeginTable("##ReferenceRigList", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.RowBg | ImGuiTableFlags.NoSavedSettings))
@@ -3783,7 +3784,7 @@ internal sealed partial class MainWindow : Window, IDisposable
                 foreach (var rig in _plugin.Skeletons.Variants)
                 {
                     ImGui.TableNextRow(); ImGui.TableNextColumn();
-                    ImGui.TextWrapped(rig.Name);
+                    ImGui.TextWrapped(rig.Name + (_plugin.Skeletons.IsBuiltIn(rig.Id) ? " · Built-in" : " · Imported"));
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted($"{rig.RaceHashes.Count} / {CharacterRaceCatalog.All.Length}");
                     if (ImGui.IsItemHovered())
