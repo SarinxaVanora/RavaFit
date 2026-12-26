@@ -240,6 +240,16 @@ public sealed class BodyCatalogueTests
         var sharedLalafellFeet = femaleMidlanderOnly with { Slot = BodySlots.Feet, RaceCodes = ["1101"], CanonicalRaceCode = "1101", Sexes = ["Male"] };
         Assert.True(sharedLalafellFeet.SupportsGender("Female"));
         Assert.Equal("1101", CharacterRaceCatalog.ResolveBodyPayloadRace(sharedLalafellFeet, "1201"));
+        Assert.True(CharacterRaceCatalog.StandardBodySupports(femaleMidlanderOnly, "0201"));
+        Assert.True(CharacterRaceCatalog.StandardBodySupports(femaleMidlanderOnly, "1801"));
+        Assert.False(CharacterRaceCatalog.StandardBodySupports(femaleMidlanderOnly, "1201"));
+        Assert.False(CharacterRaceCatalog.StandardBodySupports(femaleLalafell, "0201"));
+        Assert.True(CharacterRaceCatalog.StandardBodySupports(femaleLalafell, "1201"));
+        Assert.True(CharacterRaceCatalog.StandardBodySupports(sharedLalafellFeet, "1201"));
+        Assert.False(CharacterRaceCatalog.StandardBodySupports(sharedLalafellFeet, "0201"));
+        Assert.False(CharacterRaceCatalog.StandardBodySupports(femaleMidlanderOnly, "0101"));
+        Assert.False(CharacterRaceCatalog.StandardBodySupports(femaleMidlanderOnly, null));
+
         Assert.True(CharacterRaceCatalog.RequiresSkeletonProportionRetarget("0201", "1201"));
         Assert.True(CharacterRaceCatalog.RequiresSkeletonProportionRetarget("0201", "0401"));
         Assert.False(CharacterRaceCatalog.RequiresSkeletonProportionRetarget("0201", "0201"));

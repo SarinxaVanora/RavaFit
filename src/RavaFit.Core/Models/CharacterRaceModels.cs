@@ -88,6 +88,15 @@ public static class CharacterRaceCatalog
     public static bool BodySupports(BodyVariantInfo variant, string targetRaceCode)
         => ResolveBodyPayloadRace(variant, targetRaceCode) is not null;
 
+    // Ordinary Convert keeps the existing game model/armature. Only the
+    // game's compatible shared payloads are valid there, never an arbitrary
+    // canonical variant from an unrelated race.
+    public static bool StandardBodySupports(BodyVariantInfo variant, string? modelRaceCode)
+        => FromCode(modelRaceCode) is { } model
+           && variant.SupportsGender(model.Gender)
+           && ResolveBodyPayloadRace(variant, model.Code) is not null;
+
+
     public static bool RequiresSmallclothesTarget(string? sourceGender, CharacterRaceIdentity target, string slot)
         => string.Equals(sourceGender, "Female", StringComparison.OrdinalIgnoreCase)
            && target.IsMale
