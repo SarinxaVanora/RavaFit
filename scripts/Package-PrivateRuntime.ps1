@@ -15,6 +15,7 @@ $required = @(
     "solver\lobofit\production.py",
     "solver\lobofit\production_spec.py",
     "solver\lobofit\native_bridge.py",
+    "solver\lobofit\race_proxy.py",
     "solver\lobofit\reference\LICENSE",
     "solver\coverage_analysis.py",
     "solver\customise_mod.py",

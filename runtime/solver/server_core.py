@@ -102,6 +102,7 @@ def _health():
     conversion_module = None
     production_revision = None
     conversion_ready = False
+    race_proxy_ready = False
     conversion_backend = None
     native_body_graft_ready = False
     coverage_ready = False
@@ -120,6 +121,7 @@ def _health():
             production.runtime_self_test()
         from lobofit.production import convert as lobofit_convert, BACKEND
         from lobofit.collision import SurfaceBody
+        from lobofit.race_proxy import build as race_proxy_build
         import numpy as np
         import torch
         body = SurfaceBody()
@@ -130,6 +132,7 @@ def _health():
             raise RuntimeError("LoBoFit target surface probe failed")
         conversion_ready = callable(lobofit_convert) and BACKEND == "lobofit"
         conversion_backend = BACKEND if conversion_ready else None
+        race_proxy_ready = conversion_ready and callable(race_proxy_build)
         if not conversion_ready:
             conversion_error = "LoBoFit conversion is not available"
     except BaseException as ex:
@@ -176,6 +179,7 @@ def _health():
             "prepare_cache": True,
             "extract_payload": True,
             "convert": conversion_ready,
+            "prepare_race_proxy": race_proxy_ready,
             "graft_native_body": native_body_graft_ready,
             "analyze_coverage": coverage_ready,
             "detect_source_bodies": source_body_detection_ready,
@@ -643,6 +647,18 @@ def _lobofit_geometry(payload):
     return from_spec(payload["spec"])
 
 
+def _prepare_race_proxy(payload):
+    from lobofit.race_proxy import build
+    from rbody_v3_loader import get_cached_rbody
+    body_names=set()
+    for row in payload.get("source_bodies",[]):
+        surface=get_cached_rbody(row["rbody"]).reference(row["body"],row["slot"],row["variant"],row["race_code"],surface_mode=row.get("support_surface","body"))
+        audit=surface["rig_projection_audit"]
+        body_names.update(x["name"] for x in audit["weighted_body_joints"])
+    return dict(ok=True,**build(payload["source_rest_glb"],payload["target_rig_glb"],payload["output_glb"],
+                 payload["missing_bones"],_load_production_module(),body_names))
+
+
 def _convert(payload):
     production = _load_production_module()
     spec_path = Path(payload["spec"]).resolve()
@@ -666,6 +682,7 @@ METHODS = {
     "analyze_coverage": _analyze_coverage,
     "detect_source_bodies": _detect_source_bodies,
     "convert": _convert,
+    "prepare_race_proxy": _prepare_race_proxy,
     "graft_native_body": _graft_native_body,
     "inspect_mdl_parts": _inspect_mdl_parts,
     "hide_mdl_parts": _hide_mdl_parts,

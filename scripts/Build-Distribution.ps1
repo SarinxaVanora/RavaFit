@@ -2,7 +2,7 @@ param(
     [string]$GitHubRepository = "SarinxaVanora/RavaFit",
     [string]$Branch = "master",
     [string]$Configuration = "Release",
-    [string]$RuntimeVersion = "1.2.18",
+    [string]$RuntimeVersion = "1.2.19",
     [string]$BodiesVersion = "1.0.0",
     [string]$MinimumPluginVersion = "1.1.7",
     [switch]$RunTests

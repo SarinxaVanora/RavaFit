@@ -296,7 +296,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
             if adaptive_optimizer and full_schedule:
                 print("[LoBoFit] All reference optimization phases executed; no redundant reference retry is needed.",file=sys.stderr,flush=True)
             with np.load(fit_spec["output_geometry"],allow_pickle=False) as arrays:
-                positions,skinning=restore_meshes(original,arrays,destination=source)
+                positions,skinning=restore_meshes(original,arrays,destination=source,bone_map=spec.get("target_proxy_bone_map"))
             if set(positions)!=expected:
                 raise ValueError("Garment correspondence did not cover selected layers")
             body=tgt_body.vertices[tgt_body.faces]
@@ -347,6 +347,21 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
             # via the existing target-guided weight transfer; never use the
             # research deformation coefficient matrix as game weights.
             retirement={}
+            proxy_map=spec.get("target_proxy_bone_map")
+            if proxy_map:
+                from .race_proxy import refine_retired
+                from multi_primitive_glb import mesh_domains
+                target_rig=export.GLB(next(iter(targets.values())))
+                for name,final in positions.items():
+                    skin=skinning[name]
+                    _,domains,_=mesh_domains(source,name)
+                    capacity=min(4*sum(j is not None for j in domain.joints_accessors) for domain in domains)
+                    weights,report=refine_retired(original.data(name),final,skin["weights"],skin["joint_names"],proxy_map,cache,capacity,export._target_skin_weights_at_points,target_rig,original.data(name)["F"])
+                    skin["stage"]["target_proxy_bone_map"]=proxy_map
+                    skin["stage"]["target_proxy_local_retirement"]=report
+                    if report.get("enabled"):
+                        skin["weights"]=weights
+                        retirement[name]=report
             if cache.get("_ravafit_source_body_joints_absent_from_target"):
                 import adaptive_skinning
                 import target_guided_bone_retirement

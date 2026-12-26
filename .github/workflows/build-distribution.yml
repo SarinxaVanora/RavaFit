@@ -155,8 +155,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.18") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.18)."
+          if ($manifest.runtime.version -ne "1.2.19") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.19)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."
@@ -196,6 +196,10 @@ jobs:
                 --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb") `
                 --partial-slot $slot
               if ($LASTEXITCODE -ne 0) { throw "Installed runtime partial $slot convert failed." }
+          }
+          if ("${{ steps.distribution-mode.outputs.plugin-only }}" -ne "true") {
+              & $python -I -u ./scripts/LoBoFitRaceProxySmoke.py --runtime $installed --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody") --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb") --skeletons (Join-Path $PWD "distribution/assets/Skeletons.1.0.0.zip")
+              if ($LASTEXITCODE -ne 0) { throw "Installed runtime target-native race proxy smoke failed." }
           }
           # Run preparation again against the existing cache, including nested
           # LoBoFit modules and the license, independently of the cold build.
