@@ -68,6 +68,29 @@ def test_reduce_weights_preserves_side_and_rejects_unknown_influence():
         rig.reduce_weights(np.ones((1, 1)), ['unknown'])
 
 
+def test_catalogue_physics_bones_reduce_to_anatomical_frames_without_weight_changes():
+    groups = {
+        'Hips': ['ya_fukubu_phys', 'ya_shiri_phys_l', 'ya_shiri_phys_r',
+                 'iv_koumon', 'iv_koumon_l', 'iv_koumon_r', 'iv_inshin_l',
+                 'iv_inshin_r', 'iv_kuritto', 'iv_omanko', 'iv_kintama_phys_l',
+                 'iv_kintama_phys_r', *['iv_ochinko_' + c for c in 'abcdef'],
+                 *['iv_funyachin_phy_' + c for c in 'abcd']],
+        'LeftUpLeg': ['ya_daitai_phys_l'],
+        'RightUpLeg': ['ya_daitai_phys_r'],
+        'Spine2': ['iv_c_mune_l', 'iv_c_mune_r', 'j_ex_top_a_l', 'j_ex_top_a_r'],
+    }
+    names = [n for ns in groups.values() for n in ns]
+    w = np.eye(len(names), dtype=np.float32)
+    out = rig.reduce_weights(w, names)
+    for frame, ns in groups.items():
+        for name in ns:
+            assert out[names.index(name), rig.BonesID_dict[frame]] == 1
+    np.testing.assert_array_equal(out.sum(axis=1), np.ones(len(names)))
+    np.testing.assert_array_equal(w, np.eye(len(names), dtype=np.float32))
+    with pytest.raises(ValueError, match="Unmapped"):
+        rig.reduce_weights(np.ones((1, 1)), ['ya_unknown_phys'])
+
+
 def test_invalid_sampling_indices_do_not_wrap():
     sample = Sampling(np.array([[0, -1, 1]]), np.array([[.5, .5, 0]]))
     with pytest.raises(ValueError, match="sampling"):
