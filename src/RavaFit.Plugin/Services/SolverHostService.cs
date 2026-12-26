@@ -42,6 +42,7 @@ internal sealed class SolverHostService : IDisposable
     public string Status { get; private set; } = "Offline";
     public string LastError { get; private set; } = string.Empty;
     public bool ConversionReady { get; private set; }
+    public bool RaceProxyReady { get; private set; }
     public string FitProgress
     {
         get
@@ -215,6 +216,9 @@ internal sealed class SolverHostService : IDisposable
                 : _config.RuntimeProductionRevision;
             ConversionReady = capabilitiesReady
                 && string.Equals(productionRevision, expectedProductionRevision, StringComparison.Ordinal);
+            RaceProxyReady = ConversionReady && reply.RootElement.TryGetProperty("capabilities", out var featureCapabilities)
+                && featureCapabilities.TryGetProperty("prepare_race_proxy", out var proxyCapability)
+                && proxyCapability.ValueKind == JsonValueKind.True;
             if (Ready && ConversionReady)
             {
                 Status = "Ready";
@@ -248,6 +252,7 @@ internal sealed class SolverHostService : IDisposable
         {
             Ready = false;
             ConversionReady = false;
+            RaceProxyReady = false;
             Status = "Offline";
             LastError = ex.Message;
             _log.Debug(ex, "RavaFit SolverHost probe failed.");
@@ -408,6 +413,7 @@ internal sealed class SolverHostService : IDisposable
             DisposeProcess();
             Ready = false;
             ConversionReady = false;
+            RaceProxyReady = false;
             Status = "Restarting";
             LastError = string.Empty;
         }

@@ -2,7 +2,25 @@
 import numpy as np
 
 
-def restore_meshes(source, archive, destination=None):
+def validate_proxy_skin(data, dest, bone_map, name):
+    """Validate every original weighted influence by exact name or certified remap."""
+    weights=np.asarray(dest["W"]);joint_names=list(dest["joint_names"])
+    original_names=list(data["joint_names"]);original_weights=np.asarray(data["W"])
+    dest_index={bone:i for i,bone in enumerate(joint_names)}
+    if len(dest_index)!=len(joint_names) or len(set(original_names))!=len(original_names):
+        raise ValueError(f"{name}: ambiguous native skin names")
+    expected=np.zeros_like(weights)
+    for j,bone in enumerate(original_names):
+        mapped=bone_map.get(bone,bone)
+        if mapped in dest_index:
+            expected[:,dest_index[mapped]]+=original_weights[:,j]
+        elif np.any(original_weights[:,j]>1e-8):
+            raise ValueError(f"{name}: target export lost authored joint {bone}")
+    if not np.allclose(expected,weights,rtol=0,atol=1e-6):
+        raise ValueError(f"{name}: target export changed authored weights before fitting")
+    return expected
+
+def restore_meshes(source, archive, destination=None, bone_map=None):
     """Use the original source for correspondence, destination only for game skin order.
 
     The destination is the application's export of the same untouched MDL against
@@ -78,23 +96,11 @@ def restore_meshes(source, archive, destination=None):
                     or np.any(weights < 0) or np.any(weights.sum(axis=1) <= 0)):
                 raise ValueError(f'{name}: invalid authored game weights')
             if destination is not None:
-                original_names=list(data["joint_names"])
-                original_weights=np.asarray(data["W"])
-                dest_index={bone:i for i,bone in enumerate(joint_names)}
-                if len(dest_index)!=len(joint_names) or len(set(original_names))!=len(original_names):
-                    raise ValueError(f"{name}: ambiguous native skin names")
-                expected=np.zeros_like(weights)
-                for j,bone in enumerate(original_names):
-                    if bone in dest_index:
-                        expected[:,dest_index[bone]]=original_weights[:,j]
-                    elif np.any(original_weights[:,j]>1e-8):
-                        raise ValueError(f"{name}: target export lost authored joint {bone}")
-                if not np.allclose(expected,weights,rtol=0,atol=1e-6):
-                    raise ValueError(f"{name}: target export changed authored weights before fitting")
+                validate_proxy_skin(data,dest,bone_map or {},name)
             positions[name] = out
             skinning[name] = {'weights': weights.copy(), 'joint_names': joint_names,
                               'stage': {'mode': 'lobofit_authored_weights',
-                                        'exact_source_weight_preserve': True,
+                                        'exact_source_weight_preserve': not bool(bone_map and any(bone in bone_map for bone in data['joint_names'])),
                                         'unreferenced_vertices': int(len(v)-len(np.unique(src_faces))),
                                         'degenerate_corners_restored': int(len(missing))}}
         if not covered.all():

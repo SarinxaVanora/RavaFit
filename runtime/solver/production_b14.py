@@ -81,7 +81,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # B14 fits layers. RavaFit only discovers the layers, supplies the correct body correspondence, and preserves their authored relationships afterward.
-PRODUCTION_REVISION = "1.2.18-lobofit-native"
+PRODUCTION_REVISION = "1.2.19-lobofit-native"
 
 
 def _best_effort_trim_process_memory() -> dict[str, object]:
@@ -334,10 +334,14 @@ def _race_retarget_context(spec: dict[str, Any], joint_names: list[str]) -> dict
 
     requested=list(dict.fromkeys(str(name) for name in joint_names if name))
     missing=[name for name in requested if name not in transforms]
+    if spec.get("target_proxy_bone_map") is not None:
+        # Target-only joints cannot have source weights; the native proxy
+        # already validated all actual source influences and retired controls.
+        missing=[name for name in missing if name in source_skin_names]
     if missing:
         shown=", ".join(missing[:12]);remainder=f" (+{len(missing)-12} more)" if len(missing)>12 else ""
         raise ValueError(f"Race skeleton retarget cannot resolve {len(missing)} required source joint(s) in both rest skeletons: {shown}{remainder}")
-    requested_common=requested
+    requested_common=[name for name in requested if name in transforms]
     shift=np.zeros(0,dtype=np.float64)
     if requested_common:
         source_pos,_,_=skeleton_global_positions(source_rest,requested_common);target_pos,_,_=skeleton_global_positions(target_rest,requested_common)
@@ -775,10 +779,20 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
     # LoBoFit owns the fit. Export needs the native material/rig evidence but
     # uses the legacy correspondence cache only when joints must be retired.
     # Do not compute an unused B14 body mapping in the common unchanged-rig case.
-    skip_correspondence=export_only and not absent
+    skip_correspondence=export_only and (not absent or spec.get("target_proxy_bone_map") is not None)
     body_cache={} if skip_correspondence else collect_body_pairs(pairs)
     body_cache["_ravafit_source_body_joints_absent_from_target"]=absent
     body_cache["_ravafit_target_body_weighted_joints"]=sorted(target_body_used)
+    if export_only and spec.get("target_proxy_bone_map") is not None:
+        # The exact target-native surface supports local retirement without
+        # building historical cross-body correspondence that is not used by
+        # LoBoFit. Every target row already uses the actual proxy joint order.
+        vertices=[];faces=[];weights=[];offset=0
+        for _,target_ref in pairs:
+            vertices.append(target_ref["V"]);faces.append(target_ref["F"]+offset)
+            weights.append(target_ref["W"]);offset+=len(target_ref["V"])
+        body_cache.update(names=list(names),target_surface_V=np.vstack(vertices),
+                          target_surface_F=np.vstack(faces),target_surface_W=np.vstack(weights))
     if skip_correspondence:
         body_cache['_ravafit_strict_b14_contract']=False
         body_cache['_ravafit_strict_b14_report']={'enabled':False,'reason':'native export requires no retired body joints'}

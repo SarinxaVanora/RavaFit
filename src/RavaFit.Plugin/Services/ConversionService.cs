@@ -769,15 +769,16 @@ internal sealed class ConversionService
 
                 SetProgress(ConversionStage.Preparing, Step(0.06f), $"{prefix} — checking {targetIdentity.DisplayName} skeleton");
                 var missingBones = await _bridge.FindMissingBonesAsync(resolvedTargetSkeletonRequest, cancellationToken).ConfigureAwait(false);
-                if (missingBones.Count > 0)
-                {
-                    var shown = string.Join(", ", missingBones.Take(12).Select(name => $"\"{name}\""));
-                    var remainder = missingBones.Count > 12 ? $" (+{missingBones.Count - 12} more)" : string.Empty;
-                    throw new NotSupportedException(
-                        $"Cannot port {model.FileName} to {targetIdentity.DisplayName}: the target armature is missing {missingBones.Count} bone(s) referenced by the source model: {shown}{remainder}. " +
-                        "Enable or provide the matching target EST/IVCS skeleton, or choose a compatible target.");
-                }
-
+                // Preserve the original authored mesh export under its source rig.
+                // When optional anatomical controls are unavailable on a distinct
+                // target rig, build a target-native proxy from exact source
+                // geometry and the actual target armature. Unsupported garment
+                // attachments still fail closed in the proxy's hierarchy audit.
+                var requiresBoneRemap = missingBones.Count > 0;
+                if (requiresBoneRemap && !_solver.RaceProxyReady)
+                    throw new NotSupportedException("Update the RavaFit runtime assets to enable target-native anatomical bone remapping.");
+                if (requiresBoneRemap && !distinctRigs)
+                    throw new NotSupportedException($"Selected rig is missing referenced source bones: {string.Join(", ", missingBones.Take(12))}.");
                 SetProgress(ConversionStage.Exporting, Step(0.08f), $"{prefix} — reading for {targetIdentity.DisplayName}");
                 if (distinctRigs)
                 {
@@ -785,12 +786,37 @@ internal sealed class ConversionService
                     if (!File.Exists(sourceRestGlb) || new FileInfo(sourceRestGlb).Length == 0)
                         throw new InvalidDataException($"Model bridge did not produce the source-rest GLB for {model.FileName}.");
                 }
-                await _bridge.ExportAsync(resolvedTargetSkeletonRequest, cancellationToken).ConfigureAwait(false);
-                if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
-                    throw new InvalidDataException($"Model bridge did not produce a GLB for {model.FileName}.");
+                if (!requiresBoneRemap)
+                {
+                    await _bridge.ExportAsync(resolvedTargetSkeletonRequest, cancellationToken).ConfigureAwait(false);
+                    if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
+                        throw new InvalidDataException($"Model bridge did not produce a GLB for {model.FileName}.");
+                }
 
                 SetProgress(ConversionStage.Preparing, Step(0.22f), $"{prefix} — preparing {targetIdentity.DisplayName}");
                 var targetBodies = await PrepareRaceSwapTargetBodiesAsync(slots, work, targetIdentity.Code, targetEstOverrides, targetSkeletonPaths, targetBodyArtifactCache, cancellationToken).ConfigureAwait(false);
+                Dictionary<string, string>? targetProxyBoneMap = null;
+                if (requiresBoneRemap)
+                {
+                    using var proxy = await _solver.CallAsync("prepare_race_proxy", new
+                    {
+                        source_rest_glb = sourceRestGlb,
+                        target_rig_glb = targetBodies.Glbs[modelSlot],
+                        output_glb = sourceGlb,
+                        missing_bones = missingBones,
+                        source_bodies = slots.Select(slot => new
+                        {
+                            rbody = slot.Source!.RBodyPath, body = slot.Source.BodyId, variant = slot.Source.VariantId,
+                            slot = slot.Slot, race_code = ResolveRaceSwapBodyRaceCode(slot.Source, sourceRaceCode),
+                            support_surface = slot.Source.IsSmallclothesSupport ? "smallclothes" : "body",
+                        }).ToArray(),
+                    }, cancellationToken).ConfigureAwait(false);
+                    targetProxyBoneMap = proxy.RootElement.GetProperty("bone_map").Deserialize<Dictionary<string, string>>()
+                        ?? throw new InvalidDataException("Target rig proxy did not return its verified bone map.");
+                    if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
+                        throw new InvalidDataException("Target rig proxy did not produce a GLB.");
+                    _log.Information("RavaFit target-native proxy for {Model}: {Count} unavailable anatomical controls remapped.", model.FileName, targetProxyBoneMap.Count);
+                }
 
                 var spec = new
                 {
@@ -798,6 +824,7 @@ internal sealed class ConversionService
                     model_slot = modelSlot,
                     source_glb = sourceGlb,
                     source_rest_glb = distinctRigs ? sourceRestGlb : null,
+                    target_proxy_bone_map = targetProxyBoneMap,
                     race_skeleton_retarget = skeletonRetarget,
                     source_race_code = sourceRaceCode,
                     target_race_code = targetIdentity.Code,
@@ -826,6 +853,16 @@ internal sealed class ConversionService
                     var mdl = await _bridge.ImportAsync(new ModelImportRequest(targetGamePath, targetTemplateMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
                     if (transplantTargetBody)
                         mdl = await RestoreNativeTargetBodyAsync(mdl, targetTemplateMdl, work, reply, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
+                    if (requiresBoneRemap)
+                    {
+                        // Verify the rebuilt native MDL itself against the exact
+                        // selected rig, including any transplanted body parts.
+                        var nativePath = Path.Combine(work, "target-native-validated.mdl");
+                        await File.WriteAllBytesAsync(nativePath, mdl, cancellationToken).ConfigureAwait(false);
+                        var remaining = await _bridge.FindMissingBonesAsync(resolvedTargetSkeletonRequest with { PhysicalMdlPath = nativePath }, cancellationToken).ConfigureAwait(false);
+                        if (remaining.Count != 0)
+                            throw new InvalidDataException($"Rebuilt target MDL contains unsupported bones: {string.Join(", ", remaining.Take(12))}.");
+                    }
                     var generated = await _store.WriteAsync(request.ModRoot, targetGamePath, itemRequest.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
                     generatedFiles.Add(generated);
 
