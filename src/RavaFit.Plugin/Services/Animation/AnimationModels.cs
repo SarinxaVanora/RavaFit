@@ -1,5 +1,8 @@
 using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
 using System.Collections.ObjectModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace RavaFit.Services.Animation;
@@ -56,13 +59,20 @@ internal static partial class XivAnimationSkeletonIdentity
 
 internal sealed class AnimationTargetSkeletonSnapshot
 {
-    public AnimationTargetSkeletonSnapshot(string resourcePath, string skeletonName, IReadOnlyList<string?> boneNamesByIndex, IReadOnlyDictionary<string, short> boneNameToIndex, IReadOnlyList<hkQsTransformf>? referencePoseByIndex = null)
+    public AnimationTargetSkeletonSnapshot(string resourcePath, string skeletonName, IReadOnlyList<string?> boneNamesByIndex, IReadOnlyDictionary<string, short> boneNameToIndex, IReadOnlyList<hkQsTransformf>? referencePoseByIndex = null, IReadOnlyList<short>? parentIndices = null)
     {
         ResourcePath = resourcePath ?? string.Empty;
         SkeletonName = skeletonName ?? string.Empty;
         BoneNamesByIndex = boneNamesByIndex ?? Array.Empty<string?>();
         BoneNameToIndex = boneNameToIndex ?? new ReadOnlyDictionary<string, short>(new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase));
         ReferencePoseByIndex = referencePoseByIndex ?? Array.Empty<hkQsTransformf>();
+        ParentIndices = parentIndices ?? Array.Empty<short>();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var bone in BoneNamesByIndex)
+            hash.AppendData(Encoding.UTF8.GetBytes((bone ?? string.Empty) + "\0"));
+        hash.AppendData(MemoryMarshal.AsBytes(ReferencePoseByIndex.ToArray().AsSpan()));
+        hash.AppendData(MemoryMarshal.AsBytes(ParentIndices.ToArray().AsSpan()));
+        Fingerprint = System.Convert.ToHexString(hash.GetHashAndReset());
         NormalizedSkeletonName = XivAnimationSkeletonIdentity.NormalizeSkeletonKey(SkeletonName);
         NormalizedResourceName = XivAnimationSkeletonIdentity.NormalizeSkeletonKey(ResourcePath);
         HumanAnimationFamilyKey = string.IsNullOrWhiteSpace(XivAnimationSkeletonIdentity.NormalizeHumanAnimationFamilyKey(SkeletonName))
@@ -80,6 +90,15 @@ internal sealed class AnimationTargetSkeletonSnapshot
     public IReadOnlyDictionary<string, short> BoneNameToIndex { get; }
     public IReadOnlyList<hkQsTransformf> ReferencePoseByIndex { get; }
     public int BoneCount => BoneNamesByIndex.Count;
+    public IReadOnlyList<short> ParentIndices { get; }
+    public string Fingerprint { get; }
+
+    public string? ParentBoneName(int index)
+    {
+        if (index < 0 || index >= ParentIndices.Count) return null;
+        var parent = ParentIndices[index];
+        return parent >= 0 && parent < BoneCount ? BoneNamesByIndex[parent] : null;
+    }
 }
 
 internal sealed record AnimationSkeletonChoice(string Id, string DisplayName, string Description, bool IsLive);

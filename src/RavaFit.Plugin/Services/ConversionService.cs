@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Dalamud.Plugin.Services;
 using RavaFit.Core.Models;
+using RavaFit.Core.Skeletons;
 using RavaFit.Core.Penumbra;
 using RavaFit.ModelBridge;
 
@@ -41,7 +42,7 @@ internal sealed class ConversionService
     public string LastWarning { get; private set; } = string.Empty;
     public event Action? ProgressChanged;
 
-    public async Task<GarmentCoverageResult> AnalyseCoverageAsync(PenumbraModInfo mod, string groupKey, string optionKey, ModelRedirect model, CancellationToken cancellationToken = default, bool detectSourceBodies = true)
+    public async Task<GarmentCoverageResult> AnalyseCoverageAsync(PenumbraModInfo mod, string groupKey, string optionKey, ModelRedirect model, CancellationToken cancellationToken = default, bool detectSourceBodies = true, string? sourceSkeletonChoiceId = null)
     {
         if (!_solver.Ready)
             throw new InvalidOperationException("RavaFit is still getting ready.");
@@ -55,9 +56,21 @@ internal sealed class ConversionService
         if (!File.Exists(physicalMdl))
             throw new FileNotFoundException("The selected Penumbra model redirection does not exist.", physicalMdl);
 
+        var activeSettings = _penumbra.GetCurrentOptionSettings(mod);
+        var estOverrides = document.GetEstSkeletonOverrides(groupKey, optionKey, model.GamePath, activeSettings)
+            .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
+            .ToArray();
+        var originalRequest = new ModelExportRequest(model.GamePath, physicalMdl, string.Empty, estOverrides, SkeletonChoiceId: sourceSkeletonChoiceId);
+        var skeletonPaths = _bridge.ResolveSkeletonPaths(originalRequest);
+        var rigStamp = string.Join(";", skeletonPaths.Select(path =>
+        {
+            if (!Path.IsPathRooted(path)) return path;
+            using var input = File.OpenRead(path);
+            return path + ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+        }));
         var info = new FileInfo(physicalMdl);
         var metaInfo = new FileInfo(metaPath);
-        var cacheKey = string.Join("|", mod.Directory, groupKey, optionKey, selectedGroup.Name, selectedOption.Name, model.GamePath, info.Length, info.LastWriteTimeUtc.Ticks, metaInfo.LastWriteTimeUtc.Ticks, _bodies.CatalogueStamp, detectSourceBodies ? "source-detect" : "coverage-only");
+        var cacheKey = string.Join("|", mod.Directory, groupKey, optionKey, selectedGroup.Name, selectedOption.Name, model.GamePath, info.Length, info.LastWriteTimeUtc.Ticks, metaInfo.LastWriteTimeUtc.Ticks, _bodies.CatalogueStamp, detectSourceBodies ? "source-detect" : "coverage-only", sourceSkeletonChoiceId, rigStamp);
         lock (_coverageCacheLock)
         {
             if (_coverageCache.TryGetValue(cacheKey, out var cached))
@@ -77,13 +90,7 @@ internal sealed class ConversionService
 
             work = CreateWorkDirectory("coverage");
             var sourceGlb = Path.Combine(work, "source.glb");
-            var activeSettings = _penumbra.GetCurrentOptionSettings(mod);
-            var estOverrides = document.GetEstSkeletonOverrides(groupKey, optionKey, model.GamePath, activeSettings)
-                .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
-                .ToArray();
-            var exportRequest = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides);
-            var skeletonPaths = _bridge.ResolveSkeletonPaths(exportRequest);
-            await _bridge.ExportAsync(exportRequest with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
+            await _bridge.ExportAsync(originalRequest with { OutputGlbPath = sourceGlb, SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
             if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
                 throw new InvalidDataException("RavaFit couldn't prepare the selected model for fitting.");
 
@@ -311,6 +318,7 @@ internal sealed class ConversionService
 
             var work = CreateWorkDirectory("convert");
             var sourceGlb = Path.Combine(work, "source.glb");
+            var sourceRestGlb = Path.Combine(work, "source-rest.glb");
             var solvedGlb = Path.Combine(work, "solved.glb");
             var specPath = Path.Combine(work, "conversion.json");
 
@@ -319,16 +327,23 @@ internal sealed class ConversionService
             var estOverrides = document.GetEstSkeletonOverrides(request.GroupKey, request.SourceOptionKey, model.GamePath, activeSettings)
                 .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
                 .ToArray();
-            var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides);
-            var skeletonPaths = _bridge.ResolveSkeletonPaths(sourceExport);
+            var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, estOverrides,
+                    SkeletonChoiceId: useVanillaSourceBody ? SkeletonLibrary.Vanilla : request.SourceSkeletonChoiceId);
+            var targetExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides,
+                    SkeletonChoiceId: ResolveTargetSkeletonChoice(request.TargetSkeletonChoiceId, slots, request.SupportContext, modelRaceCode));
+            var sourceSkeletonPaths = _bridge.ResolveSkeletonPaths(sourceExport);
+            var skeletonPaths = _bridge.ResolveSkeletonPaths(targetExport);
+            var distinctRigs = !sourceSkeletonPaths.SequenceEqual(skeletonPaths, StringComparer.OrdinalIgnoreCase);
 
             SetProgress(ConversionStage.Exporting, 0.10f, skeletonPaths.Count > 1 ? "Exporting model + supplemental skeleton" : "Exporting model");
-            await _bridge.ExportAsync(sourceExport with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
+            if (distinctRigs)
+                await _bridge.ExportAsync(sourceExport with { SkeletonPathsOverride = sourceSkeletonPaths }, cancellationToken).ConfigureAwait(false);
+            await _bridge.ExportAsync(targetExport with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
 
             SetProgress(ConversionStage.Preparing, 0.20f, "Preparing target body regions");
             var targetBodies = await PrepareTargetBodiesAsync(slots, work, modelRaceCode, estOverrides, skeletonPaths, null, cancellationToken).ConfigureAwait(false);
             var vanillaSourceBodies = useVanillaSourceBody
-                ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, skeletonPaths, cancellationToken).ConfigureAwait(false)
+                ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths, cancellationToken).ConfigureAwait(false)
                 : null;
 
             var spec = new
@@ -336,6 +351,7 @@ internal sealed class ConversionService
                 game_path = model.GamePath,
                 model_slot = modelSlot,
                 source_glb = sourceGlb,
+                source_rest_glb = distinctRigs ? sourceRestGlb : null,
                 source_race_code = modelRaceCode,
                 target_race_code = modelRaceCode,
                 source_body_glbs = vanillaSourceBodies?.ToDictionary(pair => pair.Key, pair => pair.Value.Glb, StringComparer.OrdinalIgnoreCase),
@@ -497,24 +513,32 @@ internal sealed class ConversionService
 
                 var work = CreateWorkDirectory("outfit");
                 var sourceGlb = Path.Combine(work, "source.glb");
+                var sourceRestGlb = Path.Combine(work, "source-rest.glb");
                 var solvedGlb = Path.Combine(work, "solved.glb");
                 var specPath = Path.Combine(work, "conversion.json");
 
                 var estOverrides = document.GetEstSkeletonOverrides(itemRequest.GroupKey, itemRequest.SourceOptionKey, model.GamePath, activeSettings)
                     .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
                     .ToArray();
-                var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides);
-                var skeletonPaths = _bridge.ResolveSkeletonPaths(sourceExport);
+                var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, estOverrides,
+                    SkeletonChoiceId: useVanillaSourceBody ? SkeletonLibrary.Vanilla : itemRequest.SourceSkeletonChoiceId);
+                var targetExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides,
+                    SkeletonChoiceId: ResolveTargetSkeletonChoice(itemRequest.TargetSkeletonChoiceId, slots, itemRequest.SupportContext, modelRaceCode));
+                var sourceSkeletonPaths = _bridge.ResolveSkeletonPaths(sourceExport);
+                var skeletonPaths = _bridge.ResolveSkeletonPaths(targetExport);
+                var distinctRigs = !sourceSkeletonPaths.SequenceEqual(skeletonPaths, StringComparer.OrdinalIgnoreCase);
 
                 SetProgress(ConversionStage.Exporting, Step(0.08f), $"{prefix} — exporting");
-                await _bridge.ExportAsync(sourceExport with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
+                if (distinctRigs)
+                    await _bridge.ExportAsync(sourceExport with { SkeletonPathsOverride = sourceSkeletonPaths }, cancellationToken).ConfigureAwait(false);
+                await _bridge.ExportAsync(targetExport with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
                 if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
                     throw new InvalidDataException($"Model bridge did not produce a GLB for {model.FileName}.");
 
                 SetProgress(ConversionStage.Preparing, Step(0.22f), $"{prefix} — preparing body support regions");
                 var targetBodies = await PrepareTargetBodiesAsync(slots, work, modelRaceCode, estOverrides, skeletonPaths, targetBodyArtifactCache, cancellationToken).ConfigureAwait(false);
                 var vanillaSourceBodies = useVanillaSourceBody
-                    ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, skeletonPaths, cancellationToken).ConfigureAwait(false)
+                    ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths, cancellationToken).ConfigureAwait(false)
                     : null;
 
                 var spec = new
@@ -522,6 +546,7 @@ internal sealed class ConversionService
                     game_path = model.GamePath,
                     model_slot = modelSlot,
                     source_glb = sourceGlb,
+                    source_rest_glb = distinctRigs ? sourceRestGlb : null,
                     source_race_code = modelRaceCode,
                     target_race_code = modelRaceCode,
                     source_body_glbs = vanillaSourceBodies?.ToDictionary(pair => pair.Key, pair => pair.Value.Glb, StringComparer.OrdinalIgnoreCase),
@@ -672,6 +697,15 @@ internal sealed class ConversionService
                     throw new NotSupportedException("RavaFit will not port explicit/NSFW outfit content to Lalafell. Evidence: " + string.Join("; ", guard.Reasons));
             }
             var activeSettings = _penumbra.GetCurrentOptionSettings(penumbraMod);
+            var targetEqdpDefaults = ReadRaceSwapEqdpDefaults(workItems.Select(item =>
+                CharacterRaceCatalog.RewriteHumanRaceCode(item.Model.GamePath, targetIdentity.Code)));
+            // Fail before fitting if the exact target material flag cannot be established.
+            foreach (var item in workItems)
+            {
+                var targetEqdp = EquipmentRaceActivation.ParseTarget(CharacterRaceCatalog.RewriteHumanRaceCode(item.Model.GamePath, targetIdentity.Code));
+                _ = EquipmentRaceActivation.BuildManipulation(document, item.Request.GroupKey, item.Request.SourceOptionKey,
+                    targetEqdp, targetEqdpDefaults.GetValueOrDefault(targetEqdp.GamePath), activeSettings);
+            }
             var appendMaps = new Dictionary<string, (string GroupKey, string SourceOptionKey, string OutputOptionName, Dictionary<string, string> Redirects)>(StringComparer.OrdinalIgnoreCase);
             var targetBodyArtifactCache = new Dictionary<string, TargetBodyArtifact>(StringComparer.Ordinal);
             var preparedFits = new List<PreparedOutfitFit>(workItems.Length);
@@ -724,13 +758,14 @@ internal sealed class ConversionService
                     && !targetEstOverrides.Any(x => x.Entry > 0))
                     throw new NotSupportedException($"This outfit uses a race-specific body skeleton but has no matching {targetIdentity.DisplayName} skeleton mapping.");
 
-                var sourceSkeletonRequest = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, sourceEstOverrides);
+                var sourceSkeletonRequest = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, sourceEstOverrides, SkeletonChoiceId: itemRequest.SourceSkeletonChoiceId);
                 var sourceSkeletonPaths = _bridge.ResolveSkeletonPaths(sourceSkeletonRequest);
                 var resolvedSourceSkeletonRequest = sourceSkeletonRequest with { SkeletonPathsOverride = sourceSkeletonPaths };
-                var targetSkeletonRequest = new ModelExportRequest(targetGamePath, physicalMdl, sourceGlb, targetEstOverrides);
+                var targetSkeletonRequest = new ModelExportRequest(targetGamePath, physicalMdl, sourceGlb, targetEstOverrides, SkeletonChoiceId: ResolveTargetSkeletonChoice(itemRequest.TargetSkeletonChoiceId, slots, itemRequest.SupportContext, targetIdentity.Code, sourceRaceCode));
                 var targetSkeletonPaths = _bridge.ResolveSkeletonPaths(targetSkeletonRequest);
                 var resolvedTargetSkeletonRequest = targetSkeletonRequest with { SkeletonPathsOverride = targetSkeletonPaths };
                 var skeletonRetarget = CharacterRaceCatalog.RequiresSkeletonProportionRetarget(sourceRaceCode, targetIdentity.Code);
+                var distinctRigs = skeletonRetarget || !sourceSkeletonPaths.SequenceEqual(targetSkeletonPaths, StringComparer.OrdinalIgnoreCase);
 
                 SetProgress(ConversionStage.Preparing, Step(0.06f), $"{prefix} — checking {targetIdentity.DisplayName} skeleton");
                 var missingBones = await _bridge.FindMissingBonesAsync(resolvedTargetSkeletonRequest, cancellationToken).ConfigureAwait(false);
@@ -744,7 +779,7 @@ internal sealed class ConversionService
                 }
 
                 SetProgress(ConversionStage.Exporting, Step(0.08f), $"{prefix} — reading for {targetIdentity.DisplayName}");
-                if (skeletonRetarget)
+                if (distinctRigs)
                 {
                     await _bridge.ExportAsync(resolvedSourceSkeletonRequest, cancellationToken).ConfigureAwait(false);
                     if (!File.Exists(sourceRestGlb) || new FileInfo(sourceRestGlb).Length == 0)
@@ -762,7 +797,7 @@ internal sealed class ConversionService
                     game_path = targetGamePath,
                     model_slot = modelSlot,
                     source_glb = sourceGlb,
-                    source_rest_glb = skeletonRetarget ? sourceRestGlb : null,
+                    source_rest_glb = distinctRigs ? sourceRestGlb : null,
                     race_skeleton_retarget = skeletonRetarget,
                     source_race_code = sourceRaceCode,
                     target_race_code = targetIdentity.Code,
@@ -831,8 +866,12 @@ internal sealed class ConversionService
             {
                 var appendRequests = appendMaps.Values.Select(append => new V4AppendRequest(
                     Path.Combine(request.ModRoot, "meta.json"), append.GroupKey, append.SourceOptionKey, append.OutputOptionName, append.Redirects)).ToArray();
-                results = await _writer.AppendClonedOptionsWithTargetBodyGroupsAsync(appendRequests, targetBodyGroups, cancellationToken).ConfigureAwait(false);
+                results = await _writer.AppendRaceSwapOptionsAsync(appendRequests, targetIdentity.Code, targetBodyGroups,
+                    cancellationToken, targetEqdpDefaults, activeSettings).ConfigureAwait(false);
                 metaCommitted = true;
+                var optionWarnings = results.Select(result => result.Warning).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+                if (optionWarnings.Length > 0)
+                    LastWarning = string.Join("\n", new[] { LastWarning }.Concat(optionWarnings).Where(warning => !string.IsNullOrWhiteSpace(warning)));
             }
             catch
             {
@@ -867,6 +906,31 @@ internal sealed class ConversionService
             _conversionGate.Release();
         }
     }
+
+    private IReadOnlyDictionary<string, ushort?> ReadRaceSwapEqdpDefaults(IEnumerable<string> gamePaths)
+    {
+        var tables = new Dictionary<string, byte[]?>(StringComparer.OrdinalIgnoreCase);
+        var defaults = new Dictionary<string, ushort?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var gamePath in gamePaths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var target = EquipmentRaceActivation.ParseTarget(gamePath);
+            if (!target.NeedsActivation) continue;
+            if (!tables.TryGetValue(target.EqdpGamePath, out var table))
+            {
+                // IDataManager accesses unmodified SqPack data, not a guessed or retargeted entry.
+                table = _dataManager.FileExists(target.EqdpGamePath) ? _dataManager.GetFile(target.EqdpGamePath)?.Data : null;
+                tables[target.EqdpGamePath] = table;
+            }
+            defaults[target.GamePath] = table is null ? null : EquipmentRaceActivation.ReadGameEntry(table, target.SetId);
+        }
+        return defaults;
+    }
+
+    private string? ResolveTargetSkeletonChoice(string? choice, IReadOnlyList<SlotConversionSelection> slots,
+        IReadOnlyList<FitSupportSelection>? support, string race, string? sourceRace = null)
+        => _bridge.ResolveBodyRig(choice, slots.Select(s => (s.Target, race))
+            .Concat((support ?? []).Where(s => s.Target is not null && _bodies.IsEnabled(s.Target) && CompatibleTemporarySupport(s.Target, s.Slot, race, sourceRace ?? race))
+                .Select(s => (s.Target!, race))));
 
     private async Task<TargetBodyArtifacts> PrepareRaceSwapTargetBodiesAsync(IReadOnlyList<SlotConversionSelection> slots, string work, string targetRaceCode, IReadOnlyList<EstSkeletonOverride> targetEstOverrides, IReadOnlyList<string> targetSkeletonPaths, Dictionary<string, TargetBodyArtifact>? reuseCache, CancellationToken cancellationToken)
     {
@@ -1109,28 +1173,30 @@ internal sealed class ConversionService
 
     // These selections are only consulted when a partial body family lacks a
     // temporary region. They never enter the native graft list.
-    private static object BuildSupportContext(IReadOnlyList<FitSupportSelection>? context, string sourceRace, string targetRace)
+    private object BuildSupportContext(IReadOnlyList<FitSupportSelection>? context, string sourceRace, string targetRace)
     {
         var rows = context ?? [];
         return new
         {
-            source = rows.Where(row => CompatibleTemporarySupport(row.Source, row.Slot, sourceRace, targetRace)).Select(row => new
+            source = rows.Where(row => row.Source is not null && _bodies.IsEnabled(row.Source) && CompatibleTemporarySupport(row.Source, row.Slot, sourceRace, targetRace)).Select(row => new
             { slot = row.Slot, rbody = row.Source!.RBodyPath, body = row.Source.BodyId, variant = row.Source.VariantId }).ToArray(),
-            target = rows.Where(row => CompatibleTemporarySupport(row.Target, row.Slot, targetRace, sourceRace)).Select(row => new
+            target = rows.Where(row => row.Target is not null && _bodies.IsEnabled(row.Target) && CompatibleTemporarySupport(row.Target, row.Slot, targetRace, sourceRace)).Select(row => new
             { slot = row.Slot, rbody = row.Target!.RBodyPath, body = row.Target.BodyId, variant = row.Target.VariantId }).ToArray(),
         };
     }
 
-    private static void ValidateStandardBodySelections(IEnumerable<SlotConversionSelection> slots, string modelRaceCode, bool useVanillaSourceBody = false)
+    private void ValidateStandardBodySelections(IEnumerable<SlotConversionSelection> slots, string modelRaceCode, bool useVanillaSourceBody = false)
     {
         var identity = CharacterRaceCatalog.FromCode(modelRaceCode)
             ?? throw new InvalidOperationException($"Unknown source character code c{modelRaceCode}.");
         foreach (var slot in slots)
         {
+            _bodies.RequireEnabled(slot.Target);
             if (!useVanillaSourceBody)
             {
                 if (slot.Source is null)
                     throw new InvalidOperationException($"{slot.Slot} requires a source body.");
+                _bodies.RequireEnabled(slot.Source);
                 if (!CharacterRaceCatalog.StandardBodySupports(slot.Source, modelRaceCode))
                     throw new InvalidOperationException($"{slot.Source.BodyName} / {slot.Source.VariantName} has no source payload compatible with {identity.DisplayName}. Use Gender / Race Swap for a different character race.");
             }
@@ -1139,7 +1205,7 @@ internal sealed class ConversionService
         }
     }
 
-    private static void ValidateRaceSwapBodySelections(IEnumerable<SlotConversionSelection> slots, string sourceRaceCode, CharacterRaceIdentity targetIdentity)
+    private void ValidateRaceSwapBodySelections(IEnumerable<SlotConversionSelection> slots, string sourceRaceCode, CharacterRaceIdentity targetIdentity)
     {
         var sourceIdentity = CharacterRaceCatalog.FromCode(sourceRaceCode)
             ?? throw new InvalidOperationException($"Unknown source character code c{sourceRaceCode}.");
@@ -1147,6 +1213,8 @@ internal sealed class ConversionService
         {
             if (slot.Source is null)
                 throw new InvalidOperationException($"{slot.Slot} requires a source body for race/gender swap.");
+            _bodies.RequireEnabled(slot.Source);
+            _bodies.RequireEnabled(slot.Target);
             if (!slot.Source.SupportsGender(sourceIdentity.Gender) || ResolveRaceSwapBodyRaceCode(slot.Source, sourceRaceCode) is null)
                 throw new InvalidOperationException($"{slot.Source.BodyName} / {slot.Source.VariantName} is not a {sourceIdentity.Gender.ToLowerInvariant()} source body compatible with c{sourceRaceCode}.");
             if (!slot.Target.SupportsGender(targetIdentity.Gender) || ResolveRaceSwapBodyRaceCode(slot.Target, targetIdentity.Code) is null)

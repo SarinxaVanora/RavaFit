@@ -16,31 +16,53 @@ internal sealed class BodyLibraryService
     private readonly IPluginLog _log;
     private readonly SolverHostService _solver;
     private readonly BodyCatalogueSet _catalogue = new();
+    private readonly BodyAvailability _availability;
     private readonly object _profileCacheGate = new();
     private readonly Dictionary<string, IReadOnlyDictionary<string, TargetBodyOptionProfileInfo>> _targetProfileArchiveCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, IReadOnlyList<BodyVariantInfo>> _piercingVariantCache = new(StringComparer.OrdinalIgnoreCase);
 
-    public BodyLibraryService(string directory, string userDirectory, SolverHostService solver, IPluginLog log)
+    public BodyLibraryService(string directory, string userDirectory, SolverHostService solver, IPluginLog log, IEnumerable<string>? disabledBodyKeys = null)
     {
         Directory = directory;
         UserDirectory = userDirectory;
         _solver = solver;
         _log = log;
+        _availability = new BodyAvailability(disabledBodyKeys);
     }
 
     public string Directory { get; private set; }
     public string UserDirectory { get; }
     public string UserLibraryPath => Path.Combine(UserDirectory, "UserBodies.rbody");
     public IReadOnlyList<BodyLibraryInfo> Libraries => _catalogue.Libraries;
-    public IReadOnlyList<BodyVariantInfo> Variants => _catalogue.Variants;
-    public IReadOnlyList<BodyVariantInfo> UserVariants => Variants.Where(v => IsWithinDirectory(v.RBodyPath, UserDirectory)).ToArray();
+    public IReadOnlyList<BodyVariantInfo> AllVariants => _catalogue.Variants;
+    public IReadOnlyList<BodyVariantInfo> Variants => AllVariants.Where(IsEnabled).ToArray();
+    public IReadOnlyList<BodyVariantInfo> UserVariants => AllVariants.Where(IsUserBody).ToArray();
+    public bool IsUserBody(BodyVariantInfo variant) => IsWithinDirectory(variant.RBodyPath, UserDirectory);
+    public string BodyKey(BodyVariantInfo variant) => BodyAvailability.Identity(variant, IsUserBody(variant));
+    public bool IsEnabled(BodyVariantInfo variant) => _availability.IsEnabled(BodyKey(variant));
+    public string[] DisabledBodyKeys => _availability.DisabledKeys;
+    public string AvailabilityStamp => _availability.Stamp;
+
+    public bool SetBodyEnabled(BodyVariantInfo body, bool enabled)
+    {
+        if (!_availability.SetEnabled(BodyKey(body), enabled)) return false;
+        lock (_profileCacheGate)
+            _piercingVariantCache.Clear();
+        return true;
+    }
+
+    public void RequireEnabled(BodyVariantInfo variant)
+    {
+        if (!IsEnabled(variant))
+            throw new InvalidOperationException($"{variant.DisplayBodyName} is disabled. Enable it in Manage Bodies before converting.");
+    }
     public IReadOnlyList<string> Errors => _catalogue.Errors;
     public bool Ready => Libraries.Count > 0;
     public string CatalogueStamp => string.Join(";", Libraries.Select(l =>
     {
         var info = new FileInfo(l.Path);
         return $"{Path.GetFullPath(l.Path)}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
-    }));
+    })) + "|availability:" + AvailabilityStamp;
 
     public void SetDirectory(string directory)
     {
@@ -65,7 +87,7 @@ internal sealed class BodyLibraryService
         }
     }
 
-    public IReadOnlyList<BodyVariantInfo> ForSlot(string slot, string? raceCode = null) => _catalogue.ForSlot(slot, raceCode);
+    public IReadOnlyList<BodyVariantInfo> ForSlot(string slot, string? raceCode = null) => _catalogue.ForSlot(slot, raceCode).Where(IsEnabled).ToArray();
 
 
     public BodyVariantInfo? ResolveVariant(string rbodyPath, string bodyId, string slot, string variantId)
@@ -79,9 +101,10 @@ internal sealed class BodyLibraryService
 
     public BodyVariantInfo? FindSibling(BodyVariantInfo source, string slot, string? raceCode = null)
     {
+        if (!IsEnabled(source)) return null;
+        var sourceKey = BodyKey(source);
         var candidates = ForSlot(slot, raceCode)
-            .Where(v => string.Equals(v.Collection, source.Collection, StringComparison.OrdinalIgnoreCase)
-                     && string.Equals(v.BodyId, source.BodyId, StringComparison.OrdinalIgnoreCase))
+            .Where(v => string.Equals(BodyKey(v), sourceKey, StringComparison.OrdinalIgnoreCase))
             .ToArray();
         if (candidates.Length == 0)
             return null;
@@ -145,13 +168,14 @@ internal sealed class BodyLibraryService
 
     public bool HasPiercingOptions(BodyVariantInfo variant)
     {
+        if (!IsEnabled(variant)) return false;
         var profile = ReadTargetProfileCached(variant);
         return profile is not null && profile.Groups.Any(IsPiercingProfileGroup) && variant.PiercingRaceCodes is { Count: > 0 };
     }
 
     public IReadOnlyList<BodyVariantInfo> PiercingVariants(string slot, string? raceCode = null)
     {
-        var key = $"{slot}|{raceCode ?? "*"}";
+        var key = $"{slot}|{raceCode ?? "*"}|{AvailabilityStamp}";
         lock (_profileCacheGate)
             if (_piercingVariantCache.TryGetValue(key, out var cached))
                 return cached;
@@ -204,6 +228,7 @@ internal sealed class BodyLibraryService
 
     private async Task<PreparedTargetBodyOptions> PrepareTargetBodyOptionsCoreAsync(BodyVariantInfo variant, string slot, string? raceCode, string modRoot, bool piercingOnly, CancellationToken cancellationToken)
     {
+        RequireEnabled(variant);
         var profile = ReadTargetProfileCached(variant);
         if (profile is null)
             return new PreparedTargetBodyOptions([], []);

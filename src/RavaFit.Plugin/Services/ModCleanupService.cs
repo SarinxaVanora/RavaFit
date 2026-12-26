@@ -25,7 +25,15 @@ internal sealed class ModCleanupService
         if (mod is null) return [];
         var document = PenumbraV4Document.Load(Path.Combine(mod.ModRoot, "meta.json"));
         return document.Groups
-            .SelectMany(group => group.Options.Select(option => BuildCandidate(group, option)))
+            .SelectMany(group =>
+            {
+                var page = PenumbraV4Document.FindProperty(group.Node, "Page");
+                var pages = PenumbraV4Document.FindProperty(document.Root, "PageNames") as JsonObject;
+                var pageName = page is JsonValue pageValue && pageValue.TryGetValue<int>(out var pageIndex) && pages is not null
+                    && pages[pageIndex.ToString()] is JsonValue nameValue && nameValue.TryGetValue<string>(out var name) ? name : null;
+                var categories = ModOptionCategoryClassifier.ClassifyGroup(group, pageName);
+                return group.Options.Select((option, index) => BuildCandidate(group, option, categories[index]));
+            })
             .OrderBy(candidate => candidate.GroupName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(candidate => candidate.OptionName, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -171,7 +179,7 @@ internal sealed class ModCleanupService
         }
     }
 
-    private static ModOptionCleanupCandidate BuildCandidate(V4GroupInfo group, V4OptionInfo option)
+    private static ModOptionCleanupCandidate BuildCandidate(V4GroupInfo group, V4OptionInfo option, ModOptionCategory category)
     {
         var localFiles = CollectLocalFiles(option.Node);
         var paths = CollectPathLikeStrings(option.Node);
@@ -185,7 +193,7 @@ internal sealed class ModCleanupService
             || ($"{group.Name} {ReadString(group.Node, "Description")} {option.Name} {ReadString(option.Node, "Description")}").Contains("RavaFit", StringComparison.OrdinalIgnoreCase))
             kinds |= ModOptionKind.RavaFitGenerated;
         if (kinds == ModOptionKind.None) kinds = ModOptionKind.Other;
-        return new ModOptionCleanupCandidate(group.StableKey, group.Name, group.Type, option.StableKey, option.Name, kinds, localFiles.Count);
+        return new ModOptionCleanupCandidate(group.StableKey, group.Name, group.Type, option.StableKey, option.Name, kinds, localFiles.Count, category);
     }
 
     private static void RemoveUnusedPageNames(JsonObject root, JsonArray groups)

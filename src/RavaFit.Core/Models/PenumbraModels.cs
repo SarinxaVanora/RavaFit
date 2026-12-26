@@ -28,7 +28,7 @@ public sealed record V4AppendRequest(
     IReadOnlyDictionary<string, string> ModelRedirections,
     IReadOnlyDictionary<string, string>? AdditionalFileRedirections = null);
 
-public sealed record V4AppendResult(Guid NewOptionId, string BackupPath, string MetaPath, int NewOptionCount);
+public sealed record V4AppendResult(Guid NewOptionId, string BackupPath, string MetaPath, int NewOptionCount, string? Warning = null);
 
 public sealed record GeneratedModelFile(string GamePath, string RelativePath, string AbsolutePath);
 
@@ -64,6 +64,18 @@ public enum ModOptionKind
     Other = 32,
 }
 
+/// <summary>Primary browsing category; independent of the flags used by animation cleanup.</summary>
+public enum ModOptionCategory
+{
+    BodyVariants,
+    TexturesMaterials,
+    Visibility,
+    RaceGender,
+    Animation,
+    SoundVfx,
+    Other,
+}
+
 public sealed record ModOptionCleanupCandidate(
     string GroupKey,
     string GroupName,
@@ -71,7 +83,8 @@ public sealed record ModOptionCleanupCandidate(
     string OptionKey,
     string OptionName,
     ModOptionKind Kinds,
-    int LocalFileReferenceCount);
+    int LocalFileReferenceCount,
+    ModOptionCategory Category = ModOptionCategory.Other);
 
 public sealed record ModOptionCleanupSelection(string GroupKey, string OptionKey);
 public sealed record ModOptionCleanupResult(int RemovedOptions, int RemovedGroups, int RemovedFiles, string? Warning = null);

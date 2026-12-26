@@ -68,6 +68,36 @@ def test_reduce_weights_preserves_side_and_rejects_unknown_influence():
         rig.reduce_weights(np.ones((1, 1)), ['unknown'])
 
 
+def test_rest_landmarks_capture_native_joint_ancestry():
+    class GLB:
+        js = {'skins': [{'joints': [0, 2, 3], 'inverseBindMatrices': 0}],
+              'nodes': [{'name':'j_kosi','children':[1]},
+                        {'name':'scene-wrapper','children':[2]},
+                        {'name':'unknown_ctrl','children':[3]},
+                        {'name':'unknown_tip'}]}
+        def accessor(self, i):
+            return np.tile(np.eye(4).reshape(1,16),(3,1))
+    rest = rig.landmarks(GLB())
+    assert rest.parents == {'unknown_ctrl':'j_kosi','unknown_tip':'unknown_ctrl'}
+    assert rig.semantic_from_rig('unknown_tip', rest.parents) == 'Hips'
+
+
+def test_custom_rig_guide_weights_use_exact_ancestry_only():
+    names = ['custom_thigh_ctrl', 'custom_chain', 'j_mune_l']
+    weights = np.array([[.25, .5, .25]], dtype=np.float32)
+    parents = {'custom_thigh_ctrl': 'custom_thigh_parent',
+               'custom_thigh_parent': 'j_asi_a_l',
+               'custom_chain': 'j_te_r', 'j_mune_l': 'j_kosi'}
+    out = rig.reduce_weights(weights, names, parents)
+    assert out[0, rig.BonesID_dict['LeftUpLeg']] == .25
+    assert out[0, rig.BonesID_dict['RightHand']] == .5
+    assert out[0, rig.BonesID_dict['Spine2']] == .25  # certified alias wins
+    np.testing.assert_array_equal(weights, [[.25, .5, .25]])
+    for bad in ({}, {'unknown':'custom'}, {'unknown':'cycle','cycle':'unknown'}):
+        with pytest.raises(ValueError, match="no verified anatomical ancestor"):
+            rig.reduce_weights(np.ones((1, 1)), ['unknown'], bad)
+
+
 def test_catalogue_physics_bones_reduce_to_anatomical_frames_without_weight_changes():
     groups = {
         'Hips': ['ya_fukubu_phys', 'ya_shiri_phys_l', 'ya_shiri_phys_r',

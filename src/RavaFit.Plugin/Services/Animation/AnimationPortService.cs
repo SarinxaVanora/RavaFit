@@ -196,14 +196,14 @@ internal sealed partial class AnimationPortService
 
     private async Task<IReadOnlyList<AnimationTargetSkeletonSnapshot>> GetAuthoredSkeletonsAsync(
         string actualSourceCode, string mappedSourceCode,
-        Dictionary<string, IReadOnlyList<AnimationTargetSkeletonSnapshot>> cache, CancellationToken token)
+        Dictionary<string, IReadOnlyList<AnimationTargetSkeletonSnapshot>> cache, CancellationToken token, string sourceSkeletonChoiceId)
     {
         if (actualSourceCode != mappedSourceCode)
             _log.Warning("PAP header identifies c{ActualRace}, while the mod/game mapping is c{MappedRace}. Retargeting from the authored PAP skeleton.", actualSourceCode, mappedSourceCode);
         if (!cache.TryGetValue(actualSourceCode, out var skeletons))
         {
             var actor = CharacterRaceCatalog.FromCode(actualSourceCode) ?? throw new InvalidDataException($"Unsupported authored skeleton c{actualSourceCode}.");
-            skeletons = await _skeletons.LoadAsync(actor, AnimationSkeletonService.StandardChoiceId, token).ConfigureAwait(false);
+            skeletons = await _skeletons.LoadAsync(actor, sourceSkeletonChoiceId, token).ConfigureAwait(false);
             if (skeletons.Count == 0) throw new InvalidOperationException($"The authored source skeleton c{actualSourceCode} could not be loaded.");
             cache[actualSourceCode] = skeletons;
         }
@@ -270,7 +270,7 @@ internal sealed partial class AnimationPortService
         }
     }
 
-    public async Task<AnimationPortResult> PortAsync(PenumbraModInfo sourceMod, CharacterRaceIdentity sourceCharacter, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, IReadOnlyCollection<string>? targetGamePaths = null, CancellationToken cancellationToken = default)
+    public async Task<AnimationPortResult> PortAsync(PenumbraModInfo sourceMod, CharacterRaceIdentity sourceCharacter, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, IReadOnlyCollection<string>? targetGamePaths = null, CancellationToken cancellationToken = default, string sourceSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         Busy = true;
@@ -359,7 +359,7 @@ internal sealed partial class AnimationPortService
                 }
 
                 var authored = PapTargetHeader.Read(await File.ReadAllBytesAsync(sourceFull, cancellationToken).ConfigureAwait(false));
-                var animationSourceSkeletons = await GetAuthoredSkeletonsAsync(authored.RaceCode, source.SourceRaceCode, sourceSkeletonCache, cancellationToken).ConfigureAwait(false);
+                var animationSourceSkeletons = await GetAuthoredSkeletonsAsync(authored.RaceCode, source.SourceRaceCode, sourceSkeletonCache, cancellationToken, sourceSkeletonChoiceId).ConfigureAwait(false);
                 var targetFull = SafeResolve(destinationRoot, source.TargetRelative);
                 var progress = 0.12f + (0.78f * ((float)i / Math.Max(1, files.Length)));
                 Progress = new(AnimationPortStage.Converting, progress, $"Converting animation {i + 1}/{files.Length}...");
@@ -494,7 +494,7 @@ internal sealed partial class AnimationPortService
 
                 var targetGamePath = targetPlan[AnimationPathPlan.Normalize(animationPath)];
                 var authored = PapTargetHeader.Read(raw);
-                var authoredSkeletons = await GetAuthoredSkeletonsAsync(authored.RaceCode, sourceCharacter.Code, authoredSkeletonCache, cancellationToken).ConfigureAwait(false);
+                var authoredSkeletons = await GetAuthoredSkeletonsAsync(authored.RaceCode, sourceCharacter.Code, authoredSkeletonCache, cancellationToken, AnimationSkeletonService.StandardChoiceId).ConfigureAwait(false);
                 if (!XivAnimationSkeletonIdentity.IsHumanPlayerAnimationPapGamePath(targetGamePath))
                     throw new InvalidDataException($"Retargeted vanilla animation path '{targetGamePath}' is outside the supported player a0001 animation tree.");
                 if (!targetMappings.Add(targetGamePath))

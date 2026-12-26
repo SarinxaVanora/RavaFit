@@ -39,7 +39,9 @@ public sealed record ConversionRequest(
     string? PrimaryBodySlot = null,
     bool? SourceContainsBody = null,
     bool? TransplantTargetBody = null,
-    IReadOnlyList<FitSupportSelection>? SupportContext = null);
+    IReadOnlyList<FitSupportSelection>? SupportContext = null,
+    string? SourceSkeletonChoiceId = null,
+    string? TargetSkeletonChoiceId = null);
 
 public sealed record GarmentCoverageSlot(
     string Slot,
@@ -73,4 +75,6 @@ public sealed record RaceSwapConversionRequest(
     string? PrimaryBodySlot = null,
     bool? SourceContainsBody = null,
     bool? TransplantTargetBody = null,
-    IReadOnlyList<FitSupportSelection>? SupportContext = null);
+    IReadOnlyList<FitSupportSelection>? SupportContext = null,
+    string? SourceSkeletonChoiceId = null,
+    string? TargetSkeletonChoiceId = null);

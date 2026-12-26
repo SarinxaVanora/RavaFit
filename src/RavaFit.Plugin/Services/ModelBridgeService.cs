@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using RavaFit.ModelBridge;
+using RavaFit.Core.Skeletons;
 
 namespace RavaFit.Services;
 
@@ -7,13 +8,15 @@ internal sealed class ModelBridgeService : IDisposable
 {
     private readonly IPluginLog _log;
     private readonly IModelBridge _bridge;
+    private readonly SkeletonLibrary _rigs;
     private volatile bool _validatedThisSession;
     private string _validationDetail = string.Empty;
 
-    public ModelBridgeService(IFramework framework, IDataManager dataManager, PenumbraService penumbra, IPluginLog log)
+    public ModelBridgeService(IFramework framework, IDataManager dataManager, PenumbraService penumbra, SkeletonLibrary rigs, IPluginLog log)
     {
         _log = log;
-        _bridge = new PenumbraReflectionModelBridge(framework, dataManager, penumbra, log);
+        _rigs = rigs;
+        _bridge = new PenumbraReflectionModelBridge(framework, dataManager, penumbra, rigs, log);
     }
 
     public ModelBridgeStatus Status
@@ -46,6 +49,9 @@ internal sealed class ModelBridgeService : IDisposable
         _validationDetail = string.Empty;
         _validatedThisSession = false;
     }
+
+    public string? ResolveBodyRig(string? choiceId, IEnumerable<(RavaFit.Core.Models.BodyVariantInfo Body, string Race)> bodies)
+        => choiceId == SkeletonLibrary.BodyRig ? _rigs.ResolveBodyRig(bodies) : choiceId;
 
     public IReadOnlyList<string> ResolveSkeletonPaths(ModelExportRequest request) => _bridge.ResolveSkeletonPaths(request);
 

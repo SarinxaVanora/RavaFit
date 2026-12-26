@@ -10,12 +10,13 @@ using FFXIVClientStructs.Havok.Common.Base.Types;
 using FFXIVClientStructs.Havok.Common.Serialize.Resource;
 using FFXIVClientStructs.Havok.Common.Serialize.Util;
 using RavaFit.Core.Models;
+using RavaFit.Core.Skeletons;
 
 namespace RavaFit.Services.Animation;
 
 internal sealed class AnimationSkeletonService
 {
-    public const string StandardChoiceId = "standard";
+    public const string StandardChoiceId = SkeletonLibrary.Vanilla;
     public const string CurrentChoiceId = "current";
 
     private readonly IFramework _framework;
@@ -23,13 +24,15 @@ internal sealed class AnimationSkeletonService
     private readonly IObjectTable _objects;
     private readonly IPluginLog _log;
     private readonly CharacterRaceService _characterRace;
+    private readonly SkeletonLibrary _rigs;
 
-    public AnimationSkeletonService(IFramework framework, IDataManager dataManager, IObjectTable objects, CharacterRaceService characterRace, IPluginLog log)
+    public AnimationSkeletonService(IFramework framework, IDataManager dataManager, IObjectTable objects, CharacterRaceService characterRace, SkeletonLibrary rigs, IPluginLog log)
     {
         _framework = framework;
         _dataManager = dataManager;
         _objects = objects;
         _characterRace = characterRace;
+        _rigs = rigs;
         _log = log;
     }
 
@@ -41,6 +44,8 @@ internal sealed class AnimationSkeletonService
         };
         if (_characterRace.Current is { } current && string.Equals(current.Code, target.Code, StringComparison.OrdinalIgnoreCase) && _objects.LocalPlayer is not null)
             choices.Add(new AnimationSkeletonChoice(CurrentChoiceId, "My current skeleton", "Uses the skeleton currently loaded on your character, including compatible extra partial skeletons.", true));
+        choices.AddRange(_rigs.Variants.Where(v => v.RaceHashes.ContainsKey(target.Code))
+            .Select(v => new AnimationSkeletonChoice(v.Id, v.Name + (v.HeaderRaceAliases?.ContainsKey(target.Code) == true ? " · authored race alias" : string.Empty), $"Local reference · {v.Version}", false)));
         return choices;
     }
 
@@ -54,8 +59,10 @@ internal sealed class AnimationSkeletonService
         }
 
         var gamePath = GetStandardSkeletonPath(target.Code);
-        var sklbBytes = ReadGameFileBytes(gamePath);
-        var hkx = ExtractHkxFromSklb(sklbBytes);
+        var path = _rigs.ResolveBasePath(choiceId ?? StandardChoiceId, target.Code, gamePath);
+        var sklbBytes = path.StartsWith(SkeletonLibrary.VanillaPathPrefix, StringComparison.Ordinal) || path == gamePath
+            ? ReadGameFileBytes(gamePath) : await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        var hkx = SkeletonLibrary.ExtractHavok(sklbBytes);
         var tempHkx = Path.Combine(Path.GetTempPath(), $"ravafit-skeleton-{Guid.NewGuid():N}.hkx");
         try
         {
@@ -123,7 +130,7 @@ internal sealed class AnimationSkeletonService
                 pose = new hkQsTransformf[referencePose.Length];
                 new ReadOnlySpan<hkQsTransformf>(referencePose.Data, referencePose.Length).CopyTo(pose);
             }
-            var snapshot = new AnimationTargetSkeletonSnapshot(resourcePath, skeletonName, boneNames, boneLookup, pose);
+            var snapshot = new AnimationTargetSkeletonSnapshot(resourcePath, skeletonName, boneNames, boneLookup, pose, CaptureParents(handle->HavokSkeleton));
             if (snapshot.IsHumanAnimationSkeleton) output.Add(snapshot);
         }
 
@@ -201,7 +208,7 @@ internal sealed class AnimationSkeletonService
                 new ReadOnlySpan<hkQsTransformf>(skeleton->ReferencePose.Data, skeleton->ReferencePose.Length).CopyTo(pose);
             }
             var skeletonName = skeleton->Name.String;
-            return new AnimationTargetSkeletonSnapshot(resourcePath, string.IsNullOrWhiteSpace(skeletonName) ? Path.GetFileNameWithoutExtension(resourcePath) : skeletonName, boneNames, lookup, pose);
+            return new AnimationTargetSkeletonSnapshot(resourcePath, string.IsNullOrWhiteSpace(skeletonName) ? Path.GetFileNameWithoutExtension(resourcePath) : skeletonName, boneNames, lookup, pose, CaptureParents(skeleton));
         }
         finally
         {
@@ -209,6 +216,14 @@ internal sealed class AnimationSkeletonService
                 ((hkReferencedObject*)resource)->RemoveReference();
             Marshal.FreeHGlobal(ansi);
         }
+    }
+
+    internal static unsafe short[] CaptureParents(hkaSkeleton* skeleton)
+    {
+        var indices = skeleton->ParentIndices;
+        if (indices.Data == null || indices.Length != skeleton->Bones.Length || indices.Length <= 0 || indices.Length > 4096)
+            return [];
+        return new ReadOnlySpan<short>(indices.Data, indices.Length).ToArray();
     }
 
     public bool GameFileExists(string gamePath) => _dataManager.FileExists(gamePath);
@@ -220,25 +235,4 @@ internal sealed class AnimationSkeletonService
         return resource.Data;
     }
 
-    private static byte[] ExtractHkxFromSklb(byte[] sklb)
-    {
-        using var stream = new MemoryStream(sklb, writable: false);
-        using var reader = new BinaryReader(stream);
-        if (reader.ReadInt32() != 0x736B6C62) throw new InvalidDataException("Target skeleton had invalid SKLB magic.");
-        _ = reader.ReadInt16();
-        var versionTwo = reader.ReadInt16();
-        int havokOffset;
-        if (versionTwo == 0x3132)
-        {
-            _ = reader.ReadInt16();
-            havokOffset = reader.ReadInt16();
-        }
-        else
-        {
-            _ = reader.ReadInt32();
-            havokOffset = reader.ReadInt32();
-        }
-        if (havokOffset <= 0 || havokOffset >= sklb.Length) throw new InvalidDataException("Target skeleton had an invalid Havok payload offset.");
-        return sklb.AsSpan(havokOffset).ToArray();
-    }
 }
