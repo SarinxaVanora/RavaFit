@@ -51,4 +51,4 @@ jobs:
           MKL_NUM_THREADS: "1"
         run: |
           python -c "import open3d, torch"
-          python -m pytest -q test_surface_distance.py test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py test_foot_pose.py test_native_body_graft.py test_lobofit_seams.py
+          python -m pytest -q test_surface_distance.py test_lobofit_reference.py test_lobofit_production.py test_piercing_coverage.py test_foot_pose.py test_native_body_graft.py test_lobofit_seams.py test_residual_contact.py

@@ -303,6 +303,16 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
             from .seams import reconcile_local
             positions,seam_report=reconcile_local(original,positions,body)
             review=inspect_final_geometry(original,positions,body)
+            residual_report={}
+            if any(row["body_crossing_faces"] for row in review["meshes"].values()):
+                from .residual_contact import repair as repair_residual, motion_evidence
+                other=[export.GLB(Path(p)) for p in spec.get("_motion_batch_sources",[]) if Path(p).is_file()]
+                motion_guard=motion_evidence(original,sorted(body_meshes),[export.GLB(p) for p in export_targets.values()])
+                if motion_guard is not None:
+                    positions,residual_report=repair_residual(original,positions,body,src_body.vertices[src_body.faces],other,motion_guard)
+                if residual_report:
+                    print(f"[LoBoFit] Source-shape recovery resolved sparse residual contacts in {len(residual_report)} garment mesh(es).",file=sys.stderr,flush=True)
+                    review=inspect_final_geometry(original,positions,body)
             warnings=[]
             for name,coords in positions.items():
                 ids=np.unique(original.data(name)["F"])
@@ -591,7 +601,7 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
                              "fast_optimizer":fast_optimizer,"full_reference_retry_reason":retry_reason,"reference_schedule_complete":full_schedule,"geometry_review":review,"layers":layers,"layer_evidence":layer_evidence,
                              "omitted_redundant_anatomical_shells":omitted_overlay,"authored_foot_pose":foot_evidence,
                              "support_slots":fit_spec["slots"],"omitted_temporary_support":omitted_support,"assembly":assembly,"target_guided_unavailable_body_bones":retirement,
-                             "motion_skinning":motion_report,"authored_seams":seam_report},
+                             "motion_skinning":motion_report,"authored_seams":seam_report,"residual_contact_repair":residual_report},
                     "meshes":{k:{"skinning":v["stage"]} for k,v in skinning.items()},"detach":detach,"transplant":graft,"xiv_skinning":skin_audit}
             result=export._strict_json_safe(result)
             report_path=out.with_suffix(".ravafit.json")
