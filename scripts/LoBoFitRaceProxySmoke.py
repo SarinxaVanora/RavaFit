@@ -55,8 +55,15 @@ dense=np.zeros((3,len(names)),float)
 for i,n in enumerate(body['joint_names']):
  if n in names:dense[:,names.index(n)]=body['W'][idx,i]
 j=np.argsort(-dense,axis=1)[:,:4];w=np.take_along_axis(dense,j,axis=1);w/=w.sum(1,keepdims=True)
+# This is a synthetic test patch, not a production garment. Some native
+# catalogue bodies have no positive weight on this optional physics control;
+# explicitly author its influence for the regression instead of relying on
+# incidental catalogue weights that can vary by platform or body.
 if not np.any((j==names.index(bone))&(w>0)):
-    raise RuntimeError("Public sleeve fixture has no source physics influence")
+    j[:,0]=names.index(bone);w[:,0]=.6
+    j[:,1]=names.index('j_ude_a_l');w[:,1]=.4
+    j[:,2:]=0;w[:,2:]=0
+assert np.any((j==names.index(bone))&(w>0))
 def add(values,typ,component):
  values=np.ascontiguousarray(values);ed.bin.extend(b'\0'*((-len(ed.bin))%4));off=len(ed.bin);ed.bin.extend(values.tobytes());ed.js['bufferViews'].append(dict(buffer=0,byteOffset=off,byteLength=values.nbytes));row=dict(bufferView=len(ed.js['bufferViews'])-1,componentType=component,count=len(values),type=typ)
  if typ=='VEC3':row.update(min=values.min(0).tolist(),max=values.max(0).tolist())
