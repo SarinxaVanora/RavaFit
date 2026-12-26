@@ -1131,11 +1131,11 @@ internal sealed class ConversionService
             {
                 if (slot.Source is null)
                     throw new InvalidOperationException($"{slot.Slot} requires a source body.");
-                if (!slot.Source.SupportsGender(identity.Gender))
-                    throw new InvalidOperationException($"{slot.Source.BodyName} / {slot.Source.VariantName} is not a {identity.Gender.ToLowerInvariant()} source body.");
+                if (!CharacterRaceCatalog.StandardBodySupports(slot.Source, modelRaceCode))
+                    throw new InvalidOperationException($"{slot.Source.BodyName} / {slot.Source.VariantName} has no source payload compatible with {identity.DisplayName}. Use Gender / Race Swap for a different character race.");
             }
-            if (!slot.Target.SupportsGender(identity.Gender))
-                throw new InvalidOperationException($"{slot.Target.BodyName} / {slot.Target.VariantName} is not a {identity.Gender.ToLowerInvariant()} target body.");
+            if (!CharacterRaceCatalog.StandardBodySupports(slot.Target, modelRaceCode))
+                throw new InvalidOperationException($"{slot.Target.BodyName} / {slot.Target.VariantName} has no target payload compatible with {identity.DisplayName}. Use Gender / Race Swap for a different character race.");
         }
     }
 
@@ -1209,10 +1209,10 @@ internal sealed class ConversionService
     }
 
     private static string? ResolveBodyRaceCode(BodyVariantInfo variant, string preferredRaceCode)
-        => variant.RaceCodes.Contains(preferredRaceCode, StringComparer.OrdinalIgnoreCase) ? preferredRaceCode : variant.CanonicalRaceCode;
+        => CharacterRaceCatalog.ResolveBodyPayloadRace(variant, preferredRaceCode);
 
     private static bool IsResolvedLalafellTarget(BodyVariantInfo variant, string preferredRaceCode)
-        => LalafellContentGuard.IsLalafell(CharacterRaceCatalog.FromCode(ResolveBodyRaceCode(variant, preferredRaceCode)));
+        => LalafellContentGuard.IsLalafell(CharacterRaceCatalog.FromCode(ResolveBodyRaceCode(variant, preferredRaceCode) ?? variant.CanonicalRaceCode));
 
     private static string? TryResolveRaceCode(string gamePath)
     {

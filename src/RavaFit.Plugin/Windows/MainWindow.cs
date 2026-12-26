@@ -2597,7 +2597,7 @@ internal sealed class MainWindow : Window, IDisposable
                 ? isTarget
                     ? IsValidSwapTargetVariant(item, bodySlot, swapTarget, sourceGender)
                     : IsValidSwapSourceVariant(item, bodySlot, sourceIdentity, swapTarget)
-                : item.SupportsGender(sourceGender))
+                : CharacterRaceCatalog.StandardBodySupports(item, sourceRaceCode))
             .ToArray();
 
         var current = isTarget ? row.Targets[bodySlot] : row.Sources[bodySlot];
@@ -2815,9 +2815,22 @@ internal sealed class MainWindow : Window, IDisposable
             return;
         }
 
-        var gender = GetOutfitContextGender(row);
-        var available = _plugin.Bodies.ForSlot(row.Slot).Where(item => item.SupportsGender(gender)).ToArray();
+        var raceCode = GetOutfitContextRaceCode(row);
+        var available = _plugin.Bodies.ForSlot(row.Slot).Where(item => CharacterRaceCatalog.StandardBodySupports(item, raceCode)).ToArray();
         var current = isTarget ? row.Target : row.Source;
+        // A change of the selected model/support race invalidates stale choices.
+        if (raceCode is not null && current is not null && !CharacterRaceCatalog.StandardBodySupports(current, raceCode))
+        {
+            if (isTarget) row.Target = null;
+            else
+            {
+                row.Source = null;
+                row.SourceUserOverride = false;
+                row.SourceInferred = false;
+                row.SourceAutoPriority = 0;
+            }
+            current = null;
+        }
         var preview = current is null
             ? (!isTarget && row.Analysing ? "Checking..." : "Select body")
             : $"{current.BodyName} / {current.VariantName}";
@@ -2866,7 +2879,7 @@ internal sealed class MainWindow : Window, IDisposable
         });
 
         if (available.Length == 0)
-            RavaFitUiChrome.DrawMutedText($"No {row.Slot.ToLowerInvariant()} variants are loaded for this gender.");
+            RavaFitUiChrome.DrawMutedText("No body variants compatible with this model race. For another race, use Gender / Race Swap.");
     }
 
     private void BuildOutfitChoices()
@@ -3113,16 +3126,15 @@ internal sealed class MainWindow : Window, IDisposable
     private static string? GetModelGender(OutfitRowState row)
         => CharacterRaceCatalog.FromCode(row.Selection is null ? null : GetModelRaceCode(row.Selection.Model.GamePath))?.Gender;
 
-    private string? GetOutfitContextGender(OutfitRowState row)
+    private string? GetOutfitContextRaceCode(OutfitRowState row)
     {
-        var direct = GetModelGender(row);
-        if (!string.IsNullOrWhiteSpace(direct))
-            return direct;
+        if (row.Selection is not null)
+            return GetModelRaceCode(row.Selection.Model.GamePath);
 
         return _outfitRows.Values
             .Where(candidate => candidate.Enabled && candidate.Selection is not null)
-            .Select(GetModelGender)
-            .FirstOrDefault(gender => !string.IsNullOrWhiteSpace(gender));
+            .Select(candidate => GetModelRaceCode(candidate.Selection!.Model.GamePath))
+            .FirstOrDefault(code => !string.IsNullOrWhiteSpace(code));
     }
 
     private static bool IsValidSwapSourceVariant(BodyVariantInfo variant, string slot, CharacterRaceIdentity? source, CharacterRaceIdentity target)
@@ -3168,7 +3180,8 @@ internal sealed class MainWindow : Window, IDisposable
                 row.Analysing = false; row.Analysis = result; row.Status = string.Empty;
                 foreach (var match in result.SourceMatches.Values)
                 {
-                    if (row.Sources.ContainsKey(match.Slot) && !row.SourceUserOverrides.Contains(match.Slot))
+                    if (row.Sources.ContainsKey(match.Slot) && !row.SourceUserOverrides.Contains(match.Slot)
+                        && (swap || CharacterRaceCatalog.StandardBodySupports(match.Variant, GetModelRaceCode(choice.Model.GamePath))))
                         row.Sources[match.Slot] = match.Variant;
                 }
             });
@@ -3202,8 +3215,8 @@ internal sealed class MainWindow : Window, IDisposable
                 BodyVariantInfo? source = row.Sources[slot];
                 if (source is null && row.Analysis.SourceMatches.TryGetValue(slot, out var inferred)) source = inferred.Variant;
                 var target = row.Targets[slot];
-                if (!_convertUseVanilla && (source is null || !source.SupportsGender(sourceIdentity.Gender))) { reason = $"Accessory {row.Slot} needs a {slot} source body. Pick it under the accessory."; return false; }
-                if (target is null || !target.SupportsGender(sourceIdentity.Gender)) { reason = $"Accessory {row.Slot} needs a {slot} target body. Pick it under the accessory."; return false; }
+                if (!_convertUseVanilla && (source is null || !CharacterRaceCatalog.StandardBodySupports(source, raceCode))) { reason = $"Accessory {row.Slot} needs a {slot} source body compatible with {sourceIdentity.DisplayName}. Pick it under the accessory."; return false; }
+                if (target is null || !CharacterRaceCatalog.StandardBodySupports(target, raceCode)) { reason = $"Accessory {row.Slot} needs a {slot} target body compatible with {sourceIdentity.DisplayName}. For another race, use Gender / Race Swap."; return false; }
                 built.Add(new SlotConversionSelection(slot, _convertUseVanilla ? null : source, target, raceCode));
             }
         }
@@ -3231,8 +3244,8 @@ internal sealed class MainWindow : Window, IDisposable
         row.Selection = choice;
         row.Enabled = true;
         row.Source = null;
-        var gender = GetModelGender(row);
-        if (row.Target is not null && !row.Target.SupportsGender(gender))
+        var raceCode = GetModelRaceCode(choice.Model.GamePath);
+        if (row.Target is not null && !CharacterRaceCatalog.StandardBodySupports(row.Target, raceCode))
             row.Target = null;
         row.Analysis = null;
         row.Analysing = false;
@@ -3316,6 +3329,8 @@ internal sealed class MainWindow : Window, IDisposable
     {
         if (!_outfitRows.TryGetValue(match.Slot, out var contextRow) || contextRow.SourceUserOverride)
             return;
+        if (!CharacterRaceCatalog.StandardBodySupports(match.Variant, GetOutfitContextRaceCode(contextRow)))
+            return;
         if (contextRow.Source is not null && contextRow.SourceAutoPriority >= priority)
             return;
 
@@ -3343,9 +3358,9 @@ internal sealed class MainWindow : Window, IDisposable
 
         if (_convertUseVanilla)
         {
-            if (!row.Target.SupportsGender(identity.Gender))
+            if (!CharacterRaceCatalog.StandardBodySupports(row.Target, raceCode))
             {
-                reason = $"Select a {identity.Gender.ToLowerInvariant()} {row.Slot} Target body.";
+                reason = $"Select a {row.Slot} Target body compatible with {identity.DisplayName}. Use Gender / Race Swap for another race.";
                 return false;
             }
             if (row.Analysis is null)
@@ -3364,7 +3379,7 @@ internal sealed class MainWindow : Window, IDisposable
                 var context = _outfitRows[slot];
                 var target = context.Target;
                 if (target is null) target = string.Equals(slot, row.Slot, StringComparison.OrdinalIgnoreCase) ? row.Target : _plugin.Bodies.FindSibling(row.Target, slot);
-                if (target is null || !target.SupportsGender(identity.Gender))
+                if (target is null || !CharacterRaceCatalog.StandardBodySupports(target, raceCode))
                 {
                     reason = $"{row.Slot} also uses the {slot.ToLowerInvariant()} body shape while fitting. Choose the {slot.ToLowerInvariant()} target body below; the {slot.ToLowerInvariant()} outfit piece does not need to be converted.";
                     return false;
@@ -3396,12 +3411,12 @@ internal sealed class MainWindow : Window, IDisposable
             if (source is null) source = string.Equals(slot, row.Slot, StringComparison.OrdinalIgnoreCase) ? row.Source : _plugin.Bodies.FindSibling(row.Source, slot);
             if (outfitContext.Target is not null) target = outfitContext.Target;
             if (target is null) target = string.Equals(slot, row.Slot, StringComparison.OrdinalIgnoreCase) ? row.Target : _plugin.Bodies.FindSibling(row.Target, slot);
-            if (source is null || !source.SupportsGender(identity.Gender))
+            if (source is null || !CharacterRaceCatalog.StandardBodySupports(source, raceCode))
             {
                 reason = $"{row.Slot} also uses the {slot.ToLowerInvariant()} body shape while fitting. Choose the {slot.ToLowerInvariant()} source body below; the {slot.ToLowerInvariant()} outfit piece does not need to be converted.";
                 return false;
             }
-            if (target is null || !target.SupportsGender(identity.Gender))
+            if (target is null || !CharacterRaceCatalog.StandardBodySupports(target, raceCode))
             {
                 reason = $"{row.Slot} also uses the {slot.ToLowerInvariant()} body shape while fitting. Choose the {slot.ToLowerInvariant()} target body below; the {slot.ToLowerInvariant()} outfit piece does not need to be converted.";
                 return false;
