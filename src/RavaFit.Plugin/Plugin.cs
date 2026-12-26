@@ -70,6 +70,8 @@ public sealed class Plugin : IDalamudPlugin
         Penumbra = new PenumbraService(PluginInterface, Framework, Log);
         Bodies = new BodyLibraryService(Configuration.BodyLibraryDirectory, userBodies, Solver, Log, Configuration.DisabledBodyKeys);
         Skeletons = new SkeletonLibrary(Path.Combine(userBodies, "Skeletons"));
+        Skeletons.SetBuiltInDirectory(Assets.InstalledSkeletonDirectory);
+        Assets.SkeletonCatalogueReady += OnSkeletonCatalogueReady;
         ModelBridge = new ModelBridgeService(Framework, DataManager, Penumbra, Skeletons, Log);
         Conversion = new ConversionService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Log);
         Customise = new CustomiseModService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Conversion, Log);
@@ -100,6 +102,12 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.SavePluginConfig(Configuration);
     }
 
+    private void OnSkeletonCatalogueReady(string directory)
+    {
+        Skeletons.SetBuiltInDirectory(directory);
+        Log.Information("RavaFit activated {Count} built-in reference skeleton variants.", Skeletons.BuiltInCount);
+    }
+
     private void OnAssetActivationReady(RavaFitAssetActivation activation)
     {
         _ = Framework.RunOnFrameworkThread(() =>
@@ -127,6 +135,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleMainUi;
         CommandManager.RemoveHandler(CommandName);
         Assets.ActivationReady -= OnAssetActivationReady;
+        Assets.SkeletonCatalogueReady -= OnSkeletonCatalogueReady;
         Solver.Dispose();
         Assets.Dispose();
         WindowSystem.RemoveAllWindows();

@@ -130,5 +130,78 @@ public sealed class SkeletonLibraryTests : IDisposable
         Assert.Equal(a.Id, reopened.ResolveBodyRig([(chest,"0201"),(legs,"0201")]));
         Assert.Throws<InvalidOperationException>(() => library.RememberBodyRig([(legs,"1801")],a.Id));
     }
+    [Fact]
+    public void BuiltInCatalogueCoexistsWithImportedRigAndPreservesBindings()
+    {
+        var imported = Archive();
+        var library = new SkeletonLibrary(Path.Combine(_root,"library"));
+        var variants = library.Import(imported);
+        var rig = variants.First(v => v.RaceHashes.ContainsKey("0201"));
+        var body = new BodyVariantInfo("Catalogue","body","Body","Chest","m","M","test",null,["0201"]);
+        library.RememberBodyRig([(body,"0201")],rig.Id);
+        var catalogue = Path.Combine(_root,"catalogue.zip");
+        using (var zip = ZipFile.Open(catalogue, ZipArchiveMode.Create))
+        {
+            using (var manifest = zip.CreateEntry("catalogue.json").Open())
+                JsonSerializer.Serialize(manifest, new { Schema=1, Variants=variants });
+            foreach (var hash in variants.SelectMany(v => v.RaceHashes.Values).Distinct())
+                zip.CreateEntryFromFile(Path.Combine(_root,"library",hash+".sklb"),hash+".sklb");
+        }
+        var stage = Path.Combine(_root,"built-in");
+        SkeletonCatalogue.Extract(catalogue,stage);
+        library.SetBuiltInDirectory(stage);
+        Assert.Equal(3, library.BuiltInCount);
+        Assert.Equal(3, library.Variants.Count);
+        Assert.True(library.IsBuiltIn(rig.Id));
+        Assert.StartsWith(stage,library.ResolveBasePath(rig.Id,"0201",SkeletonLibrary.GamePath("0201")));
+        Assert.Equal(rig.Id,library.ResolveBodyRig([(body,"0201")]));
+        library.SetBuiltInDirectory(null);
+        Assert.Equal(0,library.BuiltInCount);
+        Assert.Equal(3,library.Variants.Count);
+        Assert.Equal(rig.Id,library.ResolveBodyRig([(body,"0201")]));
+    }
+    [Fact]
+    public void BuiltInCatalogueRefusesUnreferencedAndCorruptPayloads()
+    {
+        var library=new SkeletonLibrary(Path.Combine(_root,"library"));
+        var variant=library.Import(Archive()).First(v=>v.RaceHashes.Count==1);
+        var hash=variant.RaceHashes.Values.Single();
+        var path=Path.Combine(_root,"bad.zip");
+        using(var zip=ZipFile.Open(path,ZipArchiveMode.Create))
+        {
+            using(var manifest=zip.CreateEntry("catalogue.json").Open())
+                JsonSerializer.Serialize(manifest,new { Schema=1, Variants=new[]{variant} });
+            using(var payload=zip.CreateEntry(hash+".sklb").Open()) payload.Write(Sklb(9));
+        }
+        var stage=Path.Combine(_root,"stage");
+        Assert.Throws<InvalidDataException>(()=>SkeletonCatalogue.Extract(path,stage));
+        Assert.False(File.Exists(Path.Combine(stage,"catalogue.json")));
+        Assert.Equal(0,library.BuiltInCount);
+    }
+    [Fact]
+    public void PublishedCatalogueMatchesManifestAndLoadsWithoutUserImports()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "distribution", "skeletons.json")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+        using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir!.FullName,"distribution","skeletons.json")));
+        var asset = document.RootElement.GetProperty("skeletons");
+        var archive = Path.Combine(dir.FullName,"distribution","assets",Path.GetFileName(new Uri(asset.GetProperty("url").GetString()!).AbsolutePath));
+        Assert.Equal(asset.GetProperty("size").GetInt64(),new FileInfo(archive).Length);
+        using(var input=File.OpenRead(archive))
+            Assert.Equal(asset.GetProperty("sha256").GetString(),Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input)).ToLowerInvariant());
+        var stage=Path.Combine(_root,"published");
+        SkeletonCatalogue.Extract(archive,stage);
+        var library=new SkeletonLibrary(Path.Combine(_root,"empty-user-library"));
+        library.SetBuiltInDirectory(stage);
+        Assert.Equal(11,library.BuiltInCount);
+        Assert.Equal(138,library.Variants.Sum(v=>v.RaceHashes.Count));
+        Assert.Equal(3,library.Variants.Select(v=>v.Package).Distinct().Count());
+        foreach(var v in library.Variants)
+            foreach(var race in v.RaceHashes.Keys)
+                Assert.StartsWith(stage,library.ResolveBasePath(v.Id,race,SkeletonLibrary.GamePath(race)));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(_root,"empty-user-library"),"*.sklb"));
+    }
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, recursive:true); }
 }

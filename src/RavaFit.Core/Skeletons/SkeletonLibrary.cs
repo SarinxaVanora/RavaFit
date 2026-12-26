@@ -25,6 +25,8 @@ public sealed class SkeletonLibrary
     private readonly string _root;
     private readonly object _gate = new();
     private SkeletonVariant[] _variants = [];
+    private SkeletonVariant[] _builtInVariants = [];
+    private Dictionary<string,string> _builtInBlobs = new(StringComparer.Ordinal);
     private Dictionary<string,string> _bodyBindings = new(StringComparer.Ordinal);
     private static readonly Regex BasePath = new(
         @"^chara/human/c(?<race>\d{4})/skeleton/base/b0001/skl_c\k<race>b0001\.sklb$",
@@ -45,6 +47,22 @@ public sealed class SkeletonLibrary
     }
 
     public IReadOnlyList<SkeletonVariant> Variants => Volatile.Read(ref _variants);
+    public int BuiltInCount => Volatile.Read(ref _builtInVariants).Length;
+    public bool IsBuiltIn(string id) => Volatile.Read(ref _builtInVariants).Any(v => v.Id == id);
+
+    public void SetBuiltInDirectory(string? directory)
+    {
+        var variants = directory is null ? [] : SkeletonCatalogue.ValidateDirectory(directory).ToArray();
+        var paths = directory is null ? new Dictionary<string,string>(StringComparer.Ordinal)
+            : variants.SelectMany(v => v.RaceHashes.Values).Distinct(StringComparer.Ordinal)
+                .ToDictionary(h => h, h => Path.Combine(directory, h + ".sklb"), StringComparer.Ordinal);
+        lock (_gate)
+        {
+            Volatile.Write(ref _builtInBlobs, paths);
+            Volatile.Write(ref _builtInVariants, variants);
+            Refresh();
+        }
+    }
 
     private static string BodyKey(BodyVariantInfo body, string race)
         => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[] {
@@ -111,7 +129,7 @@ public sealed class SkeletonLibrary
             ?? throw new InvalidOperationException("The selected reference skeleton is no longer in your library.");
         if (!variant.RaceHashes.TryGetValue(race, out var hash))
             throw new InvalidOperationException($"{variant.Name} does not include c{race}. Select an exact-race reference skeleton.");
-        var file = BlobPath(hash);
+        var file = Volatile.Read(ref _builtInBlobs).GetValueOrDefault(hash) ?? BlobPath(hash);
         if (!File.Exists(file)) throw new FileNotFoundException($"Missing local reference skeleton {variant.Name} c{race}. Re-import the archive.", file);
         using var input = File.OpenRead(file);
         if (!string.Equals(Convert.ToHexString(SHA256.HashData(input)), hash, StringComparison.Ordinal))
@@ -372,7 +390,7 @@ public sealed class SkeletonLibrary
 
     private void Refresh()
     {
-        var variants = new List<SkeletonVariant>();
+        var variants = new List<SkeletonVariant>(_builtInVariants);
         foreach (var manifest in Directory.EnumerateFiles(_root, "*.json").Where(m => Path.GetFileNameWithoutExtension(m).Length == 64))
         {
             try
