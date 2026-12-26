@@ -463,6 +463,21 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
                                         revised_native["meshes"][name]["inward_vertices"]=int(np.count_nonzero(closest_surface(coords[ids],posed_native_triangles)[2]<-1e-5))
                                     foot_evidence["native_clearance"]=revised_native
                                 print(f"[LoBoFit] Source-relative posed clearance refined {len(adjusted)} garment mesh(es).",file=sys.stderr,flush=True)
+                    # Source skin may use an independently moving, coincident
+                    # leaf while the destination skin uses its parent. Match
+                    # the body controls after local refinements so the final
+                    # native weights follow the selected anatomical rig.
+                    from .body_alias import transfer as transfer_body_aliases
+                    alias_weights,alias_report=transfer_body_aliases(original,positions,skinning,motion_target,motion_src,motion_tgt,external,cache.get("_ravafit_target_body_weighted_joints"))
+                    if alias_weights:
+                        for name,weights in alias_weights.items():
+                            skinning[name]["weights"]=weights
+                            skinning[name]["stage"].update(exact_source_weight_preserve=False,body_control_alias=alias_report[name])
+                            corrected[name]={"weights":weights}
+                        changed_names.update(alias_weights)
+                        motion_report["body_control_aliases"]=alias_report
+                        motion_report["adjusted_meshes"]=sorted(corrected)
+                        print(f"[LoBoFit] Matched source-only body controls to target skin in {len(alias_weights)} garment mesh(es).",file=sys.stderr,flush=True)
                     if changed_names:
                         corrected_path=d/"motion-checked.glb"
                         changed={n:positions[n] for n in changed_names}
