@@ -4,6 +4,7 @@ using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RavaFit.Services;
+using RavaFit.Core.Skeletons;
 using RavaFit.Services.Animation;
 using RavaFit.Windows;
 
@@ -36,6 +37,7 @@ public sealed class Plugin : IDalamudPlugin
     internal ModelPreviewTextureService PreviewTextures { get; }
     internal CharacterRaceService CharacterRace { get; }
     internal AnimationSkeletonService AnimationSkeletons { get; }
+    internal SkeletonLibrary Skeletons { get; }
     internal AnimationPortService AnimationPort { get; }
 
     private MainWindow MainWindow { get; }
@@ -66,15 +68,16 @@ public sealed class Plugin : IDalamudPlugin
 
         Solver = new SolverHostService(Configuration, Log);
         Penumbra = new PenumbraService(PluginInterface, Framework, Log);
-        Bodies = new BodyLibraryService(Configuration.BodyLibraryDirectory, userBodies, Solver, Log);
-        ModelBridge = new ModelBridgeService(Framework, DataManager, Penumbra, Log);
+        Bodies = new BodyLibraryService(Configuration.BodyLibraryDirectory, userBodies, Solver, Log, Configuration.DisabledBodyKeys);
+        Skeletons = new SkeletonLibrary(Path.Combine(userBodies, "Skeletons"));
+        ModelBridge = new ModelBridgeService(Framework, DataManager, Penumbra, Skeletons, Log);
         Conversion = new ConversionService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Log);
         Customise = new CustomiseModService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Conversion, Log);
         Cleanup = new ModCleanupService(Penumbra, Log);
         VanillaAssets = new VanillaAssetService(DataManager, Penumbra);
         PreviewTextures = new ModelPreviewTextureService(DataManager, TextureProvider, Penumbra, Log);
         CharacterRace = new CharacterRaceService(ObjectTable);
-        AnimationSkeletons = new AnimationSkeletonService(Framework, DataManager, ObjectTable, CharacterRace, Log);
+        AnimationSkeletons = new AnimationSkeletonService(Framework, DataManager, ObjectTable, CharacterRace, Skeletons, Log);
         var animationRetargeter = new AnimationPapRetargeter(Framework, Log, SigScanner);
         AnimationPort = new AnimationPortService(Penumbra, AnimationSkeletons, animationRetargeter, Log);
 

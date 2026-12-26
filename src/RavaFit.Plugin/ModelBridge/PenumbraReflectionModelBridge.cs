@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using Dalamud.Plugin.Services;
 using RavaFit.Services;
+using RavaFit.Core.Skeletons;
 
 namespace RavaFit.ModelBridge;
 
@@ -13,16 +14,18 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
     private readonly IDataManager _dataManager;
     private readonly PenumbraService _penumbra;
     private readonly IPluginLog _log;
+    private readonly SkeletonLibrary _rigs;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private BridgeBindings? _bindings;
     private ModelBridgeStatus _status = new(false, false, "Penumbra Model I/O", "Not probed.");
 
-    public PenumbraReflectionModelBridge(IFramework framework, IDataManager dataManager, PenumbraService penumbra, IPluginLog log)
+    public PenumbraReflectionModelBridge(IFramework framework, IDataManager dataManager, PenumbraService penumbra, SkeletonLibrary rigs, IPluginLog log)
     {
         _framework = framework;
         _dataManager = dataManager;
         _penumbra = penumbra;
+        _rigs = rigs;
         _log = log;
     }
 
@@ -62,6 +65,12 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
 
             var skeletonPaths = ResolveSkeletonPaths(request);
             var gltfSkeleton = await BuildGltfSkeletonAsync(bindings, skeletonPaths, cancellationToken).ConfigureAwait(false);
+            var boneNames = bindings.SkeletonNamesMember.GetValue(gltfSkeleton) as IDictionary
+                ?? throw new InvalidDataException("Penumbra glTF armature does not expose its bone-name map.");
+            var missing = bindings.GetLod0ReferencedBoneNames(mdl).Where(name => !boneNames.Contains(name)).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+            if (missing.Length > 0)
+                throw new InvalidDataException($"Selected reference rig for {request.GamePath} is missing {missing.Length} referenced bone(s): {string.Join(", ", missing.Take(12))}. Select the exact source or target rig.");
+
 
             var notifier = bindings.CreateNotifier();
             var config = Activator.CreateInstance(bindings.ExportConfigType)
@@ -221,7 +230,7 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
         var raceCode = match.Groups["Race"].Value;
         var paths = new List<string>
         {
-            $"chara/human/c{raceCode}/skeleton/base/b0001/skl_c{raceCode}b0001.sklb",
+            _rigs.ResolveBasePath(request.SkeletonChoiceId, raceCode, SkeletonLibrary.GamePath(raceCode)),
         };
 
         // Mirror Penumbra's Body EST rule using the selected V4 option rather than guessing.
@@ -253,7 +262,17 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
             }
         }
 
-        return paths;
+        // Resolve once at selection time so the same armature is used for
+        // the source/rest, target proxy and body support exports.
+        return paths.Select(PinSkeletonPath).ToArray();
+    }
+
+    private string PinSkeletonPath(string path)
+    {
+        if (Path.IsPathRooted(path) || path.StartsWith(SkeletonLibrary.VanillaPathPrefix, StringComparison.Ordinal))
+            return path;
+        var resolved = _penumbra.ResolvePlayerPath(path);
+        return Path.IsPathRooted(resolved) ? resolved : SkeletonLibrary.VanillaPathPrefix + resolved;
     }
 
     private static (string Gender, string Race)? RaceIdentityFromCode(string code)
@@ -273,7 +292,9 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
 
     private byte[] ReadResolvedGameFile(string gamePath)
     {
-        var resolved = _penumbra.ResolvePlayerPath(gamePath);
+        if (Path.IsPathRooted(gamePath)) return File.ReadAllBytes(gamePath);
+        var resolved = gamePath.StartsWith(SkeletonLibrary.VanillaPathPrefix, StringComparison.Ordinal)
+            ? gamePath[SkeletonLibrary.VanillaPathPrefix.Length..] : _penumbra.ResolvePlayerPath(gamePath);
         if (Path.IsPathRooted(resolved) && File.Exists(resolved))
             return File.ReadAllBytes(resolved);
 

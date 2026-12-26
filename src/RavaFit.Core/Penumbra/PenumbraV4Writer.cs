@@ -4,7 +4,7 @@ using RavaFit.Core.Models;
 
 namespace RavaFit.Core.Penumbra;
 
-public sealed class PenumbraV4Writer
+public sealed partial class PenumbraV4Writer
 {
     private static readonly JsonSerializerOptions WriteOptions = new()
     {

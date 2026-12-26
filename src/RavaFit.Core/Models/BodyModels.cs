@@ -59,6 +59,28 @@ public sealed record BodyVariantInfo(
     string? SupportSurface = null,
     IReadOnlyCollection<string>? PiercingRaceCodes = null)
 {
+    /// <summary>Catalogue display labels only: retain the original authored names for matching and output.
+    /// A redundant family suffix may be removed, but authored sizes, abbreviations and custom names are preserved.</summary>
+    public string DisplayBodyName => WithoutFamilySuffix(BodyName, Collection);
+    public string DisplayVariantName => WithoutFamilySuffix(VariantName, Collection);
+
+    private static string WithoutFamilySuffix(string name, string family)
+    {
+        if (string.IsNullOrWhiteSpace(family) || string.Equals(family, "Custom", StringComparison.OrdinalIgnoreCase))
+            return name;
+        var trimmed = name.TrimEnd();
+        if (!trimmed.EndsWith(')')) return name;
+        var start = trimmed.LastIndexOf('(');
+        if (start <= 0) return name;
+        // Only remove a trailing parenthesized family label, not body-specific
+        // text such as "The Body SE (TBSE)" or "SFW - Briefs (bulge only)".
+        static string Canonical(string value) => string.Concat(value.Where(char.IsLetterOrDigit)).ToLowerInvariant();
+        if (!string.Equals(Canonical(trimmed[(start + 1)..^1]), Canonical(family), StringComparison.Ordinal))
+            return name;
+        var label = trimmed[..start].TrimEnd();
+        return string.IsNullOrWhiteSpace(label) ? name : label;
+    }
+
     public bool SupportsGender(string? gender)
     {
         if (string.IsNullOrWhiteSpace(gender)) return true;

@@ -11,7 +11,8 @@ internal sealed record ModelExportRequest(
     string PhysicalMdlPath,
     string OutputGlbPath,
     IReadOnlyList<EstSkeletonOverride>? EstOverrides = null,
-    IReadOnlyList<string>? SkeletonPathsOverride = null);
+    IReadOnlyList<string>? SkeletonPathsOverride = null,
+    string? SkeletonChoiceId = null);
 internal sealed record ModelImportRequest(string GamePath, string OriginalPhysicalMdlPath, string InputGlbPath);
 
 internal interface IModelBridge : IDisposable

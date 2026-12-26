@@ -5,6 +5,13 @@ from .reference.bone_projection import BoneStructure, BonesID_dict, KeyBonesName
 from .reference.object_Handle import BodyMesh
 
 
+class RestLandmarks(dict):
+    """Rest points plus the selected rig's explicit native joint hierarchy."""
+    def __init__(self, points, parents):
+        super().__init__(points)
+        self.parents = parents
+
+
 def landmarks(glb):
     skins = glb.js.get('skins', [])
     if not skins or 'inverseBindMatrices' not in skins[0]:
@@ -20,7 +27,29 @@ def landmarks(glb):
                 or not np.allclose(glb.accessor(other['inverseBindMatrices']), inv, atol=1e-6)):
             raise ValueError("Conflicting rest skins")
     points = np.linalg.inv(inv.astype(float).reshape(-1, 4, 4).transpose(0, 2, 1))[:, :3, 3]
-    return dict(zip(names, points))
+    # Only use verified ancestry from the exported SKLB. Non-joint scene
+    # nodes may occur between joints; walk them, never guess from a label.
+    nodes = glb.js['nodes']
+    parent_nodes = {}
+    for parent, node in enumerate(nodes):
+        for child in node.get('children', []):
+            if not isinstance(child, int) or not 0 <= child < len(nodes) or child in parent_nodes:
+                raise ValueError("Ambiguous skeleton hierarchy")
+            parent_nodes[child] = parent
+    joint_names = dict(zip(skin['joints'], names))
+    parents = {}
+    for joint, name in joint_names.items():
+        seen = {joint}
+        ancestor = parent_nodes.get(joint)
+        while ancestor is not None:
+            if ancestor in seen:
+                raise ValueError("Cyclic skeleton hierarchy")
+            seen.add(ancestor)
+            if ancestor in joint_names:
+                parents[name] = joint_names[ancestor]
+                break
+            ancestor = parent_nodes.get(ancestor)
+    return RestLandmarks(zip(names, points), parents)
 
 
 def skeleton(p):
@@ -95,14 +124,31 @@ def semantic(name):
     return side + part
 
 
-def reduce_weights(weights, names):
+def semantic_from_rig(name, parents=None):
+    # Existing known controls keep their certified guide assignment. New
+    # controls may inherit the nearest known ancestor ONLY when that exact
+    # bone and chain exist in the selected rig. Native weights stay intact.
+    visited = set()
+    current = name
+    while current not in visited:
+        visited.add(current)
+        try:
+            return semantic(current)
+        except ValueError:
+            if not parents or current not in parents:
+                break
+            current = parents[current]
+    raise ValueError(f"Unmapped body bone {name}: no verified anatomical ancestor")
+
+
+def reduce_weights(weights, names, parents=None):
     if (weights.ndim != 2 or weights.shape[1] != len(names) or not np.isfinite(weights).all()
             or (weights < 0).any() or (weights.sum(axis=1) <= 0).any()):
         raise ValueError("Invalid body weights")
     out = np.zeros((len(weights), len(KeyBonesNames)), np.float32)
     for j, name in enumerate(names):
         if weights[:, j].any():
-            out[:, BonesID_dict[semantic(name)]] += weights[:, j]
+            out[:, BonesID_dict[semantic_from_rig(name, parents)]] += weights[:, j]
     return out / out.sum(axis=1, keepdims=True)
 
 
@@ -124,7 +170,7 @@ def avatar(points, surfaces, *, collision_query="reference"):
             raise ValueError("Invalid catalogue surface")
         verts.append(v)
         faces.append(f + start)
-        weights.append(reduce_weights(ref['W'], ref['joint_names']))
+        weights.append(reduce_weights(ref['W'], ref['joint_names'], getattr(points, 'parents', None)))
         start += len(v)
     body.vertices = np.vstack(verts).astype(np.float32)
     body.faces = np.vstack(faces).astype(np.int32)

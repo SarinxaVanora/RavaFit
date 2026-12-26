@@ -338,7 +338,7 @@ internal sealed class AnimationPapRetargeter
             + "|"
             + targetSkeleton.NormalizedSkeletonName
             + "|"
-            + targetSkeleton.BoneCount;
+            + targetSkeleton.Fingerprint;
     }
 
     private unsafe AnalysisOutcome AnalyzeAnimationBindings(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, string sourcePath)
@@ -443,6 +443,11 @@ internal sealed class AnimationPapRetargeter
                         $"Animation bone '{boneName}' had no complete source/target reference pose, so a proportion-safe retarget could not be proven.", Array.Empty<BindingPatchPlan>());
                 }
 
+                if (sourceSkeleton.ParentIndices.Count == sourceSkeleton.BoneCount
+                    && targetSkeleton.ParentIndices.Count == targetSkeleton.BoneCount
+                    && !string.Equals(sourceSkeleton.ParentBoneName(sourceBoneIndex), targetSkeleton.ParentBoneName(targetBoneIndex), StringComparison.OrdinalIgnoreCase))
+                    return new AnalysisOutcome(false, true, 0, 0, bindingCount, $"Animation bone '{boneName}' has a different parent in the selected rigs. A parent-space retarget is required; no unsafe output was written.", Array.Empty<BindingPatchPlan>());
+
                 var scale = targetSkeleton.ReferencePoseByIndex[targetBoneIndex].Scale;
                 if (!float.IsFinite(scale.X) || !float.IsFinite(scale.Y) || !float.IsFinite(scale.Z))
                     return new AnalysisOutcome(false, true, 0, 0, bindingCount, $"Target bone '{boneName}' has a non-finite bind scale.", Array.Empty<BindingPatchPlan>());
@@ -505,7 +510,7 @@ internal sealed class AnimationPapRetargeter
             lookup.TryAdd(bone, i);
         }
         var pose = AsSpan(skeleton->ReferencePose).ToArray();
-        return new AnimationTargetSkeletonSnapshot("embedded/" + name, name, boneNames, lookup, pose);
+        return new AnimationTargetSkeletonSnapshot("embedded/" + name, name, boneNames, lookup, pose, AnimationSkeletonService.CaptureParents(skeleton));
     }
 
     private unsafe bool ApplyBindingPatchesInMemory(hkaAnimationContainer* animationContainer, IReadOnlyList<BindingPatchPlan> bindingPatches, List<nint> allocatedBuffers, out string failure)
