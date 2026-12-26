@@ -55,6 +55,16 @@ def skeleton(p):
 
 
 def semantic(name):
+    # These aliases reduce body support to the 24 research frames only.
+    # They do not rewrite the original native animation/physics weights.
+    # YAB abdomen and glute controls descend from j_kosi; IVCS pelvic
+    # controls share that same anatomical frame (including their chains).
+    pelvic = {'ya_fukubu_phys', 'iv_koumon', 'iv_kuritto', 'iv_omanko',
+              'iv_ochinko_a', 'iv_ochinko_b', 'iv_ochinko_c', 'iv_ochinko_d',
+              'iv_ochinko_e', 'iv_ochinko_f', 'iv_funyachin_phy_a',
+              'iv_funyachin_phy_b', 'iv_funyachin_phy_c', 'iv_funyachin_phy_d'}
+    if name in pelvic:
+        return 'Hips'
     trunk = {'n_root': 'Hips', 'n_hara': 'Hips', 'j_kosi': 'Hips', 'j_sebo_a': 'Spine',
              'iv_fukubu_phys': 'Spine', 'j_sebo_b': 'Spine1', 'j_sebo_c': 'Spine2',
              'j_kubi': 'Neck', 'j_kao': 'Head'}
@@ -64,16 +74,16 @@ def semantic(name):
     if suffix not in ('l', 'r'):
         raise ValueError(f"Unmapped body bone {name}")
     side = 'Left' if suffix == 'l' else 'Right'
-    if base in ('j_mune', 'iv_kyokin_phys'):
+    if base in ('j_mune', 'iv_kyokin_phys', 'iv_c_mune', 'j_ex_top_a'):
         return 'Spine2'
-    if base in ('iv_shiri', 'iv_kougan'):
+    if base in ('iv_shiri', 'iv_kougan', 'ya_shiri_phys', 'iv_koumon', 'iv_inshin', 'iv_kintama_phys'):
         return 'Hips'
     if base == 'n_ear_b':
         return 'Head'
     part = {'j_sako': 'Shoulder', 'j_ude_a': 'Arm', 'n_hkata': 'Arm',
             'iv_nitoukin': 'Arm', 'j_ude_b': 'ForeArm', 'n_hhiji': 'ForeArm',
             'j_te': 'Hand', 'n_hte': 'Hand', 'j_asi_a': 'UpLeg', 'j_asi_b': 'UpLeg',
-            'iv_daitai_phys': 'UpLeg', 'j_asi_c': 'Leg', 'j_asi_d': 'Foot',
+            'iv_daitai_phys': 'UpLeg', 'ya_daitai_phys': 'UpLeg', 'j_asi_c': 'Leg', 'j_asi_d': 'Foot',
             'j_asi_e': 'Foot'}.get(base)
     if base.startswith('iv_asi_'):
         part = 'Foot'
