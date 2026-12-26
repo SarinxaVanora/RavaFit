@@ -478,6 +478,47 @@ def _convert(spec, export, *, adaptive_optimizer, retry_reason=None, fast_optimi
                         motion_report["body_control_aliases"]=alias_report
                         motion_report["adjusted_meshes"]=sorted(corrected)
                         print(f"[LoBoFit] Matched source-only body controls to target skin in {len(alias_weights)} garment mesh(es).",file=sys.stderr,flush=True)
+                    # Large compound upper-body rotations reveal differences
+                    # between the authored and selected anatomical weight fields.
+                    from .articulated_attachment import refine as refine_articulated
+                    articulated,articulated_report=refine_articulated(original,positions,skinning,motion_target,motion_src,motion_tgt,capacity,external)
+                    if articulated:
+                        adjusted={n:val["positions"] for n,val in articulated.items()
+                                  if not np.array_equal(val["positions"],positions[n].astype(np.float32))}
+                        geometry_safe=all(_check(positions[n],v,original.data(n)["F"],body)for n,v in adjusted.items())
+                        if foot_pose is not None:
+                            geometry_safe=geometry_safe and all(_check(positions[n],v,original.data(n)["F"],posed_native_triangles)for n,v in adjusted.items())
+                        if geometry_safe:
+                            positions.update(adjusted)
+                            for name,val in articulated.items():
+                                skinning[name]["weights"]=val["weights"]
+                                skinning[name]["stage"].update(exact_source_weight_preserve=False,articulated_attachment=articulated_report[name])
+                                corrected[name]=val
+                            changed_names.update(articulated)
+                            motion_report["articulated_attachment"]=articulated_report
+                            motion_report["adjusted_meshes"]=sorted(corrected)
+                            if adjusted:
+                                revised=inspect_final_geometry(original,positions,body)
+                                for name,coords in positions.items():
+                                    ids=np.unique(original.data(name)["F"])
+                                    _,_,signed,target_gap,_=closest_surface(coords[ids],body)
+                                    source_gap=closest_surface(original.data(name)["V"][ids],src_body.vertices[src_body.faces])[3]
+                                    contact=source_gap<.02;row=revised["meshes"][name]
+                                    row["source_contact_vertices"]=int(np.count_nonzero(contact))
+                                    row["inward_vertices"]=int(np.count_nonzero(signed < -1e-5))
+                                    if np.any(contact):
+                                        error=np.abs(target_gap[contact]-source_gap[contact])*1000
+                                        row["source_contact_gap_error_mm"]={"median":float(np.median(error)),
+                                            "p95":float(np.percentile(error,95)),"max":float(np.max(error))}
+                                    audit_fit_clearance(name,row,retry_reference=False)
+                                review=revised
+                                if foot_pose is not None:
+                                    revised_native=inspect_final_geometry(original,positions,posed_native_triangles)
+                                    for name,coords in positions.items():
+                                        ids=np.unique(original.data(name)["F"])
+                                        revised_native["meshes"][name]["inward_vertices"]=int(np.count_nonzero(closest_surface(coords[ids],posed_native_triangles)[2]<-1e-5))
+                                    foot_evidence["native_clearance"]=revised_native
+                            print(f"[LoBoFit] Articulated anatomical attachment refined {len(articulated)} garment mesh(es).",file=sys.stderr,flush=True)
                     if changed_names:
                         corrected_path=d/"motion-checked.glb"
                         changed={n:positions[n] for n in changed_names}
