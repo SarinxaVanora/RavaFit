@@ -61,7 +61,7 @@ public sealed class PapTargetHeader
     }
 
     /// <summary>
-    /// Keep source HKX indices and source TMB sequence. Stamp target actor and the exact lookup
+    /// Keep source HKX indices and authored TMB sequence. Stamp target actor and the exact lookup
     /// names/types/face flags from the destination game's PAP. A multi-entry replacement must
     /// be demonstrably one-to-one in its existing sequence; never guess which motion replaces which.
     /// </summary>
@@ -73,6 +73,27 @@ public sealed class PapTargetHeader
             throw new InvalidDataException($"Source PAP has {AnimationCount} entries but the exact target PAP has {destination.AnimationCount}. Matching animation entries are required.");
         if (AnimationCount > 1 && !Names.SequenceEqual(destination.Names, StringComparer.Ordinal))
             throw new InvalidDataException("Multi-entry source and target PAPs have different lookup names/order. RavaFit will not guess which animation each target entry should replace.");
+    }
+
+    /// <summary>Apply the target lookup and rebase the embedded timeline's
+    /// matching local animation-name references as one operation. Rewriting
+    /// just the info table makes the original C009 command unplayable.</summary>
+    public byte[] ApplySelectedTargetAndTimeline(ReadOnlySpan<byte> pap, PapTargetHeader destination, string selectedRace)
+    {
+        ValidateSelectedTarget(destination, selectedRace);
+        if (pap.Length < MinimumHeader)
+            throw new InvalidDataException("Source PAP buffer is truncated.");
+        var hkxOffset = BinaryPrimitives.ReadInt32LittleEndian(pap[18..]);
+        var footerOffset = BinaryPrimitives.ReadInt32LittleEndian(pap[22..]);
+        if (hkxOffset != _header.Length || footerOffset <= hkxOffset || footerOffset > pap.Length)
+            throw new InvalidDataException("Rebuilt PAP has invalid Havok/timeline offsets.");
+
+        var footer = PapTimelineBinding.RewriteFooter(pap[footerOffset..], Names, destination.Names);
+        var result = new byte[checked(footerOffset + footer.Length)];
+        pap[..footerOffset].CopyTo(result);
+        footer.CopyTo(result.AsSpan(footerOffset));
+        ApplySelectedTarget(result.AsSpan(0, hkxOffset), destination, selectedRace);
+        return result;
     }
 
     public void ApplySelectedTarget(Span<byte> sourceHeader, PapTargetHeader destination, string selectedRace)

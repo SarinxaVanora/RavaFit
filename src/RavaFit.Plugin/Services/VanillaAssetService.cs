@@ -223,9 +223,12 @@ internal sealed class VanillaAssetService
 
             // Read the installed game's whole Emote and ActionTimeline sheets using the
             // typed Lumina links. Do not limit the catalogue to a shipped PAP manifest.
+            PapLoadTable? loadTable = null;
+            try { if (_dataManager.GetFile(PapLoadTable.GamePath) is { } table) loadTable = PapLoadTable.Read(table.Data); }
+            catch (Exception ex) when (ex is InvalidDataException or IOException) { }
             var resolver = new PlayerEmoteCatalogue(_dataManager.FileExists,
                 path => _dataManager.GetFile(path)?.Data,
-                _dataManager.GetExcelSheet<ActionTimeline>().Select(timeline => timeline.Key.ExtractText()));
+                _dataManager.GetExcelSheet<ActionTimeline>().Select(timeline => timeline.Key.ExtractText()), loadTable);
             var emotes = new List<PlayerEmoteDefinition>();
             foreach (var emote in _dataManager.GetExcelSheet<Emote>())
             {
@@ -245,6 +248,8 @@ internal sealed class VanillaAssetService
                 // Some named rows are different playback contexts of the same command
                 // (e.g. targeted and untargeted). Make the visible names distinguishable.
                 var definition = emote;
+                if (!string.IsNullOrWhiteSpace(emote.Command))
+                    definition = emote with { Name = $"{emote.Name} ({emote.Command})" };
                 if (emotes.Count(other => string.Equals(other.Name, emote.Name, StringComparison.CurrentCultureIgnoreCase)) > 1)
                 {
                     var context = !string.IsNullOrWhiteSpace(emote.Command) ? emote.Command

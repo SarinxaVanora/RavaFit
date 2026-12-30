@@ -80,8 +80,8 @@ internal sealed class AnimationPapRetargeter
             if (frameworkResult.RewrittenHkx is null || frameworkResult.RewrittenHkx.Length == 0)
                 return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, frameworkResult.BindingCount, "Animation conversion produced no Havok payload.");
 
-            var rewrittenPap = BuildPapFromRewrittenHkx(prepared.PapContainer, frameworkResult.RewrittenHkx);
-            sourceHeader.ApplySelectedTarget(rewrittenPap.AsSpan(0, prepared.PapContainer.HavokOffset), targetHeader, targetRaceCode);
+            var rewrittenPap = sourceHeader.ApplySelectedTargetAndTimeline(
+                BuildPapFromRewrittenHkx(prepared.PapContainer, frameworkResult.RewrittenHkx), targetHeader, targetRaceCode);
             var emittedHeader = PapTargetHeader.Read(rewrittenPap);
             if (emittedHeader.RaceCode != targetRaceCode || !emittedHeader.Names.SequenceEqual(targetHeader.Names, StringComparer.Ordinal)
                 || !emittedHeader.HavokIndices.SequenceEqual(sourceHeader.HavokIndices))

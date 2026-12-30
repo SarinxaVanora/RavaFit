@@ -18,15 +18,17 @@ public sealed partial class PlayerEmoteCatalogue
     private readonly Func<string, bool> _exists;
     private readonly Func<string, byte[]?> _read;
     private readonly string[] _jobRoots;
+    private readonly PapLoadTable? _loadTable;
     private readonly Dictionary<string, bool> _presence = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, IReadOnlyList<TimelineReference>> _timelineReferences = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed record TimelineReference(string Path, bool NestedTimeline);
 
-    public PlayerEmoteCatalogue(Func<string, bool> exists, Func<string, byte[]?> read, IEnumerable<string> actionTimelineKeys)
+    public PlayerEmoteCatalogue(Func<string, bool> exists, Func<string, byte[]?> read, IEnumerable<string> actionTimelineKeys, PapLoadTable? loadTable = null)
     {
         _exists = exists;
         _read = read;
+        _loadTable = loadTable;
         // Job-specific animation directories are present in ActionTimeline weapon-skill keys.
         // Discover them from the installed sheet, including newly introduced jobs.
         _jobRoots = actionTimelineKeys.SelectMany(key => Normalize(key).Split('/'))
@@ -58,7 +60,7 @@ public sealed partial class PlayerEmoteCatalogue
                 // A timeline key is usually its PAP key, but some special emotes are
                 // routed through one or more TMB actor-track animation commands.
                 foreach (var path in ResolvePapCandidates(expandedKey, race.Code, timeline.LoadType, timeline.IdMode))
-                    Add(path, race.Code);
+                    Add(path, AnimationPathPlan.RaceCode(path)!);
                 var tmbPath = TimelinePath(expandedKey);
                 if (tmbPath is null) continue;
                 foreach (var reference in ReadTimelineTree(tmbPath, race.Code, new HashSet<string>(StringComparer.OrdinalIgnoreCase), 0))
@@ -72,7 +74,7 @@ public sealed partial class PlayerEmoteCatalogue
                             || path.Contains("/magic/", StringComparison.Ordinal)
                             || path.Contains("/limitbreak/", StringComparison.Ordinal))
                             continue;
-                        Add(path, race.Code);
+                        Add(path, AnimationPathPlan.RaceCode(path)!);
                     }
             }
         }
@@ -177,7 +179,12 @@ public sealed partial class PlayerEmoteCatalogue
         {
             var relative = root.Length == 0 ? key : root + "/" + key;
             var target = $"chara/human/c{race}/animation/a0001/{relative}";
-            if (AnimationPathPlan.RaceCode(target) == race && Exists(target)) yield return target;
+            // The game can route a nominal actor path to a different physical
+            // pack before Penumbra sees it. Catalogue the actual physical PAP.
+            string routed;
+            try { routed = _loadTable?.Resolve(target) ?? target; }
+            catch (InvalidDataException) { continue; }
+            if (AnimationPathPlan.RaceCode(routed) is not null && Exists(routed)) yield return routed;
         }
     }
 

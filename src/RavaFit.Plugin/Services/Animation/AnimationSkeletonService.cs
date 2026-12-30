@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Numerics;
+using RavaFit.Core.Animation;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
@@ -75,6 +77,48 @@ internal sealed class AnimationSkeletonService
             try { File.Delete(tempHkx); } catch { }
         }
     }
+
+    internal static SecondaryMotionOptions GetSecondaryMotionChains(
+        IReadOnlyList<AnimationTargetSkeletonSnapshot> snapshots)
+    {
+        var supported = SecondaryMotionOptions.None;
+        foreach (var snapshot in snapshots)
+        {
+            supported |= SecondaryMotionBaker.GetSupportedChains(snapshot.BoneNamesByIndex,
+                snapshot.ParentIndices, snapshot.ReferencePoseByIndex.Select(t => new AnimationRetargetMath.Pose(
+                    new Vector3(t.Translation.X, t.Translation.Y, t.Translation.Z),
+                    new Quaternion(t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W),
+                    new Vector3(t.Scale.X, t.Scale.Y, t.Scale.Z))).ToArray());
+        }
+        return supported;
+    }
+
+    internal async Task<(SecondaryMotionOptions Chains, string? Error)> InspectSecondaryMotionAsync(
+        CharacterRaceIdentity target, string choiceId)
+    {
+        try
+        {
+            var snapshots = await LoadAsync(target, choiceId, CancellationToken.None).ConfigureAwait(false);
+            return (GetSecondaryMotionChains(snapshots), null);
+        }
+        catch (Exception ex)
+        {
+            return (SecondaryMotionOptions.None, ex.Message);
+        }
+    }
+
+    internal static string? SecondaryMotionIssue(SecondaryMotionOptions requested, SecondaryMotionOptions supported,
+        CharacterRaceIdentity target)
+    {
+        var missing = requested & ~supported;
+        if (missing == SecondaryMotionOptions.None) return null;
+        var chains = missing == (SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail) ? "skirt or tail"
+            : missing.HasFlag(SecondaryMotionOptions.Tail) ? "tail" : "skirt";
+        return $"The selected {target.DisplayName} skeleton does not contain a usable articulated {chains} chain. Choose a compatible skeleton or turn this physics option off.";
+    }
+
+    internal static bool RaceHasVisibleVanillaTail(CharacterRaceIdentity target)
+        => target.Code is "0701" or "0801" or "1301" or "1401" or "1501" or "1601";
 
     public static string GetStandardSkeletonPath(string raceCode)
         => $"chara/human/c{raceCode}/skeleton/base/b0001/skl_c{raceCode}b0001.sklb";

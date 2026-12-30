@@ -8,6 +8,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RavaFit.Core.Models;
+using RavaFit.Core.Animation;
 using RavaFit.Core.Skeletons;
 using RavaFit.Core.Customise;
 using RavaFit.Core.Preview;
@@ -132,6 +133,10 @@ internal sealed partial class MainWindow : Window, IDisposable
     private string _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
     private bool _animationSkirtPhysics;
     private bool _animationTailPhysics;
+    private string? _animationPhysicsRigKey;
+    private Task<(SecondaryMotionOptions Chains, string? Error)>? _animationPhysicsRigCheck;
+    private bool _animationPhysicsRigCheckRequested;
+
     private string _animationSourceSkeletonId = AnimationSkeletonService.StandardChoiceId;
     private string _rigImportPath = string.Empty;
     private bool _rigImportBusy;
@@ -1858,6 +1863,11 @@ internal sealed partial class MainWindow : Window, IDisposable
             }
             if (_animationSkirtPhysics || _animationTailPhysics)
                 RavaFitUiChrome.DrawMutedWrappedText("Bakes native skirt/tail bone motion from the selected full-body clip. Requires a compatible animated target rig; this does not simulate garment mesh collisions.");
+            if (_animationTailPhysics && !AnimationSkeletonService.RaceHasVisibleVanillaTail(GetAnimationTargetIdentity()))
+                RavaFitUiChrome.DrawMutedWrappedText("This race has no visible vanilla tail. If the selected rig contains a usable tail chain, the baked keys can drive a modded tail weighted to that chain.");
+            if (!_animationSkirtPhysics && !_animationTailPhysics)
+                _animationPhysicsRigCheckRequested = false;
+
             RavaFitUiChrome.DrawMutedWrappedText("Retargeting normalizes scale keys to the target skeleton. Physics-only baking on the same native rig keeps authored transforms.");
             if (!_animationUseVanilla) DrawCreatorPermissionsNotice();
             if (LalafellContentGuard.IsLalafell(GetAnimationTargetIdentity()))
@@ -2067,10 +2077,14 @@ internal sealed partial class MainWindow : Window, IDisposable
     }
 
     private IReadOnlyList<string>? GetExplicitAnimationTargetPaths()
+        => GetSelectedAnimationTargetPlan()?.Values.ToArray();
+
+    private CharacterRaceIdentity GetAnimationPhysicalTargetIdentity()
     {
-        var family = _animationTargetFamily ?? (_animationUseVanilla ? _vanillaAnimation : null);
-        return family is null ? null
-            : family.Variants.FirstOrDefault(variant => string.Equals(variant.SourceRaceCode, GetAnimationTargetIdentity().Code, StringComparison.OrdinalIgnoreCase))?.GamePaths ?? [];
+        var plan = GetSelectedAnimationTargetPlan();
+        return plan is not null
+            ? CharacterRaceCatalog.FromCode(plan.Values.Select(AnimationPathPlan.RaceCode).FirstOrDefault()) ?? GetAnimationTargetIdentity()
+            : GetAnimationTargetIdentity();
     }
 
     private IReadOnlyList<string> GetAnimationSourceGamePaths(CharacterRaceIdentity source)
@@ -2177,6 +2191,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         if (canUseSame && SelectComboOption("Same animation on target race", _animationTargetFamily is null))
         {
             _animationTargetFamily = null;
+            _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
             _animationTargetFamilyFilter = string.Empty;
         }
         ImGui.SetNextItemWidth(-1);
@@ -2191,6 +2206,7 @@ internal sealed partial class MainWindow : Window, IDisposable
                 var asset = option.Asset;
                 if (!SelectComboOption($"{asset.DisplayName}##replace-animation-{asset.Id}", string.Equals(asset.Id, _animationTargetFamily?.Id, StringComparison.Ordinal))) continue;
                 _animationTargetFamily = asset;
+                _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
                 _animationTargetFamilyFilter = string.Empty;
             }
         });
@@ -2200,7 +2216,12 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         if (GetSelectedAnimationTargetPlan() is not { } mappings) return;
         var target = GetAnimationTargetIdentity();
-        RavaFitUiChrome.DrawMutedWrappedText($"Output will replace {mappings.Count} exact {target.DisplayName} game PAP path(s):");
+        var physical = GetAnimationPhysicalTargetIdentity();
+        if (physical.Code != target.Code)
+            RavaFitUiChrome.DrawMutedWrappedText($"Shared game route: {target.DisplayName} loads {physical.DisplayName} PAPs. Output uses the {physical.DisplayName} skeleton and affects all characters loading these shared paths, not only {target.DisplayName}.");
+        var destinationName = _animationTargetFamily?.DisplayName ?? (_animationUseVanilla ? _vanillaAnimation?.DisplayName : null)
+            ?? AnimationDestinationLabel.ExplicitName(null, mappings.Values);
+        RavaFitUiChrome.DrawMutedWrappedText($"Actual replacement: {destinationName}. {mappings.Count} exact {physical.DisplayName} game PAP path(s):");
         foreach (var path in mappings.Values.Take(3)) RavaFitUiChrome.DrawMutedWrappedText(path);
         if (mappings.Count > 3)
         {
@@ -2218,7 +2239,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void DrawAnimationSkeletonPicker()
     {
-        var target = GetAnimationTargetIdentity();
+        var target = GetAnimationPhysicalTargetIdentity();
         var choices = _plugin.AnimationSkeletons.GetChoices(target);
         var current = choices.FirstOrDefault(x => string.Equals(x.Id, _animationSkeletonChoiceId, StringComparison.OrdinalIgnoreCase));
         ImGui.SetNextItemWidth(-1);
@@ -2253,6 +2274,29 @@ internal sealed partial class MainWindow : Window, IDisposable
                 StartAnimationPort();
         }
         DrawMessage();
+    }
+
+    private SecondaryMotionOptions RequestedAnimationPhysics()
+        => (_animationSkirtPhysics ? SecondaryMotionOptions.Skirt : SecondaryMotionOptions.None)
+            | (_animationTailPhysics ? SecondaryMotionOptions.Tail : SecondaryMotionOptions.None);
+
+    private string? AnimationPhysicsPreflight(CharacterRaceIdentity target)
+    {
+        var requested = RequestedAnimationPhysics();
+        if (requested == SecondaryMotionOptions.None) return null;
+        string key = target.Code + "|" + _animationSkeletonChoiceId;
+        if (!_animationPhysicsRigCheckRequested || _animationPhysicsRigKey != key || _animationPhysicsRigCheck is null)
+        {
+            _animationPhysicsRigCheckRequested = true;
+            _animationPhysicsRigKey = key;
+            string choice = _animationSkeletonChoiceId;
+            _animationPhysicsRigCheck = Task.Run(() => _plugin.AnimationSkeletons.InspectSecondaryMotionAsync(target, choice));
+        }
+        if (!_animationPhysicsRigCheck.IsCompletedSuccessfully)
+            return "Checking the selected native physics chains...";
+        var result = _animationPhysicsRigCheck.Result;
+        return result.Error is { } error ? "Could not check the selected physics rig: " + error
+            : AnimationSkeletonService.SecondaryMotionIssue(requested, result.Chains, target);
     }
 
     private bool CanPortAnimation(out string reason)
@@ -2295,10 +2339,15 @@ internal sealed partial class MainWindow : Window, IDisposable
             reason = "Choose a source skeleton for the authored race.";
             return false;
         }
-        var target = GetAnimationTargetIdentity();
+        var target = GetAnimationPhysicalTargetIdentity();
         if (!_plugin.AnimationSkeletons.GetChoices(target).Any(x => string.Equals(x.Id, _animationSkeletonChoiceId, StringComparison.OrdinalIgnoreCase)))
         {
             reason = "Choose a target skeleton.";
+            return false;
+        }
+        if (AnimationPhysicsPreflight(target) is { } physicsIssue)
+        {
+            reason = physicsIssue;
             return false;
         }
         if (GetSelectedAnimationTargetPlan() is null)
@@ -2318,7 +2367,11 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         EnsureAnimationTargetChoices();
         if (GetSelectedAnimationTargetPlan() is null || GetAnimationSourceIdentity() is not { } source) return;
-        var target = GetAnimationTargetIdentity();
+        var target = GetAnimationPhysicalTargetIdentity();
+        var requestedActor = GetAnimationTargetIdentity();
+        var destinationLabel = _animationTargetFamily?.DisplayName ?? (_animationUseVanilla ? _vanillaAnimation?.DisplayName : null);
+        var routes = _animationTargetFamily is null ? null : _animationTargetChoices?.Options.FirstOrDefault(option =>
+            string.Equals(option.Asset.Id, _animationTargetFamily.Id, StringComparison.Ordinal))?.RouteRequests;
         var skeleton = _animationSkeletonChoiceId;
         var authoredSkeleton = _animationSourceSkeletonId;
         var targetPaths = GetExplicitAnimationTargetPaths()?.ToArray();
@@ -2331,7 +2384,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             var familyName = _vanillaAnimation.Name;
             _ = RunUiTask(async () =>
             {
-                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName, targetPaths, secondaryMotion: secondaryMotion).ConfigureAwait(false);
+                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName, targetPaths, secondaryMotion: secondaryMotion, targetDisplayName: destinationLabel, requestedTargetCharacter: requestedActor, routeRequests: routes).ConfigureAwait(false);
                 _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'." + (result.SkirtTracks + result.TailTracks > 0
                     ? $" Baked {result.SkirtTracks} skirt and {result.TailTracks} tail transform tracks."
                         + (result.SecondaryMotionPartialPaps > 0 ? $" {result.SecondaryMotionPartialPaps} PAP(s) lacked one or more supported motion channels (e.g. upper-body companion)." : "") : ""), false));
@@ -2342,7 +2395,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         var mod = _selectedMod;
         _ = RunUiTask(async () =>
         {
-            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton, targetPaths, sourceSkeletonChoiceId: authoredSkeleton, secondaryMotion: secondaryMotion).ConfigureAwait(false);
+            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton, targetPaths, sourceSkeletonChoiceId: authoredSkeleton, secondaryMotion: secondaryMotion, targetDisplayName: destinationLabel, requestedTargetCharacter: requestedActor, routeRequests: routes).ConfigureAwait(false);
             _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'." + (result.SkirtTracks + result.TailTracks > 0
                     ? $" Baked {result.SkirtTracks} skirt and {result.TailTracks} tail transform tracks."
                         + (result.SecondaryMotionPartialPaps > 0 ? $" {result.SecondaryMotionPartialPaps} PAP(s) lacked one or more supported motion channels (e.g. upper-body companion)." : "") : ""), false));

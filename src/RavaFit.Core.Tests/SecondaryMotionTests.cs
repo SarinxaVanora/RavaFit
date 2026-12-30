@@ -16,7 +16,7 @@ public sealed class SecondaryMotionTests
     private static readonly string[] Names =
     [
         "n_root", "j_kosi", "j_asi_a_l", "j_asi_c_l", "j_asi_a_r", "j_asi_c_r",
-        "j_sk_f_a", "j_sk_f_b", "j_sippo_a", "j_sippo_b", "j_sippo_c", "j_sebo_a",
+        "j_sk_f_a", "j_sk_f_b", "n_sippo_a", "n_sippo_b", "n_sippo_c", "j_sebo_a",
         "j_tailored_custom", "n_tail",
     ];
     private static readonly short[] Parents = [-1, 0, 1, 2, 1, 4, 1, 6, 1, 8, 9, 1, 1, 1];
@@ -76,7 +76,7 @@ public sealed class SecondaryMotionTests
         Assert.DoesNotContain((short)12, output.Tracks);
         Assert.DoesNotContain((short)13, output.Tracks);
         Assert.DoesNotContain(output.ChangedSkirtTracks, index => !Names[output.Tracks[index]].StartsWith("j_sk_"));
-        Assert.DoesNotContain(output.ChangedTailTracks, index => !Names[output.Tracks[index]].StartsWith("j_sippo_"));
+        Assert.DoesNotContain(output.ChangedTailTracks, index => !Names[output.Tracks[index]].StartsWith("n_sippo_"));
 
         for (int frame = 0; frame < Frames; frame++)
         {
@@ -170,6 +170,30 @@ public sealed class SecondaryMotionTests
             Rest.Take(8).ToArray(), tracks, samples, Frames, Duration, SecondaryMotionOptions.Tail);
         Assert.Same(samples, output.Frames);
         Assert.Empty(output.ChangedTailTracks);
+    }
+
+    [Fact]
+    public void TailOnlyAuthoredMovementCanDriveNativeSippoChain()
+    {
+        short[] tracks = [8];
+        var output = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, Clip(tracks), Frames, Duration,
+            SecondaryMotionOptions.Tail);
+        Assert.NotEmpty(output.ChangedTailTracks);
+        Assert.Empty(output.ChangedSkirtTracks);
+        Assert.True(SecondaryMotionBaker.GetSupportedChains(Names, Parents, Rest).HasFlag(SecondaryMotionOptions.Tail));
+        Assert.False(SecondaryMotionBaker.GetSupportedChains(Names.Take(8).ToArray(), Parents.Take(8).ToArray(),
+            Rest.Take(8).ToArray()).HasFlag(SecondaryMotionOptions.Tail));
+    }
+
+    [Fact]
+    public void LegacyTailNamesRemainSupportedButZeroLengthPlaceholdersDoNot()
+    {
+        var aliasNames = Names.Select(n => n.Replace("n_sippo_", "j_sippo_")).ToArray();
+        Assert.True(SecondaryMotionBaker.GetSupportedChains(aliasNames, Parents, Rest).HasFlag(SecondaryMotionOptions.Tail));
+        var zeroLength = Rest.ToArray();
+        zeroLength[9] = P();
+        zeroLength[10] = P();
+        Assert.False(SecondaryMotionBaker.GetSupportedChains(Names, Parents, zeroLength).HasFlag(SecondaryMotionOptions.Tail));
     }
 
     [Fact]

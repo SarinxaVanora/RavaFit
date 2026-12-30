@@ -41,41 +41,14 @@ public static class SecondaryMotionBaker
             || tracks.Where(t => t >= 0).Distinct().Count() != tracks.Count(t => t >= 0) || tracks.Any(t => t < -1 || t >= boneCount))
             throw new InvalidDataException("Secondary bone motion received an invalid or ambiguous animation transform binding.");
 
-        // Never synthesize lower-body tracks in upper-body overlays. If the clip has no native
-        // pelvis/leg animation channel, it cannot authoritatively drive skirt or tail motion.
-        if (!tracks.Any(i => i >= 0 && IsLowerBodyDriver(names[i])))
-            return Unchanged();
-
+        // Actual native hierarchy drives eligibility, not a fixed list of pelvis track names.
+        // Upper-body overlay PAPs are excluded by the caller. A tail-only clip or a custom
+        // animated attachment ancestor can still contain meaningful absolute tail motion.
         var order = TopologicalOrder(parents);
         var restWorld = EvaluateWorld(referencePose, parents, order);
         var slots = new Dictionary<int, int>();
         for (int i = 0; i < tracks.Length; i++) if (tracks[i] >= 0) slots[tracks[i]] = i;
-
-        var candidates = new List<Candidate>();
-        foreach (int i in order)
-        {
-            var kind = Kind(names[i]);
-            if ((options & kind) == 0 || parents[i] < 0) continue;
-            // Select only genuine native articulated chains with a measurable segment. Do not
-            // animate a generic attachment root, arbitrary mod bone, or a zero-length control.
-            Vector3 worldTip = Vector3.Zero;
-            foreach (int child in order)
-            {
-                if (parents[child] == i && Kind(names[child]) == kind)
-                {
-                    var edge = restWorld[child].Position - restWorld[i].Position;
-                    if (edge.LengthSquared() > worldTip.LengthSquared()) worldTip = edge;
-                }
-            }
-            if (worldTip.LengthSquared() < 1e-8f && Kind(names[parents[i]]) == kind)
-                worldTip = restWorld[i].Position - restWorld[parents[i]].Position;
-            if (worldTip.LengthSquared() < 1e-8f) continue;
-            var localTip = Divide(Vector3.Transform(worldTip, Quaternion.Inverse(restWorld[i].Rotation)), restWorld[i].Scale);
-            if (!Finite(localTip) || localTip.LengthSquared() < 1e-8f) continue;
-            int depth = 0;
-            for (var p = parents[i]; p >= 0 && Kind(names[p]) == kind; p = parents[p]) depth++;
-            candidates.Add(new Candidate(i, kind, depth, localTip));
-        }
+        var candidates = FindCandidates(names, parents, order, restWorld, options);
         if (candidates.Count == 0) return Unchanged();
 
         // Temporary candidate channels carry native target rest values only when the real clip
@@ -245,20 +218,58 @@ public static class SecondaryMotionBaker
             changedSkirt.Select(x => outputSlots[x]).ToArray(), changedTail.Select(x => outputSlots[x]).ToArray());
     }
 
+    /// <summary>Determine which requested chains actually exist and have measurable native segments.</summary>
+    public static SecondaryMotionOptions GetSupportedChains(
+        IReadOnlyList<string?> names, IReadOnlyList<short> parents, IReadOnlyList<Pose> referencePose)
+    {
+        if (names.Count == 0 || parents.Count != names.Count || referencePose.Count != names.Count)
+            return SecondaryMotionOptions.None;
+        var order = TopologicalOrder(parents);
+        var restWorld = EvaluateWorld(referencePose, parents, order);
+        return FindCandidates(names, parents, order, restWorld,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail)
+            .Aggregate(SecondaryMotionOptions.None, (options, candidate) => options | candidate.Kind);
+    }
+
+    private static List<Candidate> FindCandidates(IReadOnlyList<string?> names, IReadOnlyList<short> parents,
+        int[] order, WorldPose[] restWorld, SecondaryMotionOptions options)
+    {
+        var candidates = new List<Candidate>();
+        foreach (int i in order)
+        {
+            var kind = Kind(names[i]);
+            if ((options & kind) == 0 || parents[i] < 0) continue;
+            // Select only genuine native articulated chains with a measurable segment. Do not
+            // animate a generic attachment root, arbitrary mod bone, or a zero-length control.
+            Vector3 worldTip = Vector3.Zero;
+            foreach (int child in order)
+            {
+                if (parents[child] == i && Kind(names[child]) == kind)
+                {
+                    var edge = restWorld[child].Position - restWorld[i].Position;
+                    if (edge.LengthSquared() > worldTip.LengthSquared()) worldTip = edge;
+                }
+            }
+            if (worldTip.LengthSquared() < 1e-8f && Kind(names[parents[i]]) == kind)
+                worldTip = restWorld[i].Position - restWorld[parents[i]].Position;
+            if (worldTip.LengthSquared() < 1e-8f) continue;
+            var localTip = Divide(Vector3.Transform(worldTip, Quaternion.Inverse(restWorld[i].Rotation)), restWorld[i].Scale);
+            if (!Finite(localTip) || localTip.LengthSquared() < 1e-8f) continue;
+            int depth = 0;
+            for (var p = parents[i]; p >= 0 && Kind(names[p]) == kind; p = parents[p]) depth++;
+            candidates.Add(new Candidate(i, kind, depth, localTip));
+        }
+        return candidates;
+    }
+
     private static SecondaryMotionOptions Kind(string? name)
     {
         var n = name?.ToLowerInvariant() ?? "";
         if (n.StartsWith("j_sk_", StringComparison.Ordinal)) return SecondaryMotionOptions.Skirt;
-        if (n == "j_sippo" || n.StartsWith("j_sippo_", StringComparison.Ordinal)
+        if (n == "n_sippo" || n.StartsWith("n_sippo_", StringComparison.Ordinal)
+            || n == "j_sippo" || n.StartsWith("j_sippo_", StringComparison.Ordinal)
             || n == "j_tail" || n.StartsWith("j_tail_", StringComparison.Ordinal)) return SecondaryMotionOptions.Tail;
         return SecondaryMotionOptions.None;
-    }
-
-    private static bool IsLowerBodyDriver(string? name)
-    {
-        var n = name?.ToLowerInvariant() ?? "";
-        return n == "n_root" || n == "j_kosi" || n == "n_hara" || n.StartsWith("j_asi_a_", StringComparison.Ordinal)
-            || n.StartsWith("j_asi_b_", StringComparison.Ordinal) || n.StartsWith("j_asi_c_", StringComparison.Ordinal);
     }
 
     private static int Find(IReadOnlyList<string?> names, string name)
