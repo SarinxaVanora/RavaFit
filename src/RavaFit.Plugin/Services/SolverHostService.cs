@@ -25,6 +25,8 @@ internal sealed class SolverHostService : IDisposable
     private readonly Configuration _config;
     private readonly IPluginLog _log;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _processGate = new();
+    private bool _disposed;
     private Process? _process;
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
@@ -193,11 +195,11 @@ internal sealed class SolverHostService : IDisposable
         }
     }
 
-    public async Task ProbeAsync()
+    public async Task ProbeAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            var reply = await CallAsync("health", new { }).ConfigureAwait(false);
+            var reply = await CallAsync("health", new { }, cancellationToken).ConfigureAwait(false);
             Ready = reply.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
             var missingCapability = string.Empty;
             var capabilitiesReady = Ready
@@ -313,6 +315,15 @@ internal sealed class SolverHostService : IDisposable
 
     private void EnsureStarted()
     {
+        lock (_processGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureStartedCore();
+        }
+    }
+
+    private void EnsureStartedCore()
+    {
         if (_process is { HasExited: false })
             return;
         DisposeProcess();
@@ -388,6 +399,11 @@ internal sealed class SolverHostService : IDisposable
 
     private void DisposeProcess()
     {
+        lock (_processGate) DisposeProcessCore();
+    }
+
+    private void DisposeProcessCore()
+    {
         try { _stdin?.Dispose(); } catch { }
         try { _stdout?.Dispose(); } catch { }
         try
@@ -405,9 +421,9 @@ internal sealed class SolverHostService : IDisposable
         _stdout = null;
     }
 
-    public async Task RestartAsync()
+    public async Task RestartAsync(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             DisposeProcess();
@@ -422,11 +438,17 @@ internal sealed class SolverHostService : IDisposable
             _gate.Release();
         }
 
-        await ProbeAsync().ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await ProbeAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public void Dispose()
     {
-        DisposeProcess();
+        lock (_processGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            DisposeProcessCore();
+        }
     }
 }

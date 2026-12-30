@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.Cryptography;
 using System.Numerics;
 using RavaFit.Core.Animation;
 using Dalamud.Plugin.Services;
@@ -39,7 +40,7 @@ internal sealed class AnimationPapRetargeter
             _log.Warning("RavaFit animation porting could not resolve the compressed Havok conversion constructor. Interleaved PAPs can still be ported; compressed PAPs requiring track removal will fail closed.");
     }
 
-    public async Task<AnimationPapRewriteResult> RewriteFileAsync(string sourcePath, string destinationPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, PapTargetHeader targetHeader, string targetRaceCode, CancellationToken token)
+    public async Task<AnimationPapRewriteResult> RewriteFileAsync(string sourcePath, string destinationPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, PapTargetHeader targetHeader, string targetRaceCode, CancellationToken token, SecondaryMotionOptions secondaryMotion = SecondaryMotionOptions.None, bool isUpperBodyOverlay = false)
     {
         if (!File.Exists(sourcePath)) throw new FileNotFoundException("Animation PAP was not found.", sourcePath);
         if (sourceSkeletons is null || sourceSkeletons.Count == 0) throw new InvalidOperationException("Source skeleton was unavailable.");
@@ -61,7 +62,8 @@ internal sealed class AnimationPapRetargeter
             await NativeHavokGate.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                frameworkResult = await RunOnFrameworkThread(() => RewritePapForTargetFramework(prepared, sourceSkeletons, targetSkeletons)).ConfigureAwait(false);
+                frameworkResult = await RunOnFrameworkThread(() => RewritePapForTargetFramework(prepared, sourceSkeletons, targetSkeletons, secondaryMotion, isUpperBodyOverlay,
+                    sourceHeader.RaceCode == targetRaceCode)).ConfigureAwait(false);
             }
             finally { NativeHavokGate.Release(); }
 
@@ -92,7 +94,7 @@ internal sealed class AnimationPapRetargeter
                 await NativeHavokGate.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    var verification = await RunOnFrameworkThread(() => TryVerifyMaterializedPap(temp, targetSkeletons, emittedHeader, frameworkResult.BindingCount, out var failure) ? (true, string.Empty) : (false, failure)).ConfigureAwait(false);
+                    var verification = await RunOnFrameworkThread(() => TryVerifyMaterializedPap(temp, targetSkeletons, emittedHeader, frameworkResult.BindingCount, frameworkResult.SecondaryEvidence, out var failure) ? (true, string.Empty) : (false, failure)).ConfigureAwait(false);
                     if (!verification.Item1)
                         return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Blocked, 0, 0, frameworkResult.BindingCount, verification.Item2);
                 }
@@ -102,7 +104,7 @@ internal sealed class AnimationPapRetargeter
             }
             finally { try { File.Delete(temp); } catch { } }
 
-            return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Converted, frameworkResult.RemappedTracks, frameworkResult.DroppedTracks, frameworkResult.BindingCount, frameworkResult.Reason);
+            return new AnimationPapRewriteResult(AnimationPapRewriteStatus.Converted, frameworkResult.RemappedTracks, frameworkResult.DroppedTracks, frameworkResult.BindingCount, frameworkResult.Reason, frameworkResult.SkirtTracks, frameworkResult.TailTracks);
         }
         finally { CleanupPreparedPapRewrite(prepared); }
     }
@@ -144,7 +146,7 @@ internal sealed class AnimationPapRetargeter
         }
     }
 
-    private unsafe PapRewriteFrameworkResult RewritePapForTargetFramework(PapRewritePreparedContext prepared, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons)
+    private unsafe PapRewriteFrameworkResult RewritePapForTargetFramework(PapRewritePreparedContext prepared, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, SecondaryMotionOptions secondaryMotion, bool isUpperBodyOverlay, bool sameRace)
     {
         var tempHkxPathAnsi = Marshal.StringToHGlobalAnsi(prepared.TempHkxPath);
         hkResource* resource = null;
@@ -188,7 +190,7 @@ internal sealed class AnimationPapRetargeter
                                 PapRewriteOutcome.Blocked(prepared.OriginalHash, "Animation container was unavailable, so RavaFit will not create an unverified target animation."));
                         }
 
-                        var analysis = AnalyzeAnimationBindings(animationContainer, sourceSkeletons, targetSkeletons, prepared.SourcePath);
+                        var analysis = AnalyzeAnimationBindings(animationContainer, sourceSkeletons, targetSkeletons, prepared.SourcePath, sameRace && secondaryMotion != SecondaryMotionOptions.None);
                         if (analysis.Blocked)
                             return PapRewriteFrameworkResult.FromTerminal(PapRewriteOutcome.Blocked(prepared.OriginalHash, analysis.Reason));
 
@@ -211,16 +213,16 @@ internal sealed class AnimationPapRetargeter
                         var allocatedPatchBuffers = new List<nint>();
                         try
                         {
-                            if (!ApplyBindingPatchesInMemory(animationContainer, analysis.BindingPatches, allocatedPatchBuffers, out var applyFailure))
+                            if (!ApplyBindingPatchesInMemory(animationContainer, analysis.BindingPatches, allocatedPatchBuffers, isUpperBodyOverlay ? SecondaryMotionOptions.None : secondaryMotion, out var secondaryEvidence, out var applyFailure))
                                 return PapRewriteFrameworkResult.FromTerminal(PapRewriteOutcome.Blocked(prepared.OriginalHash, applyFailure));
 
-                            if (!TryValidatePatchedBindingsInMemory(animationContainer, targetSkeletons, analysis.BindingCount, out var inMemoryVerifyFailure))
+                            if (!TryValidatePatchedBindingsInMemory(animationContainer, targetSkeletons, analysis.BindingCount, secondaryEvidence, out var inMemoryVerifyFailure))
                                 return PapRewriteFrameworkResult.FromTerminal(PapRewriteOutcome.Blocked(prepared.OriginalHash, inMemoryVerifyFailure));
 
                             if (!TrySaveResourceToHkx(resource, out var rewrittenHkx, out var saveFailure))
                                 return PapRewriteFrameworkResult.FromTerminal(PapRewriteOutcome.Blocked(prepared.OriginalHash, saveFailure));
 
-                            return PapRewriteFrameworkResult.FromSanitized(rewrittenHkx, analysis.RemappedTracks, analysis.DroppedTracks, analysis.BindingCount, analysis.Reason);
+                            return PapRewriteFrameworkResult.FromSanitized(rewrittenHkx, analysis.RemappedTracks, analysis.DroppedTracks, analysis.BindingCount, analysis.Reason, secondaryEvidence);
                         }
                         finally
                         {
@@ -282,15 +284,19 @@ internal sealed class AnimationPapRetargeter
     private sealed record PapContainerData(int HeaderSize, int HavokOffset, int FooterOffset, bool IsHumanPap, byte[] HeaderBytes, byte[] HavokBytes, byte[] FooterBytes);
     private sealed record PapRewritePreparation(PapRewritePreparedContext? Context, PapRewriteOutcome? ImmediateResult);
     private sealed record PapRewritePreparedContext(string OriginalHash, string SourcePath, PapContainerData PapContainer, string TempHkxPath);
-    private sealed record PapRewriteFrameworkResult(PapRewriteOutcome? TerminalResult, byte[]? RewrittenHkx, int RemappedTracks, int DroppedTracks, int BindingCount, string Reason)
+    private sealed record SecondaryMotionEvidence(int BindingIndex, short[] Tracks, string SampleDigest, int SkirtTracks, int TailTracks, bool PreserveAuthoredPose, int BaseTrackCount);
+    private sealed record RebuiltMotion(nint Address, short[] Tracks, string? SampleDigest, int SkirtTracks, int TailTracks);
+    private sealed record PapRewriteFrameworkResult(PapRewriteOutcome? TerminalResult, byte[]? RewrittenHkx, int RemappedTracks, int DroppedTracks, int BindingCount, string Reason, IReadOnlyList<SecondaryMotionEvidence> SecondaryEvidence)
     {
+        public int SkirtTracks => SecondaryEvidence.Sum(x => x.SkirtTracks);
+        public int TailTracks => SecondaryEvidence.Sum(x => x.TailTracks);
         public static PapRewriteFrameworkResult FromTerminal(PapRewriteOutcome result)
-            => new(result, null, 0, 0, result.BindingCount, result.Reason ?? string.Empty);
+            => new(result, null, 0, 0, result.BindingCount, result.Reason ?? string.Empty, []);
 
-        public static PapRewriteFrameworkResult FromSanitized(byte[] rewrittenHkx, int remappedTracks, int droppedTracks, int bindingCount, string reason)
-            => new(null, rewrittenHkx, remappedTracks, droppedTracks, bindingCount, reason);
+        public static PapRewriteFrameworkResult FromSanitized(byte[] rewrittenHkx, int remappedTracks, int droppedTracks, int bindingCount, string reason, IReadOnlyList<SecondaryMotionEvidence> evidence)
+            => new(null, rewrittenHkx, remappedTracks, droppedTracks, bindingCount, reason, evidence);
     }
-    private sealed record BindingPatchPlan(int BindingIndex, nint AnimationAddress, string SourceSkeletonKey, string TargetSkeletonKey, AnimationTargetSkeletonSnapshot SourceSkeleton, AnimationTargetSkeletonSnapshot TargetSkeleton, short[] OriginalTracks, short[] PatchedTracks, int[] KeptTrackIndices, int NewTrackCount, bool Additive);
+    private sealed record BindingPatchPlan(int BindingIndex, nint AnimationAddress, string SourceSkeletonKey, string TargetSkeletonKey, AnimationTargetSkeletonSnapshot SourceSkeleton, AnimationTargetSkeletonSnapshot TargetSkeleton, short[] OriginalTracks, short[] PatchedTracks, int[] KeptTrackIndices, int NewTrackCount, bool Additive, bool PreserveAuthoredPose);
     private readonly record struct RebuildCacheKey(nint AnimationAddress, string PlanKey, string SourceSkeletonKey, string TargetSkeletonKey);
     private sealed record AnalysisOutcome(bool Changed, bool Blocked, int RemappedTracks, int DroppedTracks, int BindingCount, string Reason, IReadOnlyList<BindingPatchPlan> BindingPatches);
     [StructLayout(LayoutKind.Sequential)]
@@ -341,7 +347,7 @@ internal sealed class AnimationPapRetargeter
             + targetSkeleton.Fingerprint;
     }
 
-    private unsafe AnalysisOutcome AnalyzeAnimationBindings(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, string sourcePath)
+    private unsafe AnalysisOutcome AnalyzeAnimationBindings(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceSkeletons, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, string sourcePath, bool physicsRequested)
     {
         if (animationContainer->Animations.Length <= 0 || animationContainer->Animations.Length > 8192 || animationContainer->Animations.Data == null)
             return new AnalysisOutcome(false, true, 0, 0, 0, "PAP has no valid indexed animation table.", Array.Empty<BindingPatchPlan>());
@@ -415,11 +421,21 @@ internal sealed class AnimationPapRetargeter
             if (animation->NumberOfTransformTracks > 0 && animation->NumberOfTransformTracks != originalTracks.Length)
                 return new AnalysisOutcome(false, true, 0, 0, bindingCount, $"Animation binding skeleton '{originalSkeletonName}' had mismatched track metadata", Array.Empty<BindingPatchPlan>());
 
+            var preserveAuthoredPose = physicsRequested && sourceSkeleton.Fingerprint == targetSkeleton.Fingerprint;
             var patchedTracks = new List<short>(originalTracks.Length);
             var keptTrackIndices = new List<int>(originalTracks.Length);
             for (int trackIndex = 0; trackIndex < originalTracks.Length; trackIndex++)
             {
                 var sourceBoneIndex = originalTracks[trackIndex];
+                if (preserveAuthoredPose)
+                {
+                    if (sourceBoneIndex < -1 || sourceBoneIndex >= targetSkeleton.BoneCount)
+                        return new AnalysisOutcome(false, true, 0, 0, bindingCount, "Same-rig physics encountered an invalid authored bone index.", Array.Empty<BindingPatchPlan>());
+                    patchedTracks.Add(sourceBoneIndex);
+                    keptTrackIndices.Add(trackIndex);
+                    remappedTracks++;
+                    continue;
+                }
                 if (sourceBoneIndex < 0)
                 {
                     droppedTracks++;
@@ -480,7 +496,7 @@ internal sealed class AnimationPapRetargeter
                 patchedTracks.ToArray(),
                 keptTrackIndexArray,
                 keptTrackIndexArray.Length,
-                blendHint == 2));
+                blendHint == 2, preserveAuthoredPose));
         }
 
         if (bindingPatches.Count == 0)
@@ -513,10 +529,11 @@ internal sealed class AnimationPapRetargeter
         return new AnimationTargetSkeletonSnapshot("embedded/" + name, name, boneNames, lookup, pose, AnimationSkeletonService.CaptureParents(skeleton));
     }
 
-    private unsafe bool ApplyBindingPatchesInMemory(hkaAnimationContainer* animationContainer, IReadOnlyList<BindingPatchPlan> bindingPatches, List<nint> allocatedBuffers, out string failure)
+    private unsafe bool ApplyBindingPatchesInMemory(hkaAnimationContainer* animationContainer, IReadOnlyList<BindingPatchPlan> bindingPatches, List<nint> allocatedBuffers, SecondaryMotionOptions secondaryMotion, out List<SecondaryMotionEvidence> secondaryEvidence, out string failure)
     {
         failure = string.Empty;
-        var rebuiltAnimationLookup = new Dictionary<RebuildCacheKey, nint>();
+        secondaryEvidence = [];
+        var rebuiltAnimationLookup = new Dictionary<RebuildCacheKey, RebuiltMotion>();
         var rebuiltByOriginal = new Dictionary<nint, nint>();
 
         foreach (var patch in bindingPatches)
@@ -530,14 +547,16 @@ internal sealed class AnimationPapRetargeter
 
             var rebuildCacheKey = new RebuildCacheKey(
                 patch.AnimationAddress,
-                CreateTrackPlanKey(patch.KeptTrackIndices) + ">" + string.Join(",", patch.PatchedTracks) + (patch.Additive ? "|add" : "|normal"),
+                CreateTrackPlanKey(patch.KeptTrackIndices) + ">" + string.Join(",", patch.PatchedTracks) + (patch.Additive ? "|add" : "|normal") + (patch.PreserveAuthoredPose ? "|authored" : "|retarget"),
                 patch.SourceSkeletonKey,
                 patch.TargetSkeletonKey);
 
             hkaAnimation* animation;
-            if (rebuiltAnimationLookup.TryGetValue(rebuildCacheKey, out var rebuiltAnimationAddress))
+            RebuiltMotion motion;
+            if (rebuiltAnimationLookup.TryGetValue(rebuildCacheKey, out var cachedMotion))
             {
-                animation = (hkaAnimation*)rebuiltAnimationAddress;
+                motion = cachedMotion;
+                animation = (hkaAnimation*)motion.Address;
                 binding->Animation.ptr = animation;
             }
             else
@@ -553,7 +572,9 @@ internal sealed class AnimationPapRetargeter
                     return false;
 
                 animation = rebuiltAnimation;
-                rebuiltAnimationLookup[rebuildCacheKey] = (nint)animation;
+                if (!TryBakeSecondaryMotion(animation, binding, patch, secondaryMotion, allocatedBuffers, out motion, out failure))
+                    return false;
+                rebuiltAnimationLookup[rebuildCacheKey] = motion;
                 binding->Animation.ptr = animation;
             }
 
@@ -566,7 +587,14 @@ internal sealed class AnimationPapRetargeter
             if (!TryCompactBindingPartitionIndices(binding, patch.KeptTrackIndices, patch.OriginalTracks.Length, animation->NumberOfFloatTracks, allocatedBuffers, out failure))
                 return false;
 
-            binding->TransformTrackToBoneIndices = CreateOwnedArray<short>(patch.PatchedTracks, allocatedBuffers);
+            if (motion.Tracks.Length > patch.PatchedTracks.Length && binding->PartitionIndices.Length != 0)
+            {
+                failure = "Secondary motion could not add native tracks to this partition-bound PAP without an explicit target partition map.";
+                return false;
+            }
+            binding->TransformTrackToBoneIndices = CreateOwnedArray<short>(motion.Tracks, allocatedBuffers);
+            if (motion.SampleDigest is not null)
+                secondaryEvidence.Add(new SecondaryMotionEvidence(patch.BindingIndex, motion.Tracks, motion.SampleDigest, motion.SkirtTracks, motion.TailTracks, patch.PreserveAuthoredPose, patch.PatchedTracks.Length));
             var nameBytes = Encoding.UTF8.GetBytes(patch.TargetSkeleton.SkeletonName + "\0");
             var skeletonName = Marshal.AllocHGlobal(nameBytes.Length);
             Marshal.Copy(nameBytes, 0, skeletonName, nameBytes.Length);
@@ -837,7 +865,7 @@ internal sealed class AnimationPapRetargeter
                     var transform = interleaved->Transforms[frameOffset + sourceTrackIndex];
                     var sourceBoneIndex = patch.OriginalTracks[sourceTrackIndex];
                     var targetBoneIndex = patch.PatchedTracks[i];
-                    compactedTransforms[compactedTransformIndex++] = sourceBoneIndex < 0 || targetBoneIndex < 0
+                    compactedTransforms[compactedTransformIndex++] = patch.PreserveAuthoredPose || sourceBoneIndex < 0 || targetBoneIndex < 0
                         ? transform
                         : RetargetTransform(transform, patch.SourceSkeleton.ReferencePoseByIndex[sourceBoneIndex], patch.TargetSkeleton.ReferencePoseByIndex[targetBoneIndex], patch.Additive);
                 }
@@ -855,6 +883,117 @@ internal sealed class AnimationPapRetargeter
         {
             ArrayPool<hkQsTransformf>.Shared.Return(compactedTransforms);
         }
+    }
+
+    private static unsafe bool TryBakeSecondaryMotion(hkaAnimation* animation, hkaAnimationBinding* binding,
+        BindingPatchPlan patch, SecondaryMotionOptions options, List<nint> allocatedBuffers,
+        out RebuiltMotion motion, out string failure)
+    {
+        motion = new((nint)animation, patch.PatchedTracks,
+            patch.PreserveAuthoredPose ? TransformSampleDigest((HkaInterleavedUncompressedAnimation*)animation) : null, 0, 0);
+        failure = string.Empty;
+        if (options == SecondaryMotionOptions.None || patch.Additive) return true;
+        // An additive-only clip lacks the absolute pose required for secondary physics.
+        // The service reports no generated tracks if all selected PAPs are additive/upper-body/static.
+        var interleaved = (HkaInterleavedUncompressedAnimation*)animation;
+        int trackCount = animation->NumberOfTransformTracks;
+        int frameCount = interleaved->Transforms.Length / trackCount;
+        if (frameCount < 3 || animation->Duration <= 0f) return true;
+        if (interleaved->Transforms.Length > MaxHavokBytes / sizeof(hkQsTransformf))
+        {
+            failure = "Secondary motion exceeds the supported PAP transform sample budget.";
+            return false;
+        }
+        if (patch.TargetSkeleton.ParentIndices.Count != patch.TargetSkeleton.BoneCount)
+        {
+            failure = "Selected target skeleton lacks a complete native parent hierarchy for secondary bone physics.";
+            return false;
+        }
+
+        static AnimationRetargetMath.Pose Convert(hkQsTransformf t) => new(
+            new Vector3(t.Translation.X, t.Translation.Y, t.Translation.Z),
+            new Quaternion(t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W),
+            new Vector3(t.Scale.X, t.Scale.Y, t.Scale.Z));
+        SecondaryMotionBaker.Result baked;
+        try
+        {
+            var samples = new AnimationRetargetMath.Pose[interleaved->Transforms.Length];
+            for (var i = 0; i < samples.Length; i++) samples[i] = Convert(interleaved->Transforms[i]);
+            baked = SecondaryMotionBaker.Bake(
+                patch.TargetSkeleton.BoneNamesByIndex, patch.TargetSkeleton.ParentIndices,
+                patch.TargetSkeleton.ReferencePoseByIndex.Select(Convert).ToArray(),
+                patch.PatchedTracks, samples, frameCount, animation->Duration, options);
+        }
+        catch (Exception ex)
+        {
+            failure = $"Secondary bone motion could not be baked from this target clip: {ex.Message}";
+            return false;
+        }
+        if (baked.ChangedSkirtTracks.Length + baked.ChangedTailTracks.Length == 0) return true;
+        int appended = baked.Tracks.Length - trackCount;
+        if (appended > 0 && binding->PartitionIndices.Length != 0)
+        {
+            failure = "Secondary motion requires adding native tracks, but this PAP uses explicit partition bindings. No unverified partition map was invented.";
+            return false;
+        }
+        if (baked.Frames.Length > MaxHavokBytes / sizeof(hkQsTransformf))
+        {
+            failure = "Secondary motion exceeds the supported PAP transform sample budget.";
+            return false;
+        }
+        // Keep unrelated transforms byte-for-byte unchanged. Existing secondary channels retain
+        // their translation/scale and authored rotations as the baseline; only sampled rotations
+        // receive the generated bounded delta. New channels start at the native target rest pose.
+        var generated = new hkQsTransformf[baked.Frames.Length];
+        var changed = baked.ChangedSkirtTracks.Concat(baked.ChangedTailTracks).ToHashSet();
+        for (int frame = 0; frame < frameCount; frame++)
+        {
+            for (int j = 0; j < baked.Tracks.Length; j++)
+            {
+                var value = j < trackCount
+                    ? interleaved->Transforms[frame * trackCount + j]
+                    : patch.TargetSkeleton.ReferencePoseByIndex[baked.Tracks[j]];
+                if (changed.Contains(j))
+                {
+                    var q = baked.Frames[frame * baked.Tracks.Length + j].Rotation;
+                    value.Rotation = new hkQuaternionf { X = q.X, Y = q.Y, Z = q.Z, W = q.W };
+                }
+                generated[frame * baked.Tracks.Length + j] = value;
+            }
+        }
+        if (appended > 0 && animation->AnnotationTracks.Length > 0)
+        {
+            var oldCount = animation->AnnotationTracks.Length;
+            var annotations = new hkaAnnotationTrack[checked(oldCount + appended)];
+            for (var i = 0; i < trackCount; i++) annotations[i] = animation->AnnotationTracks[i];
+            // Appended transform tracks have empty native annotation tracks; float annotations
+            // remain after all transform annotations, in their original order.
+            for (var i = trackCount; i < oldCount; i++) annotations[i + appended] = animation->AnnotationTracks[i];
+            animation->AnnotationTracks = CreateOwnedArray<hkaAnnotationTrack>(annotations, allocatedBuffers);
+        }
+        interleaved->Transforms = CreateOwnedArray<hkQsTransformf>(generated, allocatedBuffers);
+        animation->NumberOfTransformTracks = baked.Tracks.Length;
+        motion = new((nint)animation, baked.Tracks, TransformSampleDigest(interleaved),
+            baked.ChangedSkirtTracks.Length, baked.ChangedTailTracks.Length);
+        return true;
+    }
+
+    private static unsafe string TransformSampleDigest(HkaInterleavedUncompressedAnimation* animation)
+    {
+        // Hash semantic IEEE samples (not unused SIMD padding). Serialization is verified before
+        // registration, including the exact baked channels and every unrelated transform.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<float> values = stackalloc float[10];
+        for (int i = 0; i < animation->Transforms.Length; i++)
+        {
+            var t = animation->Transforms[i];
+            values[0] = t.Translation.X; values[1] = t.Translation.Y; values[2] = t.Translation.Z;
+            values[3] = t.Rotation.X; values[4] = t.Rotation.Y; values[5] = t.Rotation.Z; values[6] = t.Rotation.W;
+            values[7] = t.Scale.X; values[8] = t.Scale.Y; values[9] = t.Scale.Z;
+            for (int j = 0; j < values.Length; j++) if (values[j] == 0f) values[j] = 0f;
+            hash.AppendData(MemoryMarshal.AsBytes(values));
+        }
+        return System.Convert.ToHexString(hash.GetHashAndReset());
     }
 
     private static hkQsTransformf RetargetTransform(hkQsTransformf animated, hkQsTransformf sourceReference, hkQsTransformf targetReference, bool additive)
@@ -1411,7 +1550,7 @@ internal sealed class AnimationPapRetargeter
         return output;
     }
 
-    private unsafe bool TryVerifyMaterializedPap(string rewrittenPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, PapTargetHeader header, int expectedBindingCount, out string failure)
+    private unsafe bool TryVerifyMaterializedPap(string rewrittenPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, PapTargetHeader header, int expectedBindingCount, IReadOnlyList<SecondaryMotionEvidence> secondaryEvidence, out string failure)
     {
         failure = string.Empty;
         var readStatus = TryReadPapContainer(rewrittenPath, out var papContainer, out var readFailure);
@@ -1469,8 +1608,24 @@ internal sealed class AnimationPapRetargeter
                         failure = "The selected target PAP lookup names reference an absent Havok animation index.";
                         return false;
                     }
-                    if (!TryValidatePatchedBindingsInMemory(animationContainer, targetSkeletons, expectedBindingCount, out failure))
+                    if (!TryValidatePatchedBindingsInMemory(animationContainer, targetSkeletons, expectedBindingCount, secondaryEvidence, out failure))
                         return false;
+                    foreach (var evidence in secondaryEvidence)
+                    {
+                        if (evidence.BindingIndex < 0 || evidence.BindingIndex >= animationContainer->Bindings.Length)
+                        {
+                            failure = "Secondary motion verification lost a target animation binding.";
+                            return false;
+                        }
+                        var binding = animationContainer->Bindings[evidence.BindingIndex].ptr;
+                        if (binding == null || !AsSpan(binding->TransformTrackToBoneIndices).SequenceEqual(evidence.Tracks)
+                            || binding->Animation.ptr == null || binding->Animation.ptr->Type != hkaAnimation.AnimationType.InterleavedAnimation
+                            || TransformSampleDigest((HkaInterleavedUncompressedAnimation*)binding->Animation.ptr) != evidence.SampleDigest)
+                        {
+                            failure = "Secondary motion verification did not recover the exact baked target transform keys and binding.";
+                            return false;
+                        }
+                    }
                 }
             }
 
@@ -1561,7 +1716,7 @@ internal sealed class AnimationPapRetargeter
     }
 
 
-    private unsafe bool TryValidatePatchedBindingsInMemory(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, int expectedBindingCount, out string failure)
+    private unsafe bool TryValidatePatchedBindingsInMemory(hkaAnimationContainer* animationContainer, IReadOnlyList<AnimationTargetSkeletonSnapshot> targetSkeletons, int expectedBindingCount, IReadOnlyList<SecondaryMotionEvidence> secondaryEvidence, out string failure)
     {
         failure = string.Empty;
 
@@ -1642,6 +1797,7 @@ internal sealed class AnimationPapRetargeter
                 return false;
             }
             var motion = (HkaInterleavedUncompressedAnimation*)binding->Animation.ptr;
+            var preserved = secondaryEvidence.FirstOrDefault(e => e.BindingIndex == bindingIndex && e.PreserveAuthoredPose);
             for (int i = 0; i < tracks.Length; i++)
             {
                 var boneIndex = tracks[i];
@@ -1650,7 +1806,7 @@ internal sealed class AnimationPapRetargeter
                     failure = $"Patched PAP binding {bindingIndex} still referenced target bone index {boneIndex} outside skeleton '{targetSkeleton.SkeletonName}'";
                     return false;
                 }
-                if (boneIndex < 0) continue;
+                if (boneIndex < 0 || (preserved is not null && i < preserved.BaseTrackCount)) continue;
                 if (boneIndex >= targetSkeleton.ReferencePoseByIndex.Count)
                 {
                     failure = $"Patched PAP binding {bindingIndex} has no target reference scale for bone {boneIndex}.";

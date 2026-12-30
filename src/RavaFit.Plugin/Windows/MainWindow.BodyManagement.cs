@@ -164,6 +164,43 @@ internal sealed partial class MainWindow
             ? available : available.Where(variant => string.Equals(BodyFamily(variant), chosen, StringComparison.OrdinalIgnoreCase)).ToArray();
     }
 
+    internal void OnAssetsActivated()
+    {
+        // Rebind selections to the newly installed catalogue paths; retaining
+        // an object from the previous catalogue can fit against stale assets.
+        BodyVariantInfo? Rebind(BodyVariantInfo? selected)
+        {
+            if (selected is null) return null;
+            var key = _plugin.Bodies.BodyKey(selected);
+            return _plugin.Bodies.ForSlot(selected.Slot).FirstOrDefault(candidate =>
+                string.Equals(_plugin.Bodies.BodyKey(candidate), key, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(candidate.VariantId, selected.VariantId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        foreach (var row in _outfitRows.Values.Concat(_swapRows.Values))
+        {
+            row.Source = Rebind(row.Source);
+            row.Target = Rebind(row.Target);
+            if (row.Source is null) row.SourceUserOverride = false;
+        }
+        foreach (var row in _accessoryRows.Values.Concat(_swapAccessoryRows.Values))
+            foreach (var slot in BodySlots.All)
+            {
+                row.Sources[slot] = Rebind(row.Sources[slot]);
+                row.Targets[slot] = Rebind(row.Targets[slot]);
+                if (row.Sources[slot] is null) row.SourceUserOverrides.Remove(slot);
+            }
+        _customisePiercingBody = Rebind(_customisePiercingBody);
+        OnBodyAvailabilityChanged();
+        ResetCustomisePreviewData();
+        _customiseParts = [];
+        _customiseSelectedParts.Clear();
+        _customisePartToggleNames.Clear();
+        _customisePartColourSlots.Clear();
+        _customiseNextColourSlot = 0;
+        _customiseInspectionComplete = false;
+    }
+
     private void OnBodyAvailabilityChanged()
     {
         // Manual selections remain when enabled; invalid or inferred selections

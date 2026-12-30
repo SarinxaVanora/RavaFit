@@ -105,11 +105,23 @@ public static partial class AnimationPathPlan
         }
     }
 
+    public static string PathRole(string path)
+    {
+        var normalized = Normalize(path);
+        var file = Path.GetFileName(normalized);
+        if (normalized.Contains("/emote_ajust/", StringComparison.Ordinal)) return "adjustment";
+        if (file.StartsWith("u_", StringComparison.Ordinal)) return "upper";
+        if (file.StartsWith("add_", StringComparison.Ordinal)) return "additive";
+        if (file.StartsWith("j_", StringComparison.Ordinal)) return "ground";
+        if (file.StartsWith("s_", StringComparison.Ordinal)) return "chair";
+        if (file.StartsWith("b_", StringComparison.Ordinal)) return "battle";
+        return "full";
+    }
+
     private static string Phase(string path)
     {
-        // XIV emotes may have a full-body PAP and its upper-body u_ companion.
-        // Keep those roles distinct, even when both are unphased motion files.
-        var role = Path.GetFileName(path).StartsWith("u_", StringComparison.OrdinalIgnoreCase) ? "upper:" : "full:";
+        // Preserve standing, upper-body, additive, seated and adjustment roles.
+        var role = PathRole(path) + ":";
         foreach (var phase in new[] { "start", "loop", "end", "stop" })
             if (path.EndsWith("_" + phase + ".pap", StringComparison.Ordinal)) return role + phase;
         return role + "single";

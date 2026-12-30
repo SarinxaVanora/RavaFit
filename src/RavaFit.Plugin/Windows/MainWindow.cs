@@ -130,6 +130,8 @@ internal sealed partial class MainWindow : Window, IDisposable
     private string? _animationSourceRaceOverride;
     private string? _animationTargetRaceOverride;
     private string _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
+    private bool _animationSkirtPhysics;
+    private bool _animationTailPhysics;
     private string _animationSourceSkeletonId = AnimationSkeletonService.StandardChoiceId;
     private string _convertSourceSkeletonId = SkeletonLibrary.Resolved;
     private string _convertTargetSkeletonId = SkeletonLibrary.BodyRig;
@@ -225,6 +227,11 @@ internal sealed partial class MainWindow : Window, IDisposable
     private bool _resetScrollThisFrame;
     private double _conversionBusyStartedAt = -1d;
 
+    internal bool AssetDependentOperationInProgress => _bodyImportBusy || _rigImportBusy
+        || _customiseInspecting || _customisePiercingBodiesLoading
+        || _outfitRows.Values.Concat(_swapRows.Values).Any(row => row.Analysing)
+        || _accessoryRows.Values.Concat(_swapAccessoryRows.Values).Any(row => row.Analysing);
+
     public MainWindow(Plugin plugin)
         : base("RavaFit##MainWindow")
     {
@@ -257,7 +264,13 @@ internal sealed partial class MainWindow : Window, IDisposable
         while (_uiActions.TryDequeue(out var uiAction))
             uiAction();
 
-        ReconcileSelectedPenumbraMod();
+        // An asset check does not block ordinary operations. During actual
+        // installation, don't launch fresh analysis/preview work.
+        if (!_plugin.Assets.GetStatus().Busy)
+        {
+            ReconcileSelectedPenumbraMod();
+            if (_plugin.Solver.Ready) RefreshBodyAnalyses(_currentTab);
+        }
         _resetScrollThisFrame = _resetScrollNextFrame;
         _resetScrollNextFrame = false;
         if (_plugin.Conversion.Busy)
@@ -309,7 +322,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         if (_currentTab == tab) return;
         _currentTab = tab;
         RequestScrollTop();
-        RefreshBodyAnalyses(tab);
+        if (!_plugin.Assets.GetStatus().Busy && _plugin.Solver.Ready) RefreshBodyAnalyses(tab);
     }
 
     private void ActivateCustomiseSubTab(CustomiseSubTab tab)
@@ -373,11 +386,19 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         var assets = _plugin.Assets.GetStatus();
         if (assets.Ready && !assets.Busy && !assets.UpdateAvailable && string.IsNullOrWhiteSpace(assets.LastError))
+        {
+            using (ImRaii.Disabled(assets.Checking || !RavaFitDistribution.IsConfigured))
+            {
+                if (ImGui.SmallButton(assets.Checking ? "Checking for asset updates..." : "Check for asset updates"))
+                    _ = _plugin.Assets.RefreshManifestAsync();
+            }
+            ImGuiHelpers.ScaledDummy(3f);
             return;
+        }
 
         using (RavaFitUiChrome.BeginCard("##RavaFitAssetSetupCard", 195f * ImGuiHelpers.GlobalScale, allowScroll: false))
         {
-            ImGui.TextUnformatted(assets.Stage);
+            ImGui.TextUnformatted(assets.Checking ? "Checking GitHub..." : assets.Stage);
             if (!string.IsNullOrWhiteSpace(assets.Detail))
                 RavaFitUiChrome.DrawMutedWrappedText(assets.Detail);
 
@@ -400,18 +421,19 @@ internal sealed partial class MainWindow : Window, IDisposable
             if (!assets.Busy)
             {
                 ImGuiHelpers.ScaledDummy(7f);
-                var label = !assets.Ready ? "Install RavaFit assets" : assets.UpdateAvailable ? "Update RavaFit assets" : "Retry asset check";
-                using (ImRaii.Disabled(!_plugin.AssetUpdateSafe || !RavaFitDistribution.IsConfigured))
+                var install = assets.UpdateAvailable || (!assets.Ready && !string.IsNullOrWhiteSpace(assets.RemoteRuntimeVersion));
+                var label = assets.Checking ? "Checking GitHub..." : install ? (assets.Ready ? "Update RavaFit assets" : "Install RavaFit assets") : "Retry asset check";
+                using (ImRaii.Disabled(assets.Checking || (install && !_plugin.AssetUpdateSafe) || !RavaFitDistribution.IsConfigured))
                 {
                     if (ImGui.Button(label, new Vector2(-1f, 32f * ImGuiHelpers.GlobalScale)))
                     {
-                        if (assets.UpdateAvailable || !assets.Ready)
+                        if (install)
                             _ = _plugin.Assets.InstallAvailableAsync();
                         else
                             _ = _plugin.Assets.RefreshManifestAsync();
                     }
                 }
-                if (!_plugin.AssetUpdateSafe)
+                if (install && !_plugin.AssetUpdateSafe)
                     RavaFitUiChrome.DrawMutedWrappedText("Finish the current RavaFit operation before changing runtime assets.");
                 else if (!RavaFitDistribution.IsConfigured)
                     RavaFitUiChrome.DrawMutedWrappedText("Set the GitHub manifest URL in RavaFitDistribution.cs, then rebuild the plugin.");
@@ -1943,7 +1965,14 @@ internal sealed partial class MainWindow : Window, IDisposable
                 ImGui.EndTable();
             }
             DrawAnimationRedirectPreview();
-            RavaFitUiChrome.DrawMutedWrappedText("Scale keys are normalized to the selected target skeleton; rotation and translation motion are retargeted.");
+            using (ImRaii.Disabled(_plugin.AnimationPort.Busy))
+            {
+                ImGui.Checkbox("Add skirt physics to animation", ref _animationSkirtPhysics);
+                ImGui.Checkbox("Add tail physics to animation", ref _animationTailPhysics);
+            }
+            if (_animationSkirtPhysics || _animationTailPhysics)
+                RavaFitUiChrome.DrawMutedWrappedText("Bakes native skirt/tail bone motion from the selected full-body clip. Requires a compatible animated target rig; this does not simulate garment mesh collisions.");
+            RavaFitUiChrome.DrawMutedWrappedText("Retargeting normalizes scale keys to the target skeleton. Physics-only baking on the same native rig keeps authored transforms.");
             if (!_animationUseVanilla) DrawCreatorPermissionsNotice();
             if (LalafellContentGuard.IsLalafell(GetAnimationTargetIdentity()))
             {
@@ -2407,6 +2436,8 @@ internal sealed partial class MainWindow : Window, IDisposable
         var skeleton = _animationSkeletonChoiceId;
         var authoredSkeleton = _animationSourceSkeletonId;
         var targetPaths = GetExplicitAnimationTargetPaths()?.ToArray();
+        var secondaryMotion = (_animationSkirtPhysics ? RavaFit.Core.Animation.SecondaryMotionOptions.Skirt : RavaFit.Core.Animation.SecondaryMotionOptions.None)
+            | (_animationTailPhysics ? RavaFit.Core.Animation.SecondaryMotionOptions.Tail : RavaFit.Core.Animation.SecondaryMotionOptions.None);
         if (_animationUseVanilla)
         {
             if (_vanillaAnimation is null || GetSelectedVanillaAnimationVariant() is not { } variant) return;
@@ -2414,8 +2445,10 @@ internal sealed partial class MainWindow : Window, IDisposable
             var familyName = _vanillaAnimation.Name;
             _ = RunUiTask(async () =>
             {
-                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName, targetPaths).ConfigureAwait(false);
-                _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'.", false));
+                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName, targetPaths, secondaryMotion: secondaryMotion).ConfigureAwait(false);
+                _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'." + (result.SkirtTracks + result.TailTracks > 0
+                    ? $" Baked {result.SkirtTracks} skirt and {result.TailTracks} tail transform tracks."
+                        + (result.SecondaryMotionPartialPaps > 0 ? $" {result.SecondaryMotionPartialPaps} PAP(s) lacked one or more supported motion channels (e.g. upper-body companion)." : "") : ""), false));
             });
             return;
         }
@@ -2423,8 +2456,10 @@ internal sealed partial class MainWindow : Window, IDisposable
         var mod = _selectedMod;
         _ = RunUiTask(async () =>
         {
-            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton, targetPaths, sourceSkeletonChoiceId: authoredSkeleton).ConfigureAwait(false);
-            _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'.", false));
+            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton, targetPaths, sourceSkeletonChoiceId: authoredSkeleton, secondaryMotion: secondaryMotion).ConfigureAwait(false);
+            _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'." + (result.SkirtTracks + result.TailTracks > 0
+                    ? $" Baked {result.SkirtTracks} skirt and {result.TailTracks} tail transform tracks."
+                        + (result.SecondaryMotionPartialPaps > 0 ? $" {result.SecondaryMotionPartialPaps} PAP(s) lacked one or more supported motion channels (e.g. upper-body companion)." : "") : ""), false));
         });
     }
 

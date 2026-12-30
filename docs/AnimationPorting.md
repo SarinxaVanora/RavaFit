@@ -15,3 +15,20 @@ An offline build can verify the managed transform/header/redirect logic, but the
 3. Convert freshly from the game's untouched source animation; do not use a previous converted PAP as input.
 4. Inspect the generated mod's redirects, enable it for the selected Viera actor's collection, and redraw/replay the emote.
 5. Confirm the motion changes, both full and upper variants work, and the target body's proportions stay intact. Repeat with another target animation selection to confirm the output replaces that named emote.
+
+
+### Player emote catalogue
+
+The installation's live Emote and ActionTimeline sheets define the named emote catalogue, including dances and special emotes. The resolver uses actual installed exact player-body PAP paths, follows reachable animation references in TMB actor tracks where available, and discovers job-specific roots from the same game sheet. Whole-emote selections preserve the complete resolved path set; separately labelled standing/seated/upper/additive and explicit start/loop/end choices expose valid replacements for narrower mods. A selected catalogue path set is not expanded by filename similarity; in particular, a single motion cannot accidentally capture another named emote's start/loop variants. Target race and PAP headers/lookup tables remain validated by the conversion path.
+
+Face-only expressions (face-specific skeleton paths rather than a0001 player body PAPs), missing exact race assets and incompatible target headers are not claimed as ported; these require different skeleton support. The live catalogue status reports how many named rows resolved. The TMLB chunk/offset interpretation was independently checked against the MIT-licensed VFXEditor TMB format definitions; tests use synthetic timeline bytes and real sheet key patterns, not copyrighted game animation payloads.
+
+## Optional secondary bone physics
+
+Enable **Add skirt physics to animation** and/or **Add tail physics to animation** before pressing Port animations. You may select the same race, native skeleton and replacement animation to bake physics without a race change. On the same exact rig, original authored translation, scale, float and unrelated rotation channels are preserved. Across races the existing reference-pose retarget and scale normalization still apply.
+
+RavaFit evaluates decoded target pose samples, simulates damped inertia for native articulated skirt (`j_sk_*`) and tail (`j_sippo_*` / `j_tail_*`) chains driven by actual animated pelvis/root movement, with a moving-thigh capsule proximity force for skirts and gravity-relative rest sag for tails. It adds bounded rotation keys to existing secondary tracks or creates missing tracks on the target skeleton, while keeping native bone lengths. Generated displacement and slope fade to zero at both clip boundaries, so a closed source loop remains closed and the authored transition endpoints are not disturbed. This is rig-based secondary motion, not a garment mesh cloth simulation or a guarantee of no clipping.
+
+The output mod is labelled with the requested physics. Upper-body `u_*` companions are retained without adding lower-body channels, and additive-only/static/unsupported clips do not invent motion. If any requested channel has no applicable animated native chain across the selected PAPs, RavaFit reports that and does not register a false-success mod. Adding missing tracks to explicitly partition-bound PAPs currently fails closed, since an exact target partition map is not available. Successful conversion reports the number of baked tracks and any PAPs without all requested channels. The native Havok materialization reload verifies the baked track binding and every semantic transform sample before the new mod can be registered.
+
+Offline tests exercise the actual deterministic transform baker using synthetic native-named hierarchies; real Havok decompression/serialization and playback require FFXIV/Dalamud. In game, test rotating/walking hip movement, skirt leg motion and tail swing on an appropriate native race; confirm unrelated body/face motion and the loop boundary are unchanged.

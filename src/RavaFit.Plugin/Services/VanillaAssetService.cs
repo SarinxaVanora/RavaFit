@@ -1,4 +1,3 @@
-using System.Collections;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -8,6 +7,7 @@ using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using Lumina.Excel.Sheets;
 using RavaFit.Core.Models;
+using RavaFit.Core.Animation;
 using RavaFit.Services.Animation;
 
 namespace RavaFit.Services;
@@ -40,14 +40,6 @@ internal sealed record VanillaAnimationAsset(string Id, string Name, string Cate
 
 internal sealed class VanillaAssetService
 {
-    private static readonly string[] JobAnimationRoots =
-    [
-        "bt_2ax_emp", "bt_swd_sld", "bt_2gb_emp", "bt_2sw_emp", "bt_2gl_emp", "bt_2ff_emp",
-        "bt_2bk_emp", "bt_stf_sld", "bt_2gn_emp", "bt_chk_chk", "bt_2bw_emp", "bt_2kt_emp",
-        "bt_2sp_emp", "bt_clw_clw", "bt_dgr_dgr", "bt_2km_emp", "bt_2rp_emp", "bt_jst_sld",
-        "bt_rod_emp", "bt_brs_plt", "bt_bld_bld",
-    ];
-
     private readonly IDataManager _dataManager;
     private readonly PenumbraService _penumbra;
     private readonly object _catalogueGate = new();
@@ -229,45 +221,53 @@ internal sealed class VanillaAssetService
             var manifestCandidates = 0;
             var manifestAccepted = 0;
 
+            // Read the installed game's whole Emote and ActionTimeline sheets using the
+            // typed Lumina links. Do not limit the catalogue to a shipped PAP manifest.
+            var resolver = new PlayerEmoteCatalogue(_dataManager.FileExists,
+                path => _dataManager.GetFile(path)?.Data,
+                _dataManager.GetExcelSheet<ActionTimeline>().Select(timeline => timeline.Key.ExtractText()));
+            var emotes = new List<PlayerEmoteDefinition>();
             foreach (var emote in _dataManager.GetExcelSheet<Emote>())
             {
-                string name;
-                try { name = emote.Name.ExtractText().Trim(); }
-                catch { continue; }
+                var name = emote.Name.ExtractText().Trim();
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 scannedEmotes++;
-
-                var builder = new VanillaAnimationFamilyBuilder($"emote:{emote.RowId}", name, "Emote");
-                var searchParts = new List<string> { name };
-                var command = TryGetEmoteCommand(emote);
-                if (!string.IsNullOrWhiteSpace(command)) searchParts.Add(command);
-
-                foreach (var timeline in EnumerateEmoteActionTimelines(emote))
+                var command = emote.TextCommand.ValueNullable?.Command.ExtractText() ?? string.Empty;
+                var timelines = new List<PlayerEmoteTimeline>();
+                foreach (var reference in emote.ActionTimeline)
+                    if (reference.ValueNullable is { } timeline)
+                        timelines.Add(new PlayerEmoteTimeline(timeline.Key.ExtractText(),
+                            timeline.LoadType, timeline.ActionTimelineIDMode));
+                emotes.Add(new PlayerEmoteDefinition(emote.RowId, name, command, timelines));
+            }
+            foreach (var emote in emotes)
+            {
+                // Some named rows are different playback contexts of the same command
+                // (e.g. targeted and untargeted). Make the visible names distinguishable.
+                var definition = emote;
+                if (emotes.Count(other => string.Equals(other.Name, emote.Name, StringComparison.CurrentCultureIgnoreCase)) > 1)
                 {
-                    var key = ReadableText(GetMemberValue(timeline, "Key"));
-                    if (string.IsNullOrWhiteSpace(key)) continue;
-                    searchParts.Add(key);
-                    if (!TryResolveEmotePapRelatives(timeline, key, out var relatives)) continue;
-
-                    foreach (var relative in relatives)
-                    {
-                        foreach (var path in ResolveHumanPapCandidatePaths(relative))
-                        {
-                            var sourceRaceCode = ExtractRaceCode(path);
-                            if (sourceRaceCode is null || CharacterRaceCatalog.FromCode(sourceRaceCode) is null) continue;
-                            foreach (var sibling in ExpandAnimationPhaseFamily(path))
-                            {
-                                builder.Add(sourceRaceCode, sibling);
-                                emotePapFamilies.Add(GetAnimationPhaseFamilyKey(sibling));
-                            }
-                        }
-                    }
+                    var context = !string.IsNullOrWhiteSpace(emote.Command) ? emote.Command
+                        : emote.Timelines.FirstOrDefault(timeline => !string.IsNullOrWhiteSpace(timeline.Key))?.Key ?? $"#{emote.RowId}";
+                    definition = emote with { Name = $"{emote.Name} · {context}" };
                 }
-
-                if (!builder.HasPaths) continue;
-                builder.SearchText = string.Join(' ', searchParts.Distinct(StringComparer.OrdinalIgnoreCase));
-                families[builder.Id] = builder;
+                var selections = resolver.Resolve(definition);
+                if (selections.Count == 0) continue;
                 resolvedEmotes++;
+                foreach (var selection in selections)
+                {
+                    var builder = new VanillaAnimationFamilyBuilder(selection.Id, selection.Name, "Emote")
+                    {
+                        SearchText = selection.SearchText,
+                    };
+                    foreach (var (race, paths) in selection.PathsByRace)
+                    foreach (var path in paths)
+                    {
+                        builder.Add(race, path);
+                        emotePapFamilies.Add(GetAnimationPhaseFamilyKey(path));
+                    }
+                    families[builder.Id] = builder;
+                }
             }
 
             SeedVfxEditorCharacterPapFamilies(families);
@@ -311,7 +311,7 @@ internal sealed class VanillaAssetService
                 .ThenBy(asset => asset.Id, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            AnimationCatalogueStatus = $"Built {_animations.Count:N0} emote/idle/pose/movement families: {resolvedEmotes:N0}/{scannedEmotes:N0} named XIV emotes, resident Character PAP families, plus {manifestAccepted:N0} verified common PAP variants from {manifestCandidates:N0} manifest candidates. Combat, interaction, activity, crafting, gathering and performance families are excluded.";
+            AnimationCatalogueStatus = $"Built {_animations.Count:N0} emote/idle/pose/movement selections: {resolvedEmotes:N0}/{scannedEmotes:N0} named XIV emotes have exact player-body PAPs, including explicit motion roles/phases; plus resident Character PAP families and {manifestAccepted:N0} verified common PAP variants from {manifestCandidates:N0} manifest candidates. Face-only expressions and missing exact player-body paths are excluded; replacement choices additionally validate each requested target PAP header.";
             return _animations;
         }
     }
@@ -479,30 +479,6 @@ internal sealed class VanillaAssetService
         return int.MaxValue;
     }
 
-    private static string TryGetEmoteCommand(Emote emote)
-    {
-        try
-        {
-            var textCommand = ResolveRowReference(GetMemberValue(emote, "TextCommand"));
-            return ReadableText(GetMemberValue(textCommand, "Command"));
-        }
-        catch
-        {
-            return string.Empty;
-        }
-    }
-
-    private static IEnumerable<object> EnumerateEmoteActionTimelines(Emote emote)
-    {
-        var value = GetMemberValue(emote, "ActionTimeline");
-        if (value is not IEnumerable enumerable || value is string) yield break;
-        foreach (var item in enumerable)
-        {
-            var timeline = ResolveRowReference(item);
-            if (timeline is not null) yield return timeline;
-        }
-    }
-
     private IEnumerable<string> ExpandAnimationPhaseFamily(string selectedGamePath)
     {
         var normalized = CollapseGamePath(selectedGamePath);
@@ -564,11 +540,6 @@ internal sealed class VanillaAssetService
         if (slash <= 0) return false;
         var root = relative[..slash];
         var rest = relative[(slash + 1)..];
-
-        if (JobAnimationRoots.Contains(root, StringComparer.OrdinalIgnoreCase)
-            || string.Equals(root, "bt_nin_nin", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(root, "bt_stf_sld", StringComparison.OrdinalIgnoreCase))
-            return false;
 
         if (!string.Equals(root, "bt_common", StringComparison.OrdinalIgnoreCase)) return false;
         if (rest.StartsWith("pc_contentsaction/", StringComparison.OrdinalIgnoreCase)
@@ -652,8 +623,10 @@ internal sealed class VanillaAssetService
             var start = BuildCharacterPapPath(race.Code, $"bt_common/{relativeBase}_start.pap");
             var loop = BuildCharacterPapPath(race.Code, $"bt_common/{relativeBase}_loop.pap");
             if (!_dataManager.FileExists(start) || !_dataManager.FileExists(loop)) continue;
-            builder.Add(race.Code, start);
-            builder.Add(race.Code, loop);
+            foreach (var phase in ExpandAnimationPhaseFamily(start))
+                builder.Add(race.Code, phase);
+            foreach (var phase in ExpandAnimationPhaseFamily(loop))
+                builder.Add(race.Code, phase);
         }
         AddBuiltFamily(families, builder);
     }
@@ -667,7 +640,7 @@ internal sealed class VanillaAssetService
     }
 
     private static string BuildCharacterPapPath(string raceCode, string relative)
-        => $"chara/human/{raceCode}/animation/a0001/{relative}";
+        => $"chara/human/c{raceCode}/animation/a0001/{relative}";
 
     private static void AddBuiltFamily(Dictionary<string, VanillaAnimationFamilyBuilder> families, VanillaAnimationFamilyBuilder builder)
     {
@@ -710,81 +683,6 @@ internal sealed class VanillaAssetService
         value = string.Join(' ', value.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Select(word => word.Length == 1 ? word.ToUpperInvariant() : char.ToUpperInvariant(word[0]) + word[1..]));
         return string.IsNullOrWhiteSpace(prefix) ? value : $"{prefix} {value}";
-    }
-
-    private static bool TryResolveEmotePapRelatives(object timeline, string rawKey, out IReadOnlyList<string> relatives)
-    {
-        var output = new List<string>();
-        relatives = output;
-        var key = NormalizeEmbeddedPath(rawKey);
-        if (string.IsNullOrWhiteSpace(key) || key.Contains("[skl_id]", StringComparison.OrdinalIgnoreCase)) return true;
-        if (key.EndsWith(".pap", StringComparison.OrdinalIgnoreCase)) key = key[..^4];
-        if (key.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase)) key = key[..^4];
-
-        if (!TryUInt64(GetMemberValue(timeline, "LoadType"), out var loadType))
-            return false;
-
-        switch (loadType)
-        {
-            case 2:
-                output.Add($"bt_common/{key}.pap");
-                return true;
-            case 1:
-                foreach (var root in JobAnimationRoots) output.Add($"{root}/{key}.pap");
-                return true;
-            case 0:
-                if (!key.StartsWith("facial/pose/", StringComparison.OrdinalIgnoreCase))
-                    output.Add($"bt_common/{key}.pap");
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    private IEnumerable<string> ResolveHumanPapCandidatePaths(string raw)
-    {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void AddIfPresent(string value)
-        {
-            var clean = CollapseGamePath(value);
-            if (clean.Length == 0 || !XivAnimationSkeletonIdentity.IsHumanPlayerAnimationPapGamePath(clean)) return;
-            if (_dataManager.FileExists(clean)) seen.Add(clean);
-        }
-
-        var direct = NormalizePapCandidate(raw);
-        if (direct is not null) AddIfPresent(direct);
-
-        var relative = NormalizeEmbeddedPath(raw);
-        if (relative.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase))
-            relative = relative[..^4] + ".pap";
-        else if (!relative.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))
-            relative += ".pap";
-
-        var humanMarker = Regex.Match(relative, @"(?:^|/)c\d{4}/(?<rest>animation/.+\.pap)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        if (humanMarker.Success) relative = humanMarker.Groups["rest"].Value;
-        if (relative.StartsWith("animation/a0001/", StringComparison.OrdinalIgnoreCase))
-            relative = relative["animation/a0001/".Length..];
-        else if (relative.StartsWith("a0001/", StringComparison.OrdinalIgnoreCase))
-            relative = relative["a0001/".Length..];
-
-        foreach (var race in CharacterRaceCatalog.All)
-        {
-            var rooted = relative.StartsWith("bt_", StringComparison.OrdinalIgnoreCase) ? relative : $"bt_common/{relative}";
-            AddIfPresent($"chara/human/c{race.Code}/animation/a0001/{rooted}");
-        }
-
-        return seen;
-    }
-
-    private static string? NormalizePapCandidate(string raw)
-    {
-        var value = NormalizeEmbeddedPath(raw);
-        var marker = value.IndexOf("chara/human/c", StringComparison.OrdinalIgnoreCase);
-        if (marker >= 0) return CollapseGamePath(value[marker..]);
-        marker = value.IndexOf("human/c", StringComparison.OrdinalIgnoreCase);
-        if (marker >= 0) return CollapseGamePath("chara/" + value[marker..]);
-        var match = Regex.Match(value, @"(?:^|/)c(?<race>\d{4})/(?<rest>[a-z0-9_./-]+\.pap)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        return match.Success ? CollapseGamePath($"chara/human/c{match.Groups["race"].Value}/{match.Groups["rest"].Value}") : null;
     }
 
     private static string CollapseGamePath(string value)
@@ -833,8 +731,6 @@ internal sealed class VanillaAssetService
         var match = Regex.Match(gamePath, @"(?:^|/)c(?<race>\d{4})(?:/|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         return match.Success ? match.Groups["race"].Value : null;
     }
-
-    private static string NormalizeEmbeddedPath(string value) => value.Trim().Trim('\0').Replace('\\', '/').TrimStart('/').ToLowerInvariant();
 
     private static IEnumerable<string> ResolveAccessorySlots(object? slotCategory)
     {
@@ -920,12 +816,6 @@ internal sealed class VanillaAssetService
             return true;
         }
         catch { number = 0; return false; }
-    }
-
-    private static string ReadableText(object? value)
-    {
-        var text = value?.ToString()?.Trim() ?? string.Empty;
-        return text.Replace("\0", string.Empty).Trim();
     }
 
     private static string SanitiseDisplayName(string value)

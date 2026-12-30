@@ -1,0 +1,182 @@
+using System.Numerics;
+using RavaFit.Core.Animation;
+using Pose = RavaFit.Core.Animation.AnimationRetargetMath.Pose;
+using Xunit;
+
+namespace RavaFit.Core.Tests;
+
+public sealed class SecondaryMotionTests
+{
+    private const int Frames = 121;
+    private const float Duration = 2f;
+    private static Pose P(float x = 0, float y = 0, float z = 0)
+        => new(new(x, y, z), Quaternion.Identity, Vector3.One);
+
+    // Native naming and a complete synthetic hierarchy. No protected game animation bytes.
+    private static readonly string[] Names =
+    [
+        "n_root", "j_kosi", "j_asi_a_l", "j_asi_c_l", "j_asi_a_r", "j_asi_c_r",
+        "j_sk_f_a", "j_sk_f_b", "j_sippo_a", "j_sippo_b", "j_sippo_c", "j_sebo_a",
+        "j_tailored_custom", "n_tail",
+    ];
+    private static readonly short[] Parents = [-1, 0, 1, 2, 1, 4, 1, 6, 1, 8, 9, 1, 1, 1];
+    private static readonly Pose[] Rest =
+    [
+        P(), P(0, 1, 0), P(-.12f, 0, 0), P(0, -.42f, 0), P(.12f, 0, 0), P(0, -.42f, 0),
+        P(0, -.06f, .13f), P(0, -.28f, 0), P(0, -.02f, -.16f), P(0, -.02f, -.21f),
+        P(0, -.02f, -.18f), P(0, .22f, 0), P(0, .03f, -.03f), P(0, .02f, -.03f),
+    ];
+
+    private static Pose[] Clip(short[] tracks, bool moving = true, bool rootLinearOnly = false)
+    {
+        var data = new Pose[Frames * tracks.Length];
+        for (int i = 0; i < Frames; i++)
+        {
+            var phase = 2 * MathF.PI * i / (Frames - 1);
+            for (int j = 0; j < tracks.Length; j++)
+            {
+                int bone = tracks[j];
+                var p = bone < 0 ? P(8, 9, 10) : Rest[bone];
+                if (moving)
+                {
+                    if (bone == 0 && rootLinearOnly)
+                        p = p with { Translation = new Vector3(i * .01f, 0, 0) };
+                    if (!rootLinearOnly)
+                    {
+                        if (bone == 1)
+                            p = p with { Translation = p.Translation + new Vector3(.08f * MathF.Sin(phase), 0, 0),
+                                Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, .35f * MathF.Sin(phase)) };
+                        if (bone == 2 || bone == 4)
+                            p = p with { Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitX, (bone == 2 ? .7f : -.7f) * MathF.Sin(phase)) };
+                        if (bone == 11)
+                            p = p with { Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, .15f * MathF.Sin(phase)),
+                                Scale = new Vector3(.9f, 1.1f, 1f) };
+                        if (bone == 8)
+                            p = p with { Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitX, .15f * MathF.Sin(phase)),
+                                Scale = new Vector3(.98f, 1.02f, 1f) };
+                    }
+                }
+                data[i * tracks.Length + j] = p;
+            }
+        }
+        return data;
+    }
+
+    [Fact]
+    public void RealPoseDrivingBakesMissingNativeSkirtAndTailTracksWithoutChangingUnrelatedKeys()
+    {
+        short[] tracks = [0, 1, 2, 4, 8, 11, -1];
+        var frames = Clip(tracks);
+        var output = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, frames, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail);
+        Assert.NotEmpty(output.ChangedSkirtTracks);
+        Assert.NotEmpty(output.ChangedTailTracks);
+        Assert.True(output.AddedTracks(tracks.Length) > 0);
+        Assert.Equal(tracks, output.Tracks.Take(tracks.Length));
+        Assert.DoesNotContain((short)12, output.Tracks);
+        Assert.DoesNotContain((short)13, output.Tracks);
+        Assert.DoesNotContain(output.ChangedSkirtTracks, index => !Names[output.Tracks[index]].StartsWith("j_sk_"));
+        Assert.DoesNotContain(output.ChangedTailTracks, index => !Names[output.Tracks[index]].StartsWith("j_sippo_"));
+
+        for (int frame = 0; frame < Frames; frame++)
+        {
+            // All channels except the explicitly requested native secondary rotation tracks remain
+            // bit-identical to the baseline, including unbound keys, translation and authored scale.
+            for (int j = 0; j < tracks.Length; j++)
+            {
+                var a = frames[frame * tracks.Length + j];
+                var b = output.Frames[frame * output.Tracks.Length + j];
+                Assert.Equal(a.Translation, b.Translation);
+                Assert.Equal(a.Scale, b.Scale);
+                if (tracks[j] != 8) Assert.Equal(a.Rotation, b.Rotation);
+            }
+
+            foreach (int j in output.ChangedSkirtTracks.Concat(output.ChangedTailTracks))
+            {
+                var bone = output.Tracks[j];
+                var actual = output.Frames[frame * output.Tracks.Length + j];
+                var prior = j < tracks.Length ? frames[frame * tracks.Length + j] : Rest[bone];
+                Assert.Equal(prior.Translation, actual.Translation);
+                Assert.Equal(prior.Scale, actual.Scale);
+                var angle = 2f * MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(Quaternion.Normalize(prior.Rotation), actual.Rotation)), 0f, 1f));
+                Assert.InRange(angle, 0f, 24.1f * MathF.PI / 180f);
+                if (frame == 0 || frame == Frames - 1) Assert.Equal(prior.Rotation, actual.Rotation);
+            }
+        }
+
+        var repeated = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, frames, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail);
+        Assert.Equal(output.Tracks, repeated.Tracks);
+        Assert.Equal(output.Frames, repeated.Frames);
+        Assert.Equal(output.ChangedSkirtTracks, repeated.ChangedSkirtTracks);
+        Assert.Equal(output.ChangedTailTracks, repeated.ChangedTailTracks);
+    }
+
+    [Theory]
+    [InlineData(SecondaryMotionOptions.Skirt)]
+    [InlineData(SecondaryMotionOptions.Tail)]
+    public void IndependentOptionsDoNotModifyOtherChains(SecondaryMotionOptions option)
+    {
+        short[] tracks = [0, 1, 2, 4, 6, 8, 11];
+        var frames = Clip(tracks);
+        var output = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, frames, Frames, Duration, option);
+        if (option == SecondaryMotionOptions.Skirt)
+        {
+            Assert.NotEmpty(output.ChangedSkirtTracks);
+            Assert.Empty(output.ChangedTailTracks);
+            Assert.DoesNotContain((short)9, output.Tracks);
+        }
+        else
+        {
+            Assert.NotEmpty(output.ChangedTailTracks);
+            Assert.Empty(output.ChangedSkirtTracks);
+            Assert.DoesNotContain((short)7, output.Tracks);
+        }
+        var untouched = option == SecondaryMotionOptions.Skirt ? 5 : 4;
+        for (int f = 0; f < Frames; f++)
+            Assert.Equal(frames[f * tracks.Length + untouched], output.Frames[f * output.Tracks.Length + untouched]);
+    }
+
+    [Fact]
+    public void StaticOrUnobservedLowerBodyAndLinearRootMotionDoNotInventWobble()
+    {
+        short[] full = [0, 1, 2, 4, 11];
+        var still = Clip(full, moving: false);
+        var output = SecondaryMotionBaker.Bake(Names, Parents, Rest, full, still, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail);
+        Assert.Same(still, output.Frames);
+        Assert.Empty(output.ChangedSkirtTracks);
+        Assert.Empty(output.ChangedTailTracks);
+
+        var upper = new short[] { 11 };
+        var upperKeys = Clip(upper);
+        output = SecondaryMotionBaker.Bake(Names, Parents, Rest, upper, upperKeys, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail);
+        Assert.Same(upperKeys, output.Frames);
+
+        var linear = Clip(full, rootLinearOnly: true);
+        output = SecondaryMotionBaker.Bake(Names, Parents, Rest, full, linear, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail);
+        Assert.Empty(output.ChangedSkirtTracks);
+        Assert.Empty(output.ChangedTailTracks);
+    }
+
+    [Fact]
+    public void MissingRequestedNativeChainDoesNotFabricateBones()
+    {
+        var tracks = new short[] { 0, 1, 2, 4 };
+        var samples = Clip(tracks);
+        var output = SecondaryMotionBaker.Bake(Names.Take(8).ToArray(), Parents.Take(8).ToArray(),
+            Rest.Take(8).ToArray(), tracks, samples, Frames, Duration, SecondaryMotionOptions.Tail);
+        Assert.Same(samples, output.Frames);
+        Assert.Empty(output.ChangedTailTracks);
+    }
+
+    [Fact]
+    public void MissingHierarchyRejectedRatherThanFabricatingPhysics()
+    {
+        var tracks = new short[] { 0, 1, 2, 4 };
+        Assert.Throws<InvalidDataException>(() => SecondaryMotionBaker.Bake(Names, [], Rest, tracks, Clip(tracks),
+            Frames, Duration, SecondaryMotionOptions.Skirt));
+    }
+}

@@ -41,6 +41,7 @@ public sealed class Plugin : IDalamudPlugin
     internal AnimationPortService AnimationPort { get; }
 
     private MainWindow MainWindow { get; }
+    private volatile bool _disposed;
 
     public Plugin()
     {
@@ -71,7 +72,6 @@ public sealed class Plugin : IDalamudPlugin
         Bodies = new BodyLibraryService(Configuration.BodyLibraryDirectory, userBodies, Solver, Log, Configuration.DisabledBodyKeys);
         Skeletons = new SkeletonLibrary(Path.Combine(userBodies, "Skeletons"));
         Skeletons.SetBuiltInDirectory(Assets.InstalledSkeletonDirectory);
-        Assets.SkeletonCatalogueReady += OnSkeletonCatalogueReady;
         ModelBridge = new ModelBridgeService(Framework, DataManager, Penumbra, Skeletons, Log);
         Conversion = new ConversionService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Log);
         Customise = new CustomiseModService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Conversion, Log);
@@ -87,7 +87,6 @@ public sealed class Plugin : IDalamudPlugin
         Penumbra.Refresh();
         _ = Solver.ProbeAsync();
         _ = ModelBridge.ProbeAsync();
-        _ = Assets.InitialiseAsync();
 
         MainWindow = new MainWindow(this);
         WindowSystem.AddWindow(MainWindow);
@@ -100,44 +99,103 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
         PluginInterface.UiBuilder.OpenConfigUi += ToggleMainUi;
         PluginInterface.SavePluginConfig(Configuration);
+        Assets.StartMonitoring();
     }
 
-    private void OnSkeletonCatalogueReady(string directory)
+    private async Task OnAssetActivationReady(RavaFitAssetActivation activation, CancellationToken cancellationToken)
     {
-        Skeletons.SetBuiltInDirectory(directory);
-        Log.Information("RavaFit activated {Count} built-in reference skeleton variants.", Skeletons.BuiltInCount);
-    }
-
-    private void OnAssetActivationReady(RavaFitAssetActivation activation)
-    {
-        _ = Framework.RunOnFrameworkThread(() =>
+        var oldRuntime = Configuration.RuntimeDirectory;
+        var oldRevision = Configuration.RuntimeProductionRevision;
+        var oldBodies = Configuration.BodyLibraryDirectory;
+        var oldSkeletons = Assets.InstalledSkeletonDirectory;
+        var oldWorkerReady = Solver.Ready && Solver.ConversionReady;
+        var changed = false;
+        try
         {
-            ApplyAssetActivation(activation);
-            return true;
-        });
-    }
+            if (activation.RestartWorker)
+            {
+                var applied = await Framework.RunOnFrameworkThread(() =>
+                {
+                    if (_disposed || cancellationToken.IsCancellationRequested) return false;
+                    changed = true;
+                    Configuration.RuntimeDirectory = activation.RuntimeDirectory;
+                    Configuration.RuntimeProductionRevision = activation.RuntimeProductionRevision;
+                    return true;
+                }).WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (!applied) throw new OperationCanceledException(cancellationToken);
+                // The previous body catalogue and selection remain active
+                // until the candidate worker actually reports ready.
+                await Solver.RestartAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!Solver.Ready || !Solver.ConversionReady)
+                    throw new InvalidOperationException("The downloaded solver worker could not activate: " + Solver.LastError);
+            }
 
-    private void ApplyAssetActivation(RavaFitAssetActivation activation)
-    {
-        Configuration.RuntimeDirectory = activation.RuntimeDirectory;
-        Configuration.RuntimeProductionRevision = activation.RuntimeProductionRevision;
-        Configuration.BodyLibraryDirectory = activation.BodyLibraryDirectory;
-        Bodies.SetDirectory(activation.BodyLibraryDirectory);
-        PluginInterface.SavePluginConfig(Configuration);
-        _ = Solver.RestartAsync();
-        Log.Information("RavaFit activated GitHub assets. Runtime={RuntimeVersion}, Bodies={BodiesVersion}", activation.RuntimeVersion, activation.BodiesVersion);
+            var committed = await Framework.RunOnFrameworkThread(() =>
+            {
+                if (_disposed || cancellationToken.IsCancellationRequested) return false;
+                changed = true;
+                Configuration.BodyLibraryDirectory = activation.BodyLibraryDirectory;
+                Bodies.SetDirectory(activation.BodyLibraryDirectory);
+                Skeletons.SetBuiltInDirectory(activation.SkeletonDirectory);
+                Conversion.InvalidateCoverageCache();
+                PluginInterface.SavePluginConfig(Configuration);
+                MainWindow.OnAssetsActivated();
+                return true;
+            }).WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (!committed) throw new OperationCanceledException(cancellationToken);
+
+            Log.Information("RavaFit activated GitHub assets. Runtime={RuntimeVersion}, Bodies={BodiesVersion}, Skeletons={Count}",
+                activation.RuntimeVersion, activation.BodiesVersion, Skeletons.BuiltInCount);
+        }
+        catch
+        {
+            // A cancelled installation (except plugin disposal) must also
+            // restore the former live worker and catalogue. Do not reuse the
+            // cancelled installation token for the rollback.
+            if (changed && !_disposed)
+            {
+                try
+                {
+                    var restored = await Framework.RunOnFrameworkThread(() =>
+                    {
+                        if (_disposed) return false;
+                        Configuration.RuntimeDirectory = oldRuntime;
+                        Configuration.RuntimeProductionRevision = oldRevision;
+                        Configuration.BodyLibraryDirectory = oldBodies;
+                        Bodies.SetDirectory(oldBodies);
+                        Skeletons.SetBuiltInDirectory(oldSkeletons);
+                        Conversion.InvalidateCoverageCache();
+                        PluginInterface.SavePluginConfig(Configuration);
+                        MainWindow.OnAssetsActivated();
+                        return true;
+                    }).ConfigureAwait(false);
+                    if (restored && activation.RestartWorker && !_disposed)
+                    {
+                        await Solver.RestartAsync().ConfigureAwait(false);
+                        if (oldWorkerReady && (!Solver.Ready || !Solver.ConversionReady))
+                            Log.Error("RavaFit restored the previous configuration but its solver worker is unavailable: {Error}", Solver.LastError);
+                    }
+                }
+                catch (Exception restoreError)
+                {
+                    Log.Error(restoreError, "RavaFit could not completely restore the previous asset activation.");
+                }
+            }
+            throw;
+        }
     }
 
     public void Dispose()
     {
+        _disposed = true;
         PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
         PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleMainUi;
         CommandManager.RemoveHandler(CommandName);
         Assets.ActivationReady -= OnAssetActivationReady;
-        Assets.SkeletonCatalogueReady -= OnSkeletonCatalogueReady;
-        Solver.Dispose();
         Assets.Dispose();
+        Solver.Dispose();
         WindowSystem.RemoveAllWindows();
         MainWindow.Dispose();
         ModelBridge.Dispose();
@@ -175,7 +233,7 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     internal bool AssetUpdateSafe
-        => !Conversion.Busy && !Customise.Busy && !Cleanup.Busy && !AnimationPort.Busy;
+        => !Conversion.Busy && !Customise.Busy && !Cleanup.Busy && !AnimationPort.Busy && !MainWindow.AssetDependentOperationInProgress;
 
     internal void SaveConfiguration() => PluginInterface.SavePluginConfig(Configuration);
     internal void ToggleMainUi() => MainWindow.Toggle();

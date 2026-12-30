@@ -21,6 +21,12 @@ internal sealed class ConversionService
     private readonly object _coverageCacheLock = new();
     private readonly Dictionary<string, GarmentCoverageResult> _coverageCache = new(StringComparer.OrdinalIgnoreCase);
 
+    internal void InvalidateCoverageCache()
+    {
+        lock (_coverageCacheLock) _coverageCache.Clear();
+    }
+
+
     private sealed record TargetBodyArtifacts(Dictionary<string, string> Glbs, Dictionary<string, string> Mdls);
     private sealed record TargetBodyArtifact(string Glb, string Mdl);
     private sealed record VanillaSourceBodyArtifact(string Glb, string Mdl, string GamePath, string RaceCode);

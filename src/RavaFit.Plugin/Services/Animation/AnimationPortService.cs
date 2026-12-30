@@ -73,14 +73,6 @@ internal sealed partial class AnimationPortService
         IReadOnlyList<VanillaAnimationAsset> catalogue, CancellationToken cancellationToken)
     {
         var unavailableGameHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var phaseFamilies = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
-        IReadOnlyList<string> ExpandPhaseFamily(string path)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!phaseFamilies.TryGetValue(path, out var family))
-                phaseFamilies[path] = family = ResolveVanillaAnimationPhaseFamily(path);
-            return family;
-        }
         PapTargetHeader GameHeader(string path)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -108,8 +100,10 @@ internal sealed partial class AnimationPortService
             headers.Add(header);
         }
 
+        // Catalogue choices already identify their exact PAP family or explicit
+        // role/phase. Re-expanding by basename would conflate separate emotes.
         var sourcePaths = sourceMod is null
-            ? ExpandVanillaSelection(selectedSourcePaths, ExpandPhaseFamily)
+            ? ValidateExactVanillaSelection(selectedSourcePaths)
             : selectedSourcePaths.Select(AnimationPathPlan.Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (sourceMod is null)
         {
@@ -156,7 +150,7 @@ internal sealed partial class AnimationPortService
             cancellationToken.ThrowIfCancellationRequested();
             if (sourceMod is null && targetPaths is not null && targetPaths.Count > 0)
             {
-                try { targetPaths = ExpandVanillaSelection(targetPaths, ExpandPhaseFamily); }
+                try { targetPaths = ValidateExactVanillaSelection(targetPaths); }
                 catch (Exception ex) when (ex is InvalidDataException or IOException)
                 {
                     reason = ex.Message;
@@ -270,7 +264,7 @@ internal sealed partial class AnimationPortService
         }
     }
 
-    public async Task<AnimationPortResult> PortAsync(PenumbraModInfo sourceMod, CharacterRaceIdentity sourceCharacter, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, IReadOnlyCollection<string>? targetGamePaths = null, CancellationToken cancellationToken = default, string sourceSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId)
+    public async Task<AnimationPortResult> PortAsync(PenumbraModInfo sourceMod, CharacterRaceIdentity sourceCharacter, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, IReadOnlyCollection<string>? targetGamePaths = null, CancellationToken cancellationToken = default, string sourceSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId, SecondaryMotionOptions secondaryMotion = SecondaryMotionOptions.None)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         Busy = true;
@@ -291,9 +285,9 @@ internal sealed partial class AnimationPortService
                 if (guard.Blocked)
                     throw new NotSupportedException("RavaFit will not port explicit/NSFW animation content to Lalafell. Evidence: " + string.Join("; ", guard.Reasons));
             }
-            var destinationName = $"{sourceMod.Name} - Converted for {targetCharacter.DisplayName}";
+            var destinationName = $"{sourceMod.Name} - Converted for {targetCharacter.DisplayName}" + SecondaryMotionSuffix(secondaryMotion);
             var sourceParent = Directory.GetParent(sourceMod.ModRoot)?.FullName ?? throw new InvalidOperationException("The selected mod has no parent directory.");
-            var directoryName = SanitizeDirectoryName($"{Path.GetFileName(sourceMod.ModRoot)} - Converted for {targetCharacter.DisplayName}");
+            var directoryName = SanitizeDirectoryName($"{Path.GetFileName(sourceMod.ModRoot)} - Converted for {targetCharacter.DisplayName}" + SecondaryMotionSuffix(secondaryMotion));
             destinationRoot = Path.Combine(sourceParent, directoryName);
             if (Directory.Exists(destinationRoot))
                 throw new InvalidOperationException($"'{destinationName}' already exists. Rename or remove it before converting again.");
@@ -327,6 +321,9 @@ internal sealed partial class AnimationPortService
             var unchanged = 0;
             var droppedTracks = 0;
             var bindings = 0;
+            var skirtTracks = 0;
+            var tailTracks = 0;
+            var secondaryPartialPaps = 0;
             var gamePapCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var files = selectedAnimations.Values.OrderBy(source => source.SourceReference, StringComparer.OrdinalIgnoreCase).ThenBy(source => source.TargetRelative, StringComparer.OrdinalIgnoreCase).ToArray();
             for (var i = 0; i < files.Length; i++)
@@ -363,16 +360,22 @@ internal sealed partial class AnimationPortService
                 var targetFull = SafeResolve(destinationRoot, source.TargetRelative);
                 var progress = 0.12f + (0.78f * ((float)i / Math.Max(1, files.Length)));
                 Progress = new(AnimationPortStage.Converting, progress, $"Converting animation {i + 1}/{files.Length}...");
-                var result = await _retargeter.RewriteFileAsync(sourceFull, targetFull, animationSourceSkeletons, targetSkeletons, targetHeaders[source.TargetGamePath], targetCharacter.Code, cancellationToken).ConfigureAwait(false);
+                var result = await _retargeter.RewriteFileAsync(sourceFull, targetFull, animationSourceSkeletons, targetSkeletons, targetHeaders[source.TargetGamePath], targetCharacter.Code, cancellationToken, secondaryMotion, IsUpperBodyPap(source.TargetGamePath)).ConfigureAwait(false);
                 if (result.Status == AnimationPapRewriteStatus.Blocked)
                     throw new InvalidDataException($"Could not safely convert {Path.GetFileName(sourceFull)}: {result.Reason}");
 
                 if (result.Status == AnimationPapRewriteStatus.Converted) converted++; else unchanged++;
                 droppedTracks += result.DroppedTrackCount;
                 bindings += result.BindingCount;
+                skirtTracks += result.SkirtTracks;
+                tailTracks += result.TailTracks;
+                if ((secondaryMotion.HasFlag(SecondaryMotionOptions.Skirt) && result.SkirtTracks == 0)
+                    || (secondaryMotion.HasFlag(SecondaryMotionOptions.Tail) && result.TailTracks == 0))
+                    secondaryPartialPaps++;
                 await Task.Yield();
             }
 
+            RequireRequestedSecondaryMotion(secondaryMotion, skirtTracks, tailTracks);
             Progress = new(AnimationPortStage.Writing, 0.92f, "Writing new mod...");
             var options = new JsonSerializerOptions { WriteIndented = true };
             var tempMeta = destinationMeta + $".ravafit-{Guid.NewGuid():N}.tmp";
@@ -388,7 +391,7 @@ internal sealed partial class AnimationPortService
             registered = true;
             await _penumbra.RefreshAsync(cancellationToken).ConfigureAwait(false);
             Progress = new(AnimationPortStage.Complete, 1f, "Done");
-            return new AnimationPortResult(destinationName, destinationRoot, converted, unchanged, droppedTracks, bindings);
+            return new AnimationPortResult(destinationName, destinationRoot, converted, unchanged, droppedTracks, bindings, skirtTracks, tailTracks, secondaryPartialPaps);
         }
         catch (Exception ex)
         {
@@ -413,15 +416,15 @@ internal sealed partial class AnimationPortService
         }
     }
 
-    public Task<AnimationPortResult> PortVanillaAsync(string gamePathRaw, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, string? sourceDisplayName = null, CancellationToken cancellationToken = default)
+    public Task<AnimationPortResult> PortVanillaAsync(string gamePathRaw, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, string? sourceDisplayName = null, CancellationToken cancellationToken = default, SecondaryMotionOptions secondaryMotion = SecondaryMotionOptions.None)
     {
         var gamePath = gamePathRaw.Trim().Replace('\\', '/').TrimStart('/');
         var sourceCharacter = GetVanillaSourceCharacter(gamePath)
             ?? throw new InvalidDataException("Enter a vanilla player animation path under chara/human/c####/.../animation/...pap.");
-        return PortVanillaAsync([gamePath], sourceCharacter, targetCharacter, skeletonChoiceId, sourceDisplayName, null, cancellationToken);
+        return PortVanillaAsync(ExpandVanillaSelection([gamePath]), sourceCharacter, targetCharacter, skeletonChoiceId, sourceDisplayName, null, cancellationToken, secondaryMotion);
     }
 
-    public async Task<AnimationPortResult> PortVanillaAsync(IReadOnlyCollection<string> gamePathsRaw, CharacterRaceIdentity sourceCharacter, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, string? sourceDisplayName = null, IReadOnlyCollection<string>? targetGamePaths = null, CancellationToken cancellationToken = default)
+    public async Task<AnimationPortResult> PortVanillaAsync(IReadOnlyCollection<string> gamePathsRaw, CharacterRaceIdentity sourceCharacter, CharacterRaceIdentity targetCharacter, string skeletonChoiceId, string? sourceDisplayName = null, IReadOnlyCollection<string>? targetGamePaths = null, CancellationToken cancellationToken = default, SecondaryMotionOptions secondaryMotion = SecondaryMotionOptions.None)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         Busy = true;
@@ -443,7 +446,7 @@ internal sealed partial class AnimationPortService
             if (selectedPaths.Length == 0)
                 throw new InvalidDataException("The selected vanilla animation family has no PAP files for this base race.");
 
-            var animationPaths = ExpandVanillaSelection(selectedPaths);
+            var animationPaths = ValidateExactVanillaSelection(selectedPaths);
 
             foreach (var animationPath in animationPaths)
             {
@@ -452,7 +455,7 @@ internal sealed partial class AnimationPortService
                     throw new InvalidDataException($"Vanilla animation '{animationPath}' does not use the selected base race {sourceCharacter.DisplayName}.");
             }
 
-            var explicitTargets = targetGamePaths is null ? null : ExpandVanillaSelection(targetGamePaths);
+            var explicitTargets = targetGamePaths is null ? null : ValidateExactVanillaSelection(targetGamePaths);
             var targetPlan = PlanTargetMappings(animationPaths, sourceCharacter.Code, targetCharacter.Code, explicitTargets, verifyGameFiles: true);
             var targetHeaders = ReadTargetHeaders(targetPlan.Values, targetCharacter.Code);
             Progress = new(AnimationPortStage.ReadingSkeleton, 0.05f, $"Loading {sourceCharacter.DisplayName} and {targetCharacter.DisplayName} skeletons...");
@@ -467,7 +470,7 @@ internal sealed partial class AnimationPortService
             var friendlyName = string.IsNullOrWhiteSpace(sourceDisplayName)
                 ? Path.GetFileNameWithoutExtension(animationPaths[0])
                 : sourceDisplayName.Trim();
-            var destinationName = $"RavaFit Vanilla Animation - {friendlyName} - Converted for {targetCharacter.DisplayName}";
+            var destinationName = $"RavaFit Vanilla Animation - {friendlyName} - Converted for {targetCharacter.DisplayName}" + SecondaryMotionSuffix(secondaryMotion);
             var directoryName = SanitizeDirectoryName(destinationName);
             destinationRoot = Path.Combine(_penumbra.ModDirectoryRoot, directoryName);
             var suffix = 2;
@@ -482,6 +485,9 @@ internal sealed partial class AnimationPortService
             var unchanged = 0;
             var droppedTracks = 0;
             var bindings = 0;
+            var skirtTracks = 0;
+            var tailTracks = 0;
+            var secondaryPartialPaps = 0;
             var crossRaceRetarget = !string.Equals(sourceCharacter.Code, targetCharacter.Code, StringComparison.OrdinalIgnoreCase);
 
             for (var i = 0; i < animationPaths.Length; i++)
@@ -505,7 +511,7 @@ internal sealed partial class AnimationPortService
                 Directory.CreateDirectory(Path.GetDirectoryName(targetPhysical)!);
 
                 Progress = new(AnimationPortStage.Converting, 0.25f + (0.60f * ((float)i / Math.Max(1, animationPaths.Length))), $"Retargeting vanilla animation {i + 1}/{animationPaths.Length}...");
-                var result = await _retargeter.RewriteFileAsync(sourcePap, targetPhysical, authoredSkeletons, targetSkeletons, targetHeaders[targetGamePath], targetCharacter.Code, cancellationToken).ConfigureAwait(false);
+                var result = await _retargeter.RewriteFileAsync(sourcePap, targetPhysical, authoredSkeletons, targetSkeletons, targetHeaders[targetGamePath], targetCharacter.Code, cancellationToken, secondaryMotion, IsUpperBodyPap(targetGamePath)).ConfigureAwait(false);
                 if (result.Status == AnimationPapRewriteStatus.Blocked)
                     throw new InvalidDataException($"Could not safely retarget {Path.GetFileName(animationPath)}: {result.Reason}");
 
@@ -516,8 +522,14 @@ internal sealed partial class AnimationPortService
                 if (result.Status == AnimationPapRewriteStatus.Converted) converted++; else unchanged++;
                 droppedTracks += result.DroppedTrackCount;
                 bindings += result.BindingCount;
+                skirtTracks += result.SkirtTracks;
+                tailTracks += result.TailTracks;
+                if ((secondaryMotion.HasFlag(SecondaryMotionOptions.Skirt) && result.SkirtTracks == 0)
+                    || (secondaryMotion.HasFlag(SecondaryMotionOptions.Tail) && result.TailTracks == 0))
+                    secondaryPartialPaps++;
             }
 
+            RequireRequestedSecondaryMotion(secondaryMotion, skirtTracks, tailTracks);
             Progress = new(AnimationPortStage.Writing, 0.90f, "Creating Penumbra mod...");
             var meta = new JsonObject
             {
@@ -549,7 +561,7 @@ internal sealed partial class AnimationPortService
             registered = true;
             await _penumbra.RefreshAsync(cancellationToken).ConfigureAwait(false);
             Progress = new(AnimationPortStage.Complete, 1f, "Done");
-            return new AnimationPortResult(destinationName, destinationRoot, converted, unchanged, droppedTracks, bindings);
+            return new AnimationPortResult(destinationName, destinationRoot, converted, unchanged, droppedTracks, bindings, skirtTracks, tailTracks, secondaryPartialPaps);
         }
         catch (Exception ex)
         {
@@ -573,6 +585,31 @@ internal sealed partial class AnimationPortService
         }
     }
 
+    private static string SecondaryMotionSuffix(SecondaryMotionOptions options)
+        => options switch
+        {
+            SecondaryMotionOptions.Skirt => " - Skirt physics",
+            SecondaryMotionOptions.Tail => " - Tail physics",
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail => " - Skirt and tail physics",
+            _ => string.Empty,
+        };
+
+    private static bool IsUpperBodyPap(string gamePath)
+    {
+        // The u_ companion is an upper-body overlay; adding pelvis/tail/skirt channels would
+        // interfere with whichever independent lower-body motion the game is currently playing.
+        return Path.GetFileName(gamePath).StartsWith("u_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void RequireRequestedSecondaryMotion(SecondaryMotionOptions requested, int skirtTracks, int tailTracks)
+    {
+        var missing = new List<string>();
+        if (requested.HasFlag(SecondaryMotionOptions.Skirt) && skirtTracks == 0) missing.Add("skirt");
+        if (requested.HasFlag(SecondaryMotionOptions.Tail) && tailTracks == 0) missing.Add("tail");
+        if (missing.Count != 0)
+            throw new InvalidDataException($"No {string.Join(" or ", missing)} secondary bone motion could be generated from the selected full-body animation and target skeleton. The requested native chain may be absent, static, additive-only, or unsupported; no physics mod was written.");
+    }
+
     private static int AnimationPhaseOrder(string gamePath)
     {
         if (gamePath.EndsWith("_start.pap", StringComparison.OrdinalIgnoreCase)) return 0;
@@ -580,6 +617,17 @@ internal sealed partial class AnimationPortService
         if (gamePath.EndsWith("_end.pap", StringComparison.OrdinalIgnoreCase)) return 2;
         if (gamePath.EndsWith("_stop.pap", StringComparison.OrdinalIgnoreCase)) return 3;
         return 4;
+    }
+
+    private string[] ValidateExactVanillaSelection(IEnumerable<string> paths)
+    {
+        var normalized = paths.Select(AnimationPathPlan.Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (normalized.Length == 0)
+            throw new InvalidDataException("The selected player animation has no exact PAP paths.");
+        var invalid = normalized.Where(path => AnimationPathPlan.RaceCode(path) is null || !_skeletons.GameFileExists(path)).ToArray();
+        if (invalid.Length > 0)
+            throw new FileNotFoundException($"The selected player animation contains unavailable or unsupported PAPs: {string.Join(", ", invalid)}");
+        return normalized.OrderBy(AnimationPhaseOrder).ThenBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     private string[] ExpandVanillaSelection(IEnumerable<string> paths, Func<string, IReadOnlyList<string>>? resolveFamily = null)

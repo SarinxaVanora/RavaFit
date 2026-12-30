@@ -110,7 +110,7 @@ internal enum AnimationPapRewriteStatus
     Blocked,
 }
 
-internal sealed record AnimationPapRewriteResult(AnimationPapRewriteStatus Status, int KeptTrackCount, int DroppedTrackCount, int BindingCount, string Reason);
+internal sealed record AnimationPapRewriteResult(AnimationPapRewriteStatus Status, int KeptTrackCount, int DroppedTrackCount, int BindingCount, string Reason, int SkirtTracks = 0, int TailTracks = 0);
 
 internal enum AnimationPortStage
 {
@@ -124,4 +124,4 @@ internal enum AnimationPortStage
 }
 
 internal sealed record AnimationPortProgress(AnimationPortStage Stage, float Progress, string Detail = "");
-internal sealed record AnimationPortResult(string ModName, string ModRoot, int ConvertedPaps, int UnchangedPaps, int DroppedTracks, int BindingCount);
+internal sealed record AnimationPortResult(string ModName, string ModRoot, int ConvertedPaps, int UnchangedPaps, int DroppedTracks, int BindingCount, int SkirtTracks = 0, int TailTracks = 0, int SecondaryMotionPartialPaps = 0);

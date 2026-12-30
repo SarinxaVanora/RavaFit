@@ -26,14 +26,17 @@ internal sealed record RavaFitAssetStatus(
     string RemoteBodiesVersion,
     string LastError,
     string SkeletonsVersion = "",
-    string RemoteSkeletonsVersion = "");
+    string RemoteSkeletonsVersion = "",
+    bool Checking = false);
 
 internal sealed record RavaFitAssetActivation(
     string RuntimeDirectory,
     string BodyLibraryDirectory,
     string RuntimeProductionRevision,
     string RuntimeVersion,
-    string BodiesVersion);
+    string BodiesVersion,
+    string? SkeletonDirectory = null,
+    bool RestartWorker = true);
 
 internal sealed class RavaFitAssetService : IDisposable
 {
@@ -64,11 +67,18 @@ internal sealed class RavaFitAssetService : IDisposable
     private RavaFitAssetManifest? _manifest;
     private InstalledAssetState _installed = new();
     private RavaFitAssetStatus _status = new(false, false, false, "Not checked", string.Empty, 0d, 0, 0, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty);
-    private bool _disposed;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _lifetimeGate = new();
+    private Task? _monitor;
+    private volatile bool _disposed;
+    internal static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(2);
+    private readonly TimeSpan _refreshInterval;
+    private static readonly TimeSpan ManifestTimeout = TimeSpan.FromSeconds(25);
 
-    internal RavaFitAssetService(string localRoot, IPluginLog log)
+    internal RavaFitAssetService(string localRoot, IPluginLog log, HttpMessageHandler? handler = null, TimeSpan? refreshInterval = null)
     {
         _log = log;
+        _refreshInterval = refreshInterval ?? RefreshInterval;
         _assetRoot = Path.Combine(localRoot, "Assets");
         _runtimeRoot = Path.Combine(_assetRoot, "Runtime");
         _bodiesRoot = Path.Combine(_assetRoot, "Bodies");
@@ -82,15 +92,14 @@ internal sealed class RavaFitAssetService : IDisposable
         Directory.CreateDirectory(FallbackRuntimeDirectory);
         Directory.CreateDirectory(FallbackBodyDirectory);
 
-        _http = new HttpClient(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = true })
+        _http = new HttpClient(handler ?? new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = true })
         {
             Timeout = TimeSpan.FromMinutes(30),
         };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("RavaFit/1.0");
     }
 
-    internal event Action<RavaFitAssetActivation>? ActivationReady;
-    internal event Action<string>? SkeletonCatalogueReady;
+    internal event Func<RavaFitAssetActivation, CancellationToken, Task>? ActivationReady;
     internal string? InstalledSkeletonDirectory => ValidateInstalledSkeletons(_installed.Skeletons, out var directory) ? directory : null;
 
     internal string FallbackRuntimeDirectory => Path.Combine(_assetRoot, "UnavailableRuntime");
@@ -126,21 +135,31 @@ internal sealed class RavaFitAssetService : IDisposable
         });
     }
 
-    internal async Task InitialiseAsync(CancellationToken cancellationToken = default)
+    // Keep version discovery alive even when the RavaFit window is closed.
+    // Only setup on a fresh install is automatic; discovering a new runtime
+    // never replaces a worker that may be processing an outfit.
+    internal void StartMonitoring()
+    {
+        lock (_lifetimeGate)
+        {
+            if (_disposed || _monitor is not null) return;
+            _monitor = Task.Run(() => MonitorAsync(_lifetime.Token));
+        }
+    }
+
+    private async Task MonitorAsync(CancellationToken cancellationToken)
     {
         try
         {
             await RefreshManifestAsync(cancellationToken).ConfigureAwait(false);
-            if (!GetStatus().Ready)
+            if (!GetStatus().Ready && _manifest is not null)
                 await InstallAvailableAsync(cancellationToken).ConfigureAwait(false);
-            else if (_manifest?.Skeletons is { } skeletons && NeedsSkeletonInstall(skeletons))
-                await InstallSkeletonCatalogueOnlyAsync(skeletons, cancellationToken).ConfigureAwait(false);
+
+            using var timer = new PeriodicTimer(_refreshInterval);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+                await RefreshManifestAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-        catch (Exception ex)
-        {
-            SetFailure("Could not check RavaFit assets", ex);
-        }
     }
 
     internal async Task RefreshManifestAsync(CancellationToken cancellationToken = default)
@@ -157,11 +176,17 @@ internal sealed class RavaFitAssetService : IDisposable
             return;
         }
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (_disposed) return;
+        var callerToken = cancellationToken;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(callerToken, _lifetime.Token);
+        // Polls never queue behind installations or another manifest fetch.
+        if (!await _operationGate.WaitAsync(0, linked.Token).ConfigureAwait(false)) return;
         try
         {
             ThrowIfDisposed();
-            SetBusy("Checking GitHub", "Checking runtime, body and reference skeleton catalogue versions...", 0d, 0, 0);
+            linked.CancelAfter(ManifestTimeout);
+            cancellationToken = linked.Token;
+            UpdateStatus(status => status with { Checking = true });
             var manifestUri = $"{RavaFitDistribution.AssetManifestUrl}?ravafit={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
             using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
             request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true, MaxAge = TimeSpan.Zero };
@@ -175,23 +200,31 @@ internal sealed class RavaFitAssetService : IDisposable
             // A temporarily unavailable skeleton manifest must not prevent
             // installing or using the solver and body catalogue.
             string skeletonCheckError = string.Empty;
+            // Independent timeout: a slow skeleton endpoint must not discard
+            // an already valid runtime/body manifest.
+            linked.CancelAfter(Timeout.InfiniteTimeSpan);
+            using var skeletonTimeout = CancellationTokenSource.CreateLinkedTokenSource(callerToken, _lifetime.Token);
+            skeletonTimeout.CancelAfter(ManifestTimeout);
             try
             {
                 var skeletonUri = $"{RavaFitDistribution.SkeletonManifestUrl}?ravafit={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
-                using var skeletonResponse = await _http.GetAsync(skeletonUri, cancellationToken).ConfigureAwait(false);
+                using var skeletonResponse = await _http.GetAsync(skeletonUri, skeletonTimeout.Token).ConfigureAwait(false);
                 skeletonResponse.EnsureSuccessStatusCode();
-                var skeletonManifest = await skeletonResponse.Content.ReadFromJsonAsync<SkeletonAssetManifest>(JsonOptions, cancellationToken).ConfigureAwait(false);
+                var skeletonManifest = await skeletonResponse.Content.ReadFromJsonAsync<SkeletonAssetManifest>(JsonOptions, skeletonTimeout.Token).ConfigureAwait(false);
                 if (skeletonManifest is not { Schema: 1, Skeletons: { } descriptor })
                     throw new InvalidDataException("Invalid reference skeleton asset manifest.");
                 ValidateDescriptor("skeletons", descriptor, requireProductionRevision: false);
                 EnsurePluginCompatible(descriptor.MinimumPluginVersion, "reference skeleton catalogue");
                 manifest.Skeletons = descriptor;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (ex is not OperationCanceledException || (!callerToken.IsCancellationRequested && !_lifetime.IsCancellationRequested))
             {
                 _log.Warning(ex, "RavaFit could not check the reference skeleton catalogue.");
+                manifest.Skeletons ??= _manifest?.Skeletons;
                 skeletonCheckError = "Could not check reference skeletons. Retry the asset check.";
             }
+            callerToken.ThrowIfCancellationRequested();
+            _lifetime.Token.ThrowIfCancellationRequested();
             ValidateManifest(manifest);
             _manifest = manifest;
             var updateAvailable = NeedsInstall(manifest.Runtime, _installed.Runtime) || NeedsInstall(manifest.Bodies, _installed.Bodies)
@@ -200,7 +233,7 @@ internal sealed class RavaFitAssetService : IDisposable
             UpdateStatus(status => status with
             {
                 Ready = ready,
-                Busy = false,
+                Checking = false,
                 UpdateAvailable = updateAvailable,
                 Stage = ready ? (updateAvailable ? "Update available" : "Ready") : "Setup required",
                 Detail = ready
@@ -215,13 +248,17 @@ internal sealed class RavaFitAssetService : IDisposable
                 LastError = skeletonCheckError,
             });
         }
-        catch
+        catch (OperationCanceledException) when (_disposed || _lifetime.IsCancellationRequested || callerToken.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            UpdateStatus(status => status with { Busy = false });
-            throw;
+            if (!_disposed)
+                SetFailure("Could not check RavaFit assets", ex is OperationCanceledException
+                    ? new TimeoutException("GitHub asset check timed out. RavaFit will retry automatically.", ex)
+                    : ex);
         }
         finally
         {
+            UpdateStatus(status => status with { Checking = false });
             _operationGate.Release();
         }
     }
@@ -239,16 +276,22 @@ internal sealed class RavaFitAssetService : IDisposable
             return;
         }
 
+        if (_disposed) return;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        cancellationToken = linked.Token;
         if (_manifest is null)
         {
             await RefreshManifestAsync(cancellationToken).ConfigureAwait(false);
             if (_manifest is null) return;
         }
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Acquire immediately and mark Busy synchronously before any awaited
+        // downloads. A check already in flight can be retried once finished.
+        if (!await _operationGate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return;
         try
         {
             ThrowIfDisposed();
+            SetBusy("Preparing RavaFit assets", "Validating the selected asset versions...", 0d, 0, 0);
             var manifest = _manifest;
             ValidateManifest(manifest);
 
@@ -266,12 +309,39 @@ internal sealed class RavaFitAssetService : IDisposable
             if (runtime is null || bodies is null)
                 throw new InvalidOperationException("RavaFit could not establish a complete runtime + body catalogue installation.");
 
-            _installed = new InstalledAssetState { Schema = 1, Runtime = runtime, Bodies = bodies, Skeletons = skeletons };
-            WriteInstalledState(_installed);
-
             if (!ValidateInstalledRuntime(runtime, out var runtimeDirectory) || !ValidateInstalledBodies(bodies, out var bodiesDirectory))
                 throw new InvalidDataException("RavaFit assets were downloaded but failed their final installation validation.");
 
+            cancellationToken.ThrowIfCancellationRequested();
+            var activateRuntime = !ReferenceEquals(runtime, _installed.Runtime) || !ReferenceEquals(bodies, _installed.Bodies);
+            var activateSkeletons = !ReferenceEquals(skeletons, _installed.Skeletons);
+            var installed = new InstalledAssetState { Schema = 1, Runtime = runtime, Bodies = bodies, Skeletons = skeletons };
+            // Publish the validated descriptor before activation, but keep the
+            // previous descriptor until the live worker/catalogues accept it.
+            // If that fails, restore the descriptor; neither candidate nor
+            // previous asset directories are removed.
+            var hadState = File.Exists(_statePath);
+            WriteInstalledState(installed);
+            try
+            {
+                if ((activateRuntime || activateSkeletons) && ActivationReady is { } activate)
+                {
+                    SetBusy("Activating RavaFit assets", activateRuntime
+                        ? "Restarting the solver worker, not the plugin..."
+                        : "Refreshing the reference skeleton catalogue...", 0d, 0, 0);
+                    await activate(new RavaFitAssetActivation(runtimeDirectory, bodiesDirectory, runtime.ProductionRevision,
+                        runtime.Version, bodies.Version, skeletons?.Directory, activateRuntime), cancellationToken).ConfigureAwait(false);
+                }
+                // Activation is now committed. Do not roll back a healthy
+                // activation just because disposal began as it completed.
+                _installed = installed;
+            }
+            catch
+            {
+                if (hadState) WriteInstalledState(_installed);
+                else TryDeleteFile(_statePath);
+                throw;
+            }
             UpdateStatus(status => status with
             {
                 Ready = true,
@@ -291,8 +361,6 @@ internal sealed class RavaFitAssetService : IDisposable
                 LastError = string.Empty,
             });
 
-            if (skeletons is not null) SkeletonCatalogueReady?.Invoke(skeletons.Directory);
-            ActivationReady?.Invoke(new RavaFitAssetActivation(runtimeDirectory, bodiesDirectory, runtime.ProductionRevision, runtime.Version, bodies.Version));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -310,26 +378,6 @@ internal sealed class RavaFitAssetService : IDisposable
 
     private bool NeedsSkeletonInstall(RavaFitAssetDescriptor asset)
         => NeedsInstall(asset, _installed.Skeletons) || !ValidateInstalledSkeletons(_installed.Skeletons, out _);
-
-    private async Task InstallSkeletonCatalogueOnlyAsync(RavaFitAssetDescriptor asset, CancellationToken cancellationToken)
-    {
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            ThrowIfDisposed();
-            if (!NeedsSkeletonInstall(asset)) return;
-            var state = await InstallSkeletonsAsync(asset, cancellationToken).ConfigureAwait(false);
-            _installed.Skeletons = state;
-            WriteInstalledState(_installed);
-            SkeletonCatalogueReady?.Invoke(state.Directory);
-            var updates = _manifest is not null && (NeedsInstall(_manifest.Runtime, _installed.Runtime)
-                || NeedsInstall(_manifest.Bodies, _installed.Bodies));
-            UpdateStatus(status => status with { Busy = false, UpdateAvailable = updates, Stage = updates ? "Update available" : "Ready",
-                Detail = "Reference skeleton catalogue installed.", SkeletonsVersion = state.Version,
-                RemoteSkeletonsVersion = asset.Version, Progress = 1d, LastError = string.Empty });
-        }
-        finally { _operationGate.Release(); }
-    }
 
     private async Task<InstalledAsset> InstallSkeletonsAsync(RavaFitAssetDescriptor asset, CancellationToken cancellationToken)
     {
@@ -792,7 +840,10 @@ internal sealed class RavaFitAssetService : IDisposable
 
     private void UpdateStatus(Func<RavaFitAssetStatus, RavaFitAssetStatus> update)
     {
-        lock (_statusGate) _status = update(_status);
+        lock (_statusGate)
+        {
+            if (!_disposed) _status = update(_status);
+        }
     }
 
     private static string SafeSegment(string value)
@@ -859,9 +910,13 @@ internal sealed class RavaFitAssetService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _http.Dispose();
+        lock (_lifetimeGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _lifetime.Cancel();
+            _http.Dispose();
+        }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
