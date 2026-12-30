@@ -79,3 +79,24 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_enclosed_garment_does_not_require_or_transplant_nonexistent_body():
+    import pytest
+    import numpy as np
+    class Model:
+        def __init__(self, material):
+            self.js={"meshes":[{"name":"mesh 0.0","primitives":[{"material":0}]}],
+                     "materials":[{"name":material}]}
+        def mesh_names(self):return ["mesh 0.0"]
+        def data(self,name):
+            return {"material":self.js["materials"][0]["name"], "V":np.eye(3), "F":np.array([[0,1,2]])}
+    expected={"/mt_c0201b0001_bibo.mtrl"}
+    # An upstream positive hint cannot manufacture a body where the authored model has no skin.
+    factory=Model("/mt_c0201e0770_sho_boots.mtrl")
+    assert prod._actual_source_body_meshes(factory,expected)==[]
+    assert prod._resolve_output_policy(dict(game_path="x_sho.mdl",source_contains_body=True,transplant_target_body=True),False)==(False,False,None)
+    assert prod._actual_source_body_meshes(Model("/mt_c0201b0001_bibo.mtrl"),expected)==["mesh 0.0"]
+    # Missing actual known skin cannot be reclassified as garment.
+    with pytest.raises(ValueError,match="Could not identify"):
+        prod._actual_source_body_meshes(Model("/mt_c0201b0001_other.mtrl"),expected)

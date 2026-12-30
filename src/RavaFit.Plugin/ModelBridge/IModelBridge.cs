@@ -20,6 +20,8 @@ internal interface IModelBridge : IDisposable
     ModelBridgeStatus Status { get; }
     Task ProbeAsync(CancellationToken cancellationToken = default);
     IReadOnlyList<string> ResolveSkeletonPaths(ModelExportRequest request);
+    Task<IReadOnlyList<string>> GetReferencedBoneNamesAsync(string physicalMdlPath, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<string>> GetSkeletonBoneNamesAsync(ModelExportRequest request, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<string>> FindMissingBonesAsync(ModelExportRequest request, CancellationToken cancellationToken = default);
     Task ExportAsync(ModelExportRequest request, CancellationToken cancellationToken = default);
     Task<byte[]> ImportAsync(ModelImportRequest request, CancellationToken cancellationToken = default);

@@ -133,10 +133,6 @@ internal sealed partial class MainWindow : Window, IDisposable
     private bool _animationSkirtPhysics;
     private bool _animationTailPhysics;
     private string _animationSourceSkeletonId = AnimationSkeletonService.StandardChoiceId;
-    private string _convertSourceSkeletonId = SkeletonLibrary.Resolved;
-    private string _convertTargetSkeletonId = SkeletonLibrary.BodyRig;
-    private string _swapSourceSkeletonId = SkeletonLibrary.Resolved;
-    private string _swapTargetSkeletonId = SkeletonLibrary.BodyRig;
     private string _rigImportPath = string.Empty;
     private bool _rigImportBusy;
     private readonly FileDialogManager _rigFileDialog = new();
@@ -563,7 +559,6 @@ internal sealed partial class MainWindow : Window, IDisposable
         using (RavaFitUiChrome.BeginCard("##RavaFitOutfitRowsCard", GetWorkCardHeight(), allowScroll: true, resetScroll: _resetScrollThisFrame))
         {
             if (!_convertUseVanilla) DrawCreatorPermissionsNotice();
-            DrawOutfitRigPickers(swap: false);
             DrawOutfitRows();
             DrawAccessoryOutfitRows(swap: false);
             DrawConversionControls();
@@ -1705,17 +1700,9 @@ internal sealed partial class MainWindow : Window, IDisposable
         });
     }
 
-    private string[] GetRigRaceCodes(bool swap)
-        => (swap ? _swapRows : _outfitRows).Values.Where(r => r.Enabled && r.Selection is not null)
-            .Select(r => GetModelRaceCode(r.Selection!.Model.GamePath))
-            .Concat((swap ? _swapAccessoryRows : _accessoryRows).Values.Where(r => r.Enabled && r.Selection is not null)
-                .Select(r => GetModelRaceCode(r.Selection!.Model.GamePath)))
-            .OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-
-    private bool DrawRigChoice(string label, ref string selected, string[] races, bool includeResolved = true, string? bodyRigLabel = null)
+    private bool DrawRigChoice(string label, ref string selected, string[] races, bool includeResolved = true)
     {
         var choices = new List<(string Id, string Name)>();
-        if (bodyRigLabel is not null) choices.Add((SkeletonLibrary.BodyRig, bodyRigLabel));
         if (includeResolved) choices.Add((SkeletonLibrary.Resolved, "Penumbra-resolved game skeleton"));
         choices.Add((SkeletonLibrary.Vanilla, "Vanilla game skeleton"));
         choices.AddRange(_plugin.Skeletons.Variants.Where(v => races.All(v.RaceHashes.ContainsKey)).Select(v =>
@@ -1729,106 +1716,6 @@ internal sealed partial class MainWindow : Window, IDisposable
             if (SelectComboOption($"{choice.Name}##{choice.Id}", selected == choice.Id))
                 selected = choice.Id;
         return selected != previous;
-    }
-
-    private (BodyVariantInfo Body, string Race)[] GetTargetRigBodies(bool swap)
-    {
-        var races = swap ? new[] { GetSwapTargetIdentity().Code } : GetRigRaceCodes(false);
-        var bodies = (swap ? _swapRows : _outfitRows).Values.Select(row => row.Target)
-            .Concat((swap ? _swapAccessoryRows : _accessoryRows).Values
-                .Where(row => row.Enabled && row.Selection is not null)
-                .SelectMany(row => row.Targets.Values))
-            .OfType<BodyVariantInfo>().Distinct().ToArray();
-        return races.SelectMany(race => bodies.Where(body => CharacterRaceCatalog.BodySupports(body, race))
-            .Select(body => (body, race))).ToArray();
-    }
-
-    private string GetBodyRigLabel(bool swap)
-    {
-        try
-        {
-            var resolved = GetTargetRigBodies(swap).GroupBy(p => p.Race)
-                .Select(group => _plugin.Skeletons.ResolveBodyRig(group)).Distinct().ToArray();
-            return resolved.Length == 0 || resolved.All(id => id == SkeletonLibrary.Resolved)
-                ? "Body rig · active game (no saved match)"
-                : resolved.Length == 1 ? $"Body rig · {_plugin.Skeletons.DisplayName(resolved[0])}" : "Body rig · per-race saved rigs";
-        }
-        catch (InvalidOperationException) { return "Body rig · conflicting or incomplete matches"; }
-    }
-
-    private void DrawOutfitRigPickers(bool swap)
-    {
-        var sourceRaces = GetRigRaceCodes(swap);
-        var targetRaces = swap ? new[] { GetSwapTargetIdentity().Code } : sourceRaces;
-        ref var source = ref (swap ? ref _swapSourceSkeletonId : ref _convertSourceSkeletonId);
-        ref var target = ref (swap ? ref _swapTargetSkeletonId : ref _convertTargetSkeletonId);
-        using var disabled = ImRaii.Disabled(_plugin.Conversion.Busy);
-        // Ref locals cannot be captured by DrawFieldRow; use ordinary values and write back.
-        var sourceValue = source;
-        var targetValue = target;
-        var sourceChanged = false;
-        using (var table = ImRaii.Table(swap ? "##SwapRigs" : "##ConvertRigs", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
-        {
-            if (!table.Success) return;
-            ImGui.TableSetupColumn("##RigLabel", ImGuiTableColumnFlags.WidthFixed, GetFieldColumnWidth());
-            ImGui.TableSetupColumn("##RigValue", ImGuiTableColumnFlags.WidthStretch, 1f);
-            if (!swap && _convertUseVanilla)
-                DrawFieldRow("Source skeleton", () => ImGui.TextUnformatted("Vanilla game skeleton"));
-            else
-                DrawFieldRow("Source skeleton", () => sourceChanged = DrawRigChoice("##OutfitSourceRig", ref sourceValue, sourceRaces));
-            DrawFieldRow("Target skeleton", () => DrawRigChoice("##OutfitTargetRig", ref targetValue, targetRaces, bodyRigLabel: GetBodyRigLabel(swap)));
-        }
-        source = sourceValue;
-        target = targetValue;
-        var targets = GetTargetRigBodies(swap);
-        if (targetValue != SkeletonLibrary.BodyRig && targetValue != SkeletonLibrary.Resolved && targets.Length > 0)
-        {
-            if (ImGui.Button("Remember rig for selected target bodies"))
-            {
-                try
-                {
-                    _plugin.Skeletons.RememberBodyRig(targets, targetValue);
-                    target = SkeletonLibrary.BodyRig;
-                    SetMessage("Saved exact target body references.", false);
-                }
-                catch (Exception ex) { SetMessage(ex.Message, true); }
-            }
-        }
-        if (target == SkeletonLibrary.BodyRig && GetBodyRigLabel(swap).Contains("no saved match", StringComparison.Ordinal))
-            RavaFitUiChrome.DrawMutedWrappedText("No saved rig match. Select the target body's reference rig to use and remember it.");
-
-        if (sourceChanged)
-        {
-            foreach (var row in (swap ? _swapRows : _outfitRows).Values.Where(row => row.Selection is not null))
-            {
-                row.Analysis = null;
-                if (swap) StartSwapAnalysis(row); else StartOutfitAnalysis(row);
-            }
-            foreach (var row in (swap ? _swapAccessoryRows : _accessoryRows).Values.Where(row => row.Selection is not null))
-                StartAccessoryAnalysis(row, swap);
-        }
-    }
-
-    private bool ValidateOutfitRigChoices(bool swap, out string reason)
-    {
-        var races = GetRigRaceCodes(swap);
-        var source = swap ? _swapSourceSkeletonId : _convertUseVanilla ? SkeletonLibrary.Vanilla : _convertSourceSkeletonId;
-        var target = swap ? _swapTargetSkeletonId : _convertTargetSkeletonId;
-        if (!_plugin.Skeletons.Supports(source, races))
-        { reason = "Choose a source skeleton covering every selected model race."; return false; }
-        if (target == SkeletonLibrary.BodyRig)
-        {
-            try
-            {
-                foreach (var group in GetTargetRigBodies(swap).GroupBy(p => p.Race))
-                    _ = _plugin.Skeletons.ResolveBodyRig(group);
-            }
-            catch (InvalidOperationException ex) { reason = ex.Message; return false; }
-        }
-        else if (!_plugin.Skeletons.Supports(target, swap ? [GetSwapTargetIdentity().Code] : races))
-        { reason = "Choose a target skeleton covering every selected model race."; return false; }
-        reason = string.Empty;
-        return true;
     }
 
     private void DrawRaceSwapTab()
@@ -1867,7 +1754,6 @@ internal sealed partial class MainWindow : Window, IDisposable
                 RavaFitUiChrome.DrawMutedWrappedText("Lalafell ports are SFW only.");
                 ImGuiHelpers.ScaledDummy(5f);
             }
-            DrawOutfitRigPickers(swap: true);
             DrawSwapOutfitRows();
             DrawAccessoryOutfitRows(swap: true);
             DrawRaceSwapConversionControls();
@@ -3279,14 +3165,14 @@ internal sealed partial class MainWindow : Window, IDisposable
         var choice = row.Selection;
         row.Analysing = true;
         row.Status = "Checking...";
-        _ = AnalyseSwapRowAsync(row.Slot, revision, identity, mod, choice, token, _swapSourceSkeletonId);
+        _ = AnalyseSwapRowAsync(row.Slot, revision, identity, mod, choice, token);
     }
 
-    private async Task AnalyseSwapRowAsync(string rowSlot, int revision, string identity, PenumbraModInfo mod, OutfitModelChoice choice, CancellationToken cancellationToken, string sourceSkeletonId)
+    private async Task AnalyseSwapRowAsync(string rowSlot, int revision, string identity, PenumbraModInfo mod, OutfitModelChoice choice, CancellationToken cancellationToken)
     {
         try
         {
-            var result = await _plugin.Conversion.AnalyseCoverageAsync(mod, choice.Group.StableKey, choice.Option.StableKey, choice.Model, cancellationToken, sourceSkeletonChoiceId: sourceSkeletonId).ConfigureAwait(false);
+            var result = await _plugin.Conversion.AnalyseCoverageAsync(mod, choice.Group.StableKey, choice.Option.StableKey, choice.Model, cancellationToken).ConfigureAwait(false);
             _uiActions.Enqueue(() =>
             {
                 var row = _swapRows[rowSlot];
@@ -3432,7 +3318,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         row.Cancellation = new CancellationTokenSource();
         var token = row.Cancellation.Token; var revision = ++row.Revision; var identity = choice.Identity; var mod = _selectedMod;
         row.Analysing = true; row.Status = "Checking fit...";
-        _ = AnalyseAccessoryRowAsync(row.Slot, revision, identity, mod, choice, swap, token, swap ? _swapSourceSkeletonId : _convertUseVanilla ? SkeletonLibrary.Vanilla : _convertSourceSkeletonId);
+        _ = AnalyseAccessoryRowAsync(row.Slot, revision, identity, mod, choice, swap, token, !swap && _convertUseVanilla ? SkeletonLibrary.Vanilla : SkeletonLibrary.Resolved);
     }
 
     private async Task AnalyseAccessoryRowAsync(string accessorySlot, int revision, string identity, PenumbraModInfo mod, OutfitModelChoice choice, bool swap, CancellationToken cancellationToken, string sourceSkeletonId)
@@ -3547,7 +3433,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         var detectSourceBodies = !_convertUseVanilla;
         row.Analysing = true;
         row.Status = detectSourceBodies ? "Checking source body..." : "Checking fit...";
-        _ = AnalyseOutfitRowAsync(row.Slot, revision, identity, mod, choice, detectSourceBodies, token, _convertUseVanilla ? SkeletonLibrary.Vanilla : _convertSourceSkeletonId);
+        _ = AnalyseOutfitRowAsync(row.Slot, revision, identity, mod, choice, detectSourceBodies, token, _convertUseVanilla ? SkeletonLibrary.Vanilla : SkeletonLibrary.Resolved);
     }
 
     private async Task AnalyseOutfitRowAsync(string rowSlot, int revision, string identity, PenumbraModInfo mod, OutfitModelChoice choice, bool detectSourceBodies, CancellationToken cancellationToken, string sourceSkeletonId)
@@ -3925,7 +3811,6 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private bool CanRaceSwap(out string reason)
     {
-        if (!ValidateOutfitRigChoices(swap: true, out reason)) return false;
         if (_selectedMod is null || _document is null)
         {
             reason = "Select a mod.";
@@ -4137,7 +4022,6 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private bool CanConvert(out string reason)
     {
-        if (!ValidateOutfitRigChoices(swap: false, out reason)) return false;
         if (_selectedMod is null || _document is null)
         {
             reason = "Select a mod.";
@@ -4465,8 +4349,8 @@ internal sealed partial class MainWindow : Window, IDisposable
             requests.Add(new RaceSwapConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 row.Selection.Group.StableKey, row.Selection.Option.StableKey, [row.Selection.Model], slots,
                 GetRaceSwapOutputOptionName(row.Target, identity), identity.Code,
-                SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray(),
-                SourceSkeletonChoiceId: _swapSourceSkeletonId, TargetSkeletonChoiceId: _swapTargetSkeletonId));
+                SourceContainsBody: row.Analysis?.SourceContainsBody,
+                SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray()));
         }
 
         foreach (var accessory in _swapAccessoryRows.Values.Where(row => row.Enabled))
@@ -4486,8 +4370,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             requests.Add(new RaceSwapConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 accessory.Selection.Group.StableKey, accessory.Selection.Option.StableKey, [accessory.Selection.Model], slots,
                 GetRaceSwapOutputOptionName(target, identity), identity.Code, accessory.Analysis.PrimarySlot, accessory.Analysis.SourceContainsBody, false,
-                SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray(),
-                SourceSkeletonChoiceId: _swapSourceSkeletonId, TargetSkeletonChoiceId: _swapTargetSkeletonId));
+                SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray()));
         }
 
         _ = RunUiTask(async () =>
@@ -4566,8 +4449,8 @@ internal sealed partial class MainWindow : Window, IDisposable
 
             requests.Add(new ConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 row.Selection.Group.StableKey, row.Selection.Option.StableKey, [row.Selection.Model], slots, GetOutputOptionName(row.Target),
-                SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray(),
-                SourceSkeletonChoiceId: _convertUseVanilla ? SkeletonLibrary.Vanilla : _convertSourceSkeletonId, TargetSkeletonChoiceId: _convertTargetSkeletonId));
+                SourceContainsBody: row.Analysis?.SourceContainsBody,
+                SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray()));
         }
 
         foreach (var accessory in _accessoryRows.Values.Where(row => row.Enabled))
@@ -4587,8 +4470,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             requests.Add(new ConversionRequest(selectedMod.Directory, selectedMod.Name, selectedMod.ModRoot,
                 accessory.Selection.Group.StableKey, accessory.Selection.Option.StableKey, [accessory.Selection.Model], slots, GetOutputOptionName(target),
                 accessory.Analysis.PrimarySlot, accessory.Analysis.SourceContainsBody, false,
-                SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray(),
-                SourceSkeletonChoiceId: _convertUseVanilla ? SkeletonLibrary.Vanilla : _convertSourceSkeletonId, TargetSkeletonChoiceId: _convertTargetSkeletonId));
+                SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray()));
         }
 
         _ = RunUiTask(async () =>

@@ -15,6 +15,7 @@ import numpy as np
 from .production_spec import complete_slots, infer_layers, native_materials, optional_piercing_part, target_option_groups, excluded_anatomical_material
 from .ffxiv import _inputs
 from .foot_pose import detect as detect_foot_pose, pose_glb
+from .native_clearance_gate import aggregate_clearance
 from final_geometry_review import inspect_final_geometry
 from surface_distance import closest_surface, crossings
 from piercing_coverage import covered_components, triangle_keys, is_body_hair_material, attached_body_hair
@@ -196,9 +197,11 @@ def _convert(spec,export):
         target_mesh_materials[slot]=kept
         target_materials[slot]={m["normalised_material"] for m in kept.values()}
         if excluded:omitted_overlay[slot]=excluded
-    source_contains_body=bool(spec.get("source_contains_body",bool(export._embedded_body_materials(source))))
+    body_meshes=set(export._actual_source_body_meshes(source,source_materials))
+    source_contains_body=bool(body_meshes)
     fit_only,transplant,accessory_slot=export._resolve_output_policy(spec,source_contains_body)
-    body_meshes=set(export._find_body_meshes(source,source_materials)) if source_contains_body else set()
+    if not source_contains_body and spec.get("source_contains_body"):
+        print("[LoBoFit] Source model has no embedded body; preserving the authored garment-only output.",file=sys.stderr,flush=True)
     if transplant and not targets:
         raise ValueError("No native target body exports were supplied")
     mesh_filter=set(spec["mesh_filter"]) if spec.get("mesh_filter") else None
@@ -327,7 +330,6 @@ def _convert(spec,export):
                 if warning:
                     warnings.append(warning)
                     print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
-            from .native_clearance_gate import aggregate_clearance
             review["aggregate_clearance"]=aggregate_clearance([r.get("native_qualification") or r.get("source_qualification") for r in review["meshes"].values()])
             if review["aggregate_clearance"]["status"]=="failed":raise FitClearanceError("LoBoFit cumulative garment clearance exceeds the quality margin")
         except FitClearanceError as error:
@@ -554,13 +556,14 @@ def _convert(spec,export):
                     if msg not in warnings:warnings.append(msg)
                     print(f"[LoBoFit] WARNING: {msg}",file=sys.stderr,flush=True)
             export_review["aggregate_clearance"]=aggregate_clearance([r.get("native_qualification") for r in export_review["meshes"].values()])
-            if export_review["aggregate_clearance"]["status"]=="failed" and not failed:
-                raise FitClearanceError("LoBoFit cumulative serialized native clearance exceeds the quality margin")
-            if failed:
+            aggregate_failed=export_review["aggregate_clearance"]["status"]=="failed"
+            if failed or aggregate_failed:
                 # Do not publish a failed fit, but retain its exact geometry
                 # and witnesses for diagnosis rather than losing a long solve.
                 witnesses=[]
-                for name,row in failed.items():
+                affected=failed or {name:row for name,row in export_review["meshes"].items()
+                                    if row.get("clearance_status")=="minor_warning"}
+                for name,row in affected.items():
                     garment_tri=positions[name][original.data(name)["F"]]
                     for item,tri in native_parts:
                         hit=crossings(garment_tri,tri)
@@ -576,6 +579,8 @@ def _convert(spec,export):
                 (d/"failed-native.json").write_text(json.dumps(data,indent=2,allow_nan=False),encoding="utf-8")
                 final.replace(preview)
                 (d/"failed-native.json").replace(report)
+                if not failed:
+                    raise FitClearanceError(f"LoBoFit cumulative serialized native clearance exceeds the quality margin; diagnostic {report}")
                 first, row = next(iter(failed.items()))
                 raise FitClearanceError(f"LoBoFit final native export has {row.get('native_qualification',{}).get('new_crossing_faces',row['body_crossing_faces'])} new body-crossing faces in {first}; diagnostic {report}")
             if optional_contacts:

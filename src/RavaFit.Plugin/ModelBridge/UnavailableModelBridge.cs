@@ -12,6 +12,12 @@ internal sealed class UnavailableModelBridge : IModelBridge
 
     public IReadOnlyList<string> ResolveSkeletonPaths(ModelExportRequest request) => throw new InvalidOperationException(Status.Detail);
 
+    public Task<IReadOnlyList<string>> GetReferencedBoneNamesAsync(string physicalMdlPath, CancellationToken cancellationToken = default)
+        => throw new InvalidOperationException(Status.Detail);
+
+    public Task<IReadOnlyList<string>> GetSkeletonBoneNamesAsync(ModelExportRequest request, CancellationToken cancellationToken = default)
+        => throw new InvalidOperationException(Status.Detail);
+
     public Task<IReadOnlyList<string>> FindMissingBonesAsync(ModelExportRequest request, CancellationToken cancellationToken = default)
         => Task.FromException<IReadOnlyList<string>>(new InvalidOperationException(Status.Detail));
 

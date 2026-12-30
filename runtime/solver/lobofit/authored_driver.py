@@ -282,8 +282,7 @@ def source_model_authority(export,row,*,native=False,detailed=False):
         metadata["slots"].append(item)
     names=export._rig_names_from_loaded_glb(proxy,row.get("rig_mesh"))
     _,_,materials,by_slot,_,tmaterials,payloads=export._load_pairs(metadata,names,proxy,export_only=True)
-    contained=bool(row.get("source_contains_body",bool(export._embedded_body_materials(proxy))))
-    body=set(export._find_body_meshes(proxy,materials))if contained else set()
+    body=set(export._actual_source_body_meshes(proxy,materials))
     if not native:return original,body
     from .native_contact_runtime import prepared_anatomy
     from .production_spec import native_materials

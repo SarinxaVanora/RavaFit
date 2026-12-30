@@ -37,7 +37,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # Compatibility module name: native export helpers only; geometry is owned by lobofit.authored_driver.
-PRODUCTION_REVISION = "1.2.21-authored-universal"
+PRODUCTION_REVISION = "1.2.22-authored-universal"
 
 
 def runtime_self_test() -> dict[str, object]:
@@ -745,6 +745,23 @@ def _primitive_material_names(glb: GLB, mesh_index: int) -> list[str]:
         mi = p.get("material")
         out.append(_normalise_material(materials[mi].get("name", "")) if mi is not None and 0 <= mi < len(materials) else "")
     return out
+
+
+def _actual_source_body_meshes(glb: GLB, body_materials: set[str]) -> list[str]:
+    """Classify body presence from actual indexed model materials, not UI hints.
+
+    Fully enclosed garments frequently contain no embedded skin. A target
+    reference is still needed for fitting, but must never cause a skin graft
+    or an error merely because the original contained none. Conversely, retain
+    strict validation when actual body-package material is present but the
+    reference cannot identify it.
+    """
+    matched=any(_material_matches_body_package(mat,body_materials)
+                for mi,_ in enumerate(glb.js.get("meshes", []))
+                for mat in _primitive_material_names(glb,mi))
+    if matched or _embedded_body_materials(glb):
+        return _find_body_meshes(glb,body_materials)
+    return []
 
 
 def _find_body_meshes(glb: GLB, body_materials: set[str]) -> list[str]:

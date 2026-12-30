@@ -57,7 +57,8 @@ public sealed record BodyVariantInfo(
     string? CanonicalRaceCode = null,
     IReadOnlyCollection<string>? Sexes = null,
     string? SupportSurface = null,
-    IReadOnlyCollection<string>? PiercingRaceCodes = null)
+    IReadOnlyCollection<string>? PiercingRaceCodes = null,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? RigBonesByPayloadRace = null)
 {
     /// <summary>Catalogue display labels only: retain the original authored names for matching and output.
     /// A redundant family suffix may be removed, but authored sizes, abbreviations and custom names are preserved.</summary>
@@ -80,6 +81,14 @@ public sealed record BodyVariantInfo(
         var label = trimmed[..start].TrimEnd();
         return string.IsNullOrWhiteSpace(label) ? name : label;
     }
+
+    // Rig race and payload race can differ (shared Lalafell feet or
+    // Midlander payload aliases). The exact payload supplies bone evidence;
+    // the destination character still supplies the actual armature race.
+    public IReadOnlyList<string>? RigBonesForCharacter(string characterRace)
+        => CharacterRaceCatalog.ResolveBodyPayloadRace(this, characterRace) is { } payloadRace
+            && RigBonesByPayloadRace is not null && RigBonesByPayloadRace.TryGetValue(payloadRace, out var bones)
+            ? bones : null;
 
     public bool SupportsGender(string? gender)
     {

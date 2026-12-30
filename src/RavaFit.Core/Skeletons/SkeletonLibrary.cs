@@ -86,6 +86,13 @@ public sealed class SkeletonLibrary
         }
     }
 
+    public IReadOnlyList<string> SavedBodyRigChoices(IEnumerable<(BodyVariantInfo Body, string Race)> bodies)
+    {
+        var assignments = Volatile.Read(ref _bodyBindings);
+        return bodies.Select(pair => assignments.GetValueOrDefault(BodyKey(pair.Body, pair.Race)))
+            .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+    }
+
     /// <summary>Do not infer a family from body names or silently combine incompatible rigs.</summary>
     public string ResolveBodyRig(IEnumerable<(BodyVariantInfo Body, string Race)> bodies)
     {

@@ -14,7 +14,7 @@ def _declaration() -> bytes:
     return bytes(block)
 
 
-def _write_mdl(path: Path, meshes: list[dict], materials: list[str]) -> None:
+def _write_mdl(path: Path, meshes: list[dict], materials: list[str], *, joints=None, bone_sets=None) -> None:
     mesh_count = len(meshes)
     material_count = len(materials)
     mesh_part_specs = []
@@ -39,18 +39,21 @@ def _write_mdl(path: Path, meshes: list[dict], materials: list[str]) -> None:
         mesh_part_specs.append(normalised)
 
     total_parts = sum(len(specs) for specs in mesh_part_specs)
-    strings = ["j_kosi", *materials]
+    joints = ["j_kosi"] if joints is None else joints
+    bone_sets = [[0]] if bone_sets is None else bone_sets
+    bone_table, bone_words = graft._pack_bone_sets(bone_sets)
+    strings = [*joints, *materials]
     path_block = b"".join(value.encode() + b"\0" for value in strings)
     model_values = [
-        mesh_count, 0, total_parts, material_count, 1, 1, 0, 0,
+        mesh_count, 0, total_parts, material_count, len(joints), len(bone_sets), 0, 0,
         0, 1, 0, 0, 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0,
-        2, 0, 0, 0, 0, 0,
+        bone_words, 0, 0, 0, 0, 0,
     ]
     model_data = struct.pack(graft.MODEL_DATA_FMT, *model_values)
     metadata_size = (
         68 + 136 * mesh_count + 8 + len(path_block) + 4 + len(model_data)
         + 3 * 60 + mesh_count * 36 + total_parts * 16
-        + material_count * 4 + 4 + 8
+        + material_count * 4 + len(joints)*4 + len(bone_table)
     )
 
     vertex_buffer = bytearray()
@@ -66,7 +69,7 @@ def _write_mdl(path: Path, meshes: list[dict], materials: list[str]) -> None:
         for value in mesh["indices"]:
             index_buffer.extend(struct.pack("<H", value))
         infos.append((
-            mesh["vcount"], mesh["icount"], mesh["mat"], next_part_index, len(part_specs), 0,
+            mesh["vcount"], mesh["icount"], mesh["mat"], next_part_index, len(part_specs), mesh.get("bone_set",0),
             index_offset, vertex_offset, 0, 0, 12, 0, 0, 1,
         ))
         relative = 0
@@ -106,15 +109,15 @@ def _write_mdl(path: Path, meshes: list[dict], materials: list[str]) -> None:
     data.extend(b"".join(struct.pack("<iihhhhiiiiBBBB", *row) for row in infos))
     data.extend(b"".join(struct.pack("<IIIHH", *row) for row in parts))
     data.extend(b"\0" * (material_count * 4))
-    data.extend(b"\0" * 4)
-    data.extend(struct.pack("<hh", 0, 1))
-    data.extend(struct.pack("<h", 0))
-    data.extend(b"\0\0")
+    data.extend(b"\0" * (len(joints)*4))
+    data.extend(bone_table)
     assert len(data) == metadata_size
     data.extend(vertex_buffer)
     data.extend(index_buffer)
 
     struct.pack_into("<I", data, 0, 6)
+    struct.pack_into("<I", data, 4, mesh_count*136)
+    struct.pack_into("<I", data, 8, vertex_offset-68-mesh_count*136)
     struct.pack_into("<H", data, 12, mesh_count)
     struct.pack_into("<H", data, 14, material_count)
     struct.pack_into("<I", data, 16, vertex_offset)
@@ -239,3 +242,28 @@ def test_authored_foot_pose_graft_keeps_native_topology_and_garment(tmp_path):
     report.write_text(json.dumps({"transplant":{"authored_foot_pose":payload,"inserted":[{"slot":"Feet","name":"mesh 1","target_xiv_mesh_index":0}]}}))
     with pytest.raises(ValueError,match="does not match supplied native"):
         graft.graft_native_body(imported,tmp_path/"rejected.mdl",report,{"Feet":str(native)})
+
+
+def test_native_body_graft_expands_compacted_bone_table_preserves_garment(tmp_path):
+    mesh={"vcount":3,"icount":3,"positions":[(0,0,0),(1,0,0),(0,1,0)],"indices":[0,1,2]}
+    imported=tmp_path/"imported.mdl";native=tmp_path/"native.mdl";out=tmp_path/"out.mdl";report=tmp_path/"report.json"
+    _write_mdl(imported,[dict(mesh,mat=0,bone_set=0),dict(mesh,mat=1,bone_set=1)],
+               ["/body.mtrl","/garment.mtrl"],joints=["j_kosi","j_hand"],bone_sets=[[0,1],[1,0]])
+    # The source native table includes two dead ordinals; the output can
+    # substitute only these while preserving the actual weighted ordinals.
+    _write_mdl(native,[dict(mesh,mat=0)],["/body.mtrl"],
+               joints=["j_kosi","unused_a","j_hand","unused_b"],bone_sets=[[0,1,2,3]])
+    report.write_text(json.dumps({"transplant":{"inserted":[{"slot":"Chest","name":"mesh 0","target_xiv_mesh_index":0}]}}))
+    result=graft.graft_native_body(imported,out,report,{"Chest":str(native)})
+    assert result["ok"]
+    actual=graft._parse(out);old=graft._parse(imported)
+    assert actual["bone_sets"]==[[0,0,1,0],[1,0]]
+    assert result["body_checks"]["0"]["weighted_bone_names_exact"]
+    assert len(result["body_checks"]["0"]["unused_bone_substitutions"])==2
+    assert result["non_body_checks"]["1"]["bone_table_exact"]
+    assert graft._stream_block(actual,1,0)==graft._stream_block(old,1,0)
+    for meta in actual["bone_set_meta"]:
+        relative,count=struct.unpack_from("<hh",actual["data"],meta["meta_off"])
+        assert meta["meta_off"]+4*relative==meta["data_off"]
+        assert count==meta["count"]
+    assert struct.unpack_from("<I",actual["data"],8)[0]==actual["lods"][0]["voff"]-68-2*136

@@ -152,7 +152,26 @@ def _parse(path: str | Path) -> dict[str, Any]:
         'attributes': attribute_names, 'mesh_parts': mesh_parts,
         'mesh_parts_start': mesh_parts_start, 'mesh_parts_end': mesh_parts_end,
         'joint_names': joint_names, 'materials': material_names, 'bone_sets': bone_sets, 'bone_set_meta': bone_set_meta,
+        'bone_set_start': bone_set_start, 'bone_set_end': bone_set_end,
     }
+
+
+def _pack_bone_sets(sets: list[list[int]]) -> tuple[bytes, int]:
+    """FFXIV v6: per-set relative dword offset, count, padded int16 indices."""
+    headers=bytearray();values=bytearray()
+    for i,indices in enumerate(sets):
+        # Offset measured from this four-byte header, not from the table start.
+        relative=(4*len(sets)+len(values)-4*i)//4
+        if not 0 <= relative <= 32767 or len(indices)>32767:
+            raise ValueError('Native body graft exceeds XIV bone-set metadata limits.')
+        if any(not 0 <= v <= 32767 for v in indices):
+            raise ValueError('Native body graft contains an invalid global joint index.')
+        headers.extend(struct.pack('<hh',relative,len(indices)))
+        if indices:values.extend(struct.pack('<'+'h'*len(indices),*indices))
+        if len(indices)%2:values.extend(b'\0\0')
+    words=len(values)//2
+    if words>32767:raise ValueError('Native body graft exceeds XIV bone-set storage.')
+    return bytes(headers+values),words
 
 
 def _bone_names(model: dict[str, Any], mesh_index: int) -> list[str]:
@@ -1195,6 +1214,7 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
         weighted_ordinals_by_bone_set.setdefault(bone_set_index, set()).update(_weighted_local_bone_ordinals_for_mesh(native, nm))
 
     substituted_unused_slots: dict[int, list[tuple[int, str]]] = {}
+    rebuilt_bone_sets=[list(indices) for indices in output['bone_sets']]
     for bone_set_index, native_names in bone_set_requirements.items():
         weighted_ordinals = weighted_ordinals_by_bone_set.get(bone_set_index, set())
         translated = []
@@ -1210,28 +1230,32 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
                 global_index = fallback_global_index
                 substitutions.append((ordinal, name))
             translated.append(global_index)
-        meta = output['bone_set_meta'][bone_set_index]
-        if int(meta['count']) != len(translated):
-            raise ValueError(
-                f'Native body graft bone-set size mismatch for output set {bone_set_index}: '
-                f'{meta["count"]} reconstructed vs {len(translated)} native.'
-            )
-        for ordinal, global_index in enumerate(translated):
-            if global_index < -32768 or global_index > 32767:
-                raise ValueError(f'Global joint index {global_index} exceeds XIV MDL bone-set int16 storage.')
-            struct.pack_into('<h', prefix, int(meta['data_off']) + ordinal * 2, global_index)
-        substituted_unused_slots[bone_set_index] = substitutions
+        # Penumbra may compact unused ordinals. Restore the complete local
+        # table before inserting byte-exact native vertex streams. Every
+        # untouched garment set remains numerically identical.
+        rebuilt_bone_sets[bone_set_index]=translated
+        substituted_unused_slots[bone_set_index]=substitutions
+
+    new_bone_set_table,bone_set_words=_pack_bone_sets(rebuilt_bone_sets)
+    # BoneSetSize is measured in int16 words, including per-set alignment.
+    struct.pack_into('<h',prefix,output['model_data_offset']+40,bone_set_words)
+    bone_set_start=int(output['bone_set_start']);bone_set_end=int(output['bone_set_end'])
+    bone_set_delta=len(new_bone_set_table)-(bone_set_end-bone_set_start)
 
     new_vertex_size = len(new_vertex_buffer)
     new_index_size = len(new_index_buffer)
 
     old_mesh_part_bytes = int(output['mesh_parts_end']) - int(output['mesh_parts_start'])
     mesh_part_delta = len(new_mesh_part_table) - old_mesh_part_bytes
-    new_vertex_offset = int(lod0['voff']) + mesh_part_delta
+    new_vertex_offset = int(lod0['voff']) + mesh_part_delta + bone_set_delta
     new_index_offset = new_vertex_offset + new_vertex_size
     if new_vertex_offset < 0 or new_index_offset < new_vertex_offset:
         raise ValueError('Native body graft generated invalid vertex/index buffer offsets.')
 
+    # Runtime metadata includes both resized tables; retain the original stack size.
+    runtime_size=new_vertex_offset-68-struct.unpack_from('<I',prefix,4)[0]
+    if runtime_size<0:raise ValueError('Native body graft generated invalid runtime metadata size.')
+    struct.pack_into('<I',prefix,8,runtime_size)
     struct.pack_into('<I', prefix, 16, new_vertex_offset) # file header vertexBufferOffsets[0]
     struct.pack_into('<I', prefix, 28, new_index_offset)  # file header indexBufferOffsets[0]
     struct.pack_into('<I', prefix, 40, new_vertex_size)   # file header vertexBufferSizes[0]
@@ -1256,6 +1280,8 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     # sets, materials, shape metadata) move together without stale write offsets.
     mesh_parts_start = int(output['mesh_parts_start'])
     mesh_parts_end = int(output['mesh_parts_end'])
+    # Bone tables occur after MeshParts; splice the later table first so both original offsets stay valid.
+    prefix = prefix[:bone_set_start]+new_bone_set_table+prefix[bone_set_end:]
     prefix = prefix[:mesh_parts_start] + new_mesh_part_table + prefix[mesh_parts_end:]
     if len(prefix) != new_vertex_offset:
         raise ValueError(
@@ -1338,12 +1364,14 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
             for part in (final_info.get('parts') or [])
         ]
         part_semantics_exact = final_part_signature == garment_part_signatures.get(mesh_index, [])
-        exact = before_hashes == after_hashes and index_exact and part_semantics_exact
+        bone_table_exact = _bone_names(final,mesh_index)==_bone_names(output,mesh_index)
+        exact = before_hashes == after_hashes and index_exact and part_semantics_exact and bone_table_exact
         if not exact:
             raise ValueError(f'Native body graft altered non-body output mesh {mesh_index}.')
         garment_checks[str(mesh_index)] = {
             'vertex_streams_exact': before_hashes == after_hashes,
             'indices_exact': index_exact, 'mesh_part_semantics_exact': part_semantics_exact,
+            'bone_table_exact': bone_table_exact,
         }
 
     if preserved_flags is not None:

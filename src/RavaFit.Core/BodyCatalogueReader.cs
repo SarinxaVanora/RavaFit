@@ -13,6 +13,7 @@ public static class BodyCatalogueReader
         using var catalogue = ReadJson(archive, "catalogue.json");
         using var payloadIndex = ReadOptionalJson(archive, "payload_index.json");
         var piercingPayloadIds = ReadPiercingPayloadIds(payloadIndex?.RootElement);
+        var rigBonesByPayload = ReadRigBonesByPayload(payloadIndex?.RootElement);
         var format = GetString(manifest.RootElement, "format");
         var version = GetInt(manifest.RootElement, "version");
         if (!string.Equals(format, "RBODY", StringComparison.OrdinalIgnoreCase) || version < 3)
@@ -48,6 +49,7 @@ public static class BodyCatalogueReader
                     var raceCodes = new List<string>();
                     string? canonicalRaceCode = null;
                     var piercingRaceCodes = new List<string>();
+                    var rigBones = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
                     if (TryGetProperty(variant, "race_payloads", out var racePayloads) && racePayloads.ValueKind == JsonValueKind.Array)
                     {
                         foreach (var racePayload in racePayloads.EnumerateArray())
@@ -61,9 +63,12 @@ public static class BodyCatalogueReader
                                 canonicalRaceCode = raceCode;
                             if (!string.IsNullOrWhiteSpace(raceCode) && !string.IsNullOrWhiteSpace(racePayloadId) && piercingPayloadIds.Contains(racePayloadId))
                                 piercingRaceCodes.Add(raceCode);
+                            if (!string.IsNullOrWhiteSpace(raceCode) && !string.IsNullOrWhiteSpace(racePayloadId)
+                                && rigBonesByPayload.TryGetValue(racePayloadId, out var bones))
+                                rigBones[raceCode] = bones;
                         }
                     }
-                    variants.Add(new BodyVariantInfo(bodyCollection, bodyId, bodyName, CanonicalSlot(slot.Name), variantId, variantName, Path.GetFullPath(path), payloadId, raceCodes, targetOptionProfileId, canonicalRaceCode, sexes, supportSurface, piercingRaceCodes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()));
+                    variants.Add(new BodyVariantInfo(bodyCollection, bodyId, bodyName, CanonicalSlot(slot.Name), variantId, variantName, Path.GetFullPath(path), payloadId, raceCodes, targetOptionProfileId, canonicalRaceCode, sexes, supportSurface, piercingRaceCodes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), rigBones));
                 }
             }
         }
@@ -78,6 +83,22 @@ public static class BodyCatalogueReader
         if (entry is null) return null;
         using var stream = entry.Open();
         return JsonDocument.Parse(stream);
+    }
+
+    private static Dictionary<string, IReadOnlyList<string>> ReadRigBonesByPayload(JsonElement? payloadIndex)
+    {
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        if (payloadIndex is not { ValueKind: JsonValueKind.Object } index) return result;
+        foreach (var property in index.EnumerateObject())
+        {
+            var payload = property.Value;
+            if (payload.ValueKind != JsonValueKind.Object || !TryGetProperty(payload, "joint_names", out var names)
+                || names.ValueKind != JsonValueKind.Array || !names.EnumerateArray().All(node =>
+                    node.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(node.GetString())))
+                continue;
+            result[property.Name] = names.EnumerateArray().Select(node => node.GetString()!).Distinct(StringComparer.Ordinal).ToArray();
+        }
+        return result;
     }
 
     private static HashSet<string> ReadPiercingPayloadIds(JsonElement? payloadIndex)

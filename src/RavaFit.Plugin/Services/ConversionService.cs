@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Dalamud.Plugin.Services;
 using RavaFit.Core.Models;
+using RavaFit.Core.Conversion;
 using RavaFit.Core.Skeletons;
 using RavaFit.Core.Penumbra;
 using RavaFit.ModelBridge;
@@ -67,7 +68,8 @@ internal sealed class ConversionService
             .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
             .ToArray();
         var originalRequest = new ModelExportRequest(model.GamePath, physicalMdl, string.Empty, estOverrides, SkeletonChoiceId: sourceSkeletonChoiceId);
-        var skeletonPaths = _bridge.ResolveSkeletonPaths(originalRequest);
+        var skeletonPaths = await _bridge.ResolveSourceRigAsync(originalRequest, ResolveRaceCode(model.GamePath),
+            sourceSkeletonChoiceId == SkeletonLibrary.Vanilla, cancellationToken).ConfigureAwait(false);
         var rigStamp = string.Join(";", skeletonPaths.Select(path =>
         {
             if (!Path.IsPathRooted(path)) return path;
@@ -333,21 +335,25 @@ internal sealed class ConversionService
             var estOverrides = document.GetEstSkeletonOverrides(request.GroupKey, request.SourceOptionKey, model.GamePath, activeSettings)
                 .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
                 .ToArray();
-            var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, estOverrides,
-                    SkeletonChoiceId: useVanillaSourceBody ? SkeletonLibrary.Vanilla : request.SourceSkeletonChoiceId);
-            var targetExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides,
-                    SkeletonChoiceId: ResolveTargetSkeletonChoice(request.TargetSkeletonChoiceId, slots, request.SupportContext, modelRaceCode));
-            var sourceSkeletonPaths = _bridge.ResolveSkeletonPaths(sourceExport);
-            var skeletonPaths = _bridge.ResolveSkeletonPaths(targetExport);
+            var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, estOverrides);
+            var targetExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides);
+            var sourceSkeletonPaths = await _bridge.ResolveSourceRigAsync(sourceExport, modelRaceCode, useVanillaSourceBody, cancellationToken).ConfigureAwait(false);
+            var skeletonPaths = await ResolveTargetSkeletonPathsAsync(targetExport, slots, request.SupportContext, modelRaceCode, modelRaceCode, work, cancellationToken).ConfigureAwait(false);
             var distinctRigs = !sourceSkeletonPaths.SequenceEqual(skeletonPaths, StringComparer.OrdinalIgnoreCase);
+            var targetRigRequest = targetExport with { SkeletonPathsOverride = skeletonPaths };
+            var missingBones = await _bridge.FindMissingBonesAsync(targetRigRequest, cancellationToken).ConfigureAwait(false);
+            ValidateProxyRequirement(missingBones, distinctRigs, useVanillaSourceBody);
 
             SetProgress(ConversionStage.Exporting, 0.10f, skeletonPaths.Count > 1 ? "Exporting model + supplemental skeleton" : "Exporting model");
             if (distinctRigs)
                 await _bridge.ExportAsync(sourceExport with { SkeletonPathsOverride = sourceSkeletonPaths }, cancellationToken).ConfigureAwait(false);
-            await _bridge.ExportAsync(targetExport with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
+            if (missingBones.Count == 0)
+                await _bridge.ExportAsync(targetRigRequest, cancellationToken).ConfigureAwait(false);
 
             SetProgress(ConversionStage.Preparing, 0.20f, "Preparing target body regions");
             var targetBodies = await PrepareTargetBodiesAsync(slots, work, modelRaceCode, estOverrides, skeletonPaths, null, cancellationToken).ConfigureAwait(false);
+            var targetProxyBoneMap = await PrepareRigProxyAsync(missingBones, sourceRestGlb, sourceGlb,
+                targetBodies.Glbs[modelSlot], slots, modelRaceCode, cancellationToken).ConfigureAwait(false);
             var vanillaSourceBodies = useVanillaSourceBody
                 ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths, cancellationToken).ConfigureAwait(false)
                 : null;
@@ -358,6 +364,7 @@ internal sealed class ConversionService
                 model_slot = modelSlot,
                 source_glb = sourceGlb,
                 source_rest_glb = distinctRigs ? sourceRestGlb : null,
+                target_proxy_bone_map = targetProxyBoneMap,
                 source_race_code = modelRaceCode,
                 target_race_code = modelRaceCode,
                 source_body_glbs = vanillaSourceBodies?.ToDictionary(pair => pair.Key, pair => pair.Value.Glb, StringComparer.OrdinalIgnoreCase),
@@ -391,8 +398,11 @@ internal sealed class ConversionService
 
             SetProgress(ConversionStage.Building, 0.68f, transplantTargetBody ? "Building model + restoring native body" : "Building garment-only model");
             var mdl = await _bridge.ImportAsync(new ModelImportRequest(model.GamePath, physicalMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
-            if (transplantTargetBody)
+            var nativeTransplant = NativeBodyTransplantPolicy.ShouldTransplant(transplantTargetBody, reply.RootElement);
+            if (nativeTransplant)
                 mdl = await RestoreNativeTargetBodyAsync(mdl, physicalMdl, work, reply.RootElement, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
+            if (missingBones.Count > 0)
+                await ValidateNativeRigAsync(targetRigRequest, mdl, work, cancellationToken).ConfigureAwait(false);
             var generated = await _store.WriteAsync(request.ModRoot, model.GamePath, request.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
             var generatedSupportFiles = new List<string>();
 
@@ -401,7 +411,7 @@ internal sealed class ConversionService
             try
             {
                 var targetBodyGroups = Array.Empty<V4TargetBodyGroupRequest>();
-                if (transplantTargetBody && physicalBodySlot is not null)
+                if (nativeTransplant && physicalBodySlot is not null)
                 {
                     var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
                     var preparedBodyOptions = await _bodies.PrepareTargetBodyOptionsAsync(primarySelection.Target, modelSlot, ResolveBodyRaceCode(primarySelection.Target, modelRaceCode), request.ModRoot, cancellationToken).ConfigureAwait(false);
@@ -526,23 +536,29 @@ internal sealed class ConversionService
                 var estOverrides = document.GetEstSkeletonOverrides(itemRequest.GroupKey, itemRequest.SourceOptionKey, model.GamePath, activeSettings)
                     .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
                     .ToArray();
-                var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, estOverrides,
-                    SkeletonChoiceId: useVanillaSourceBody ? SkeletonLibrary.Vanilla : itemRequest.SourceSkeletonChoiceId);
-                var targetExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides,
-                    SkeletonChoiceId: ResolveTargetSkeletonChoice(itemRequest.TargetSkeletonChoiceId, slots, itemRequest.SupportContext, modelRaceCode));
-                var sourceSkeletonPaths = _bridge.ResolveSkeletonPaths(sourceExport);
-                var skeletonPaths = _bridge.ResolveSkeletonPaths(targetExport);
+                var sourceExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, estOverrides);
+                var targetExport = new ModelExportRequest(model.GamePath, physicalMdl, sourceGlb, estOverrides);
+                var sourceSkeletonPaths = await _bridge.ResolveSourceRigAsync(sourceExport, modelRaceCode, useVanillaSourceBody, cancellationToken).ConfigureAwait(false);
+                var skeletonPaths = await ResolveTargetSkeletonPathsAsync(targetExport, slots, itemRequest.SupportContext, modelRaceCode, modelRaceCode, work, cancellationToken).ConfigureAwait(false);
                 var distinctRigs = !sourceSkeletonPaths.SequenceEqual(skeletonPaths, StringComparer.OrdinalIgnoreCase);
+                var targetRigRequest = targetExport with { SkeletonPathsOverride = skeletonPaths };
+                var missingBones = await _bridge.FindMissingBonesAsync(targetRigRequest, cancellationToken).ConfigureAwait(false);
+                ValidateProxyRequirement(missingBones, distinctRigs, useVanillaSourceBody);
 
                 SetProgress(ConversionStage.Exporting, Step(0.08f), $"{prefix} — exporting");
                 if (distinctRigs)
                     await _bridge.ExportAsync(sourceExport with { SkeletonPathsOverride = sourceSkeletonPaths }, cancellationToken).ConfigureAwait(false);
-                await _bridge.ExportAsync(targetExport with { SkeletonPathsOverride = skeletonPaths }, cancellationToken).ConfigureAwait(false);
-                if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
-                    throw new InvalidDataException($"Model bridge did not produce a GLB for {model.FileName}.");
+                if (missingBones.Count == 0)
+                {
+                    await _bridge.ExportAsync(targetRigRequest, cancellationToken).ConfigureAwait(false);
+                    if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
+                        throw new InvalidDataException($"Model bridge did not produce a GLB for {model.FileName}.");
+                }
 
                 SetProgress(ConversionStage.Preparing, Step(0.22f), $"{prefix} — preparing body support regions");
                 var targetBodies = await PrepareTargetBodiesAsync(slots, work, modelRaceCode, estOverrides, skeletonPaths, targetBodyArtifactCache, cancellationToken).ConfigureAwait(false);
+                var targetProxyBoneMap = await PrepareRigProxyAsync(missingBones, sourceRestGlb, sourceGlb,
+                    targetBodies.Glbs[modelSlot], slots, modelRaceCode, cancellationToken).ConfigureAwait(false);
                 var vanillaSourceBodies = useVanillaSourceBody
                     ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths, cancellationToken).ConfigureAwait(false)
                     : null;
@@ -553,6 +569,7 @@ internal sealed class ConversionService
                     model_slot = modelSlot,
                     source_glb = sourceGlb,
                     source_rest_glb = distinctRigs ? sourceRestGlb : null,
+                    target_proxy_bone_map = targetProxyBoneMap,
                     source_race_code = modelRaceCode,
                     target_race_code = modelRaceCode,
                     source_body_glbs = vanillaSourceBodies?.ToDictionary(pair => pair.Key, pair => pair.Value.Glb, StringComparer.OrdinalIgnoreCase),
@@ -579,8 +596,11 @@ internal sealed class ConversionService
                 preparedFits.Add(new PreparedOutfitFit(specPath, solvedGlb, model.FileName, $"{prefix} — {(transplantTargetBody ? "building model + restoring native body" : "building garment-only model")}", async reply =>
                 {
                     var mdl = await _bridge.ImportAsync(new ModelImportRequest(model.GamePath, physicalMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
-                    if (transplantTargetBody)
+                    var nativeTransplant = NativeBodyTransplantPolicy.ShouldTransplant(transplantTargetBody, reply);
+                    if (nativeTransplant)
                         mdl = await RestoreNativeTargetBodyAsync(mdl, physicalMdl, work, reply, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
+                    if (missingBones.Count > 0)
+                        await ValidateNativeRigAsync(targetRigRequest, mdl, work, cancellationToken).ConfigureAwait(false);
                     var generated = await _store.WriteAsync(request.ModRoot, model.GamePath, itemRequest.OutputOptionName, mdl, cancellationToken).ConfigureAwait(false);
                     generatedFiles.Add(generated);
 
@@ -594,7 +614,7 @@ internal sealed class ConversionService
                         throw new InvalidOperationException($"The outfit transaction attempted to generate '{generated.GamePath}' more than once.");
 
                     // Fit-only accessories do not inherit target-body option groups.
-                    if (transplantTargetBody && physicalBodySlot is not null)
+                    if (nativeTransplant && physicalBodySlot is not null)
                     {
                         var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
                         var preparedBodyOptions = await _bodies.PrepareTargetBodyOptionsAsync(primarySelection.Target, modelSlot, ResolveBodyRaceCode(primarySelection.Target, modelRaceCode), request.ModRoot, cancellationToken).ConfigureAwait(false);
@@ -764,11 +784,12 @@ internal sealed class ConversionService
                     && !targetEstOverrides.Any(x => x.Entry > 0))
                     throw new NotSupportedException($"This outfit uses a race-specific body skeleton but has no matching {targetIdentity.DisplayName} skeleton mapping.");
 
-                var sourceSkeletonRequest = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, sourceEstOverrides, SkeletonChoiceId: itemRequest.SourceSkeletonChoiceId);
-                var sourceSkeletonPaths = _bridge.ResolveSkeletonPaths(sourceSkeletonRequest);
+                var sourceSkeletonRequest = new ModelExportRequest(model.GamePath, physicalMdl, sourceRestGlb, sourceEstOverrides);
+                var sourceSkeletonPaths = await _bridge.ResolveSourceRigAsync(sourceSkeletonRequest, sourceRaceCode, false, cancellationToken).ConfigureAwait(false);
                 var resolvedSourceSkeletonRequest = sourceSkeletonRequest with { SkeletonPathsOverride = sourceSkeletonPaths };
-                var targetSkeletonRequest = new ModelExportRequest(targetGamePath, physicalMdl, sourceGlb, targetEstOverrides, SkeletonChoiceId: ResolveTargetSkeletonChoice(itemRequest.TargetSkeletonChoiceId, slots, itemRequest.SupportContext, targetIdentity.Code, sourceRaceCode));
-                var targetSkeletonPaths = _bridge.ResolveSkeletonPaths(targetSkeletonRequest);
+                var targetSkeletonRequest = new ModelExportRequest(targetGamePath, physicalMdl, sourceGlb, targetEstOverrides);
+                var targetSkeletonPaths = await ResolveTargetSkeletonPathsAsync(targetSkeletonRequest, slots, itemRequest.SupportContext,
+                    targetIdentity.Code, sourceRaceCode, work, cancellationToken).ConfigureAwait(false);
                 var resolvedTargetSkeletonRequest = targetSkeletonRequest with { SkeletonPathsOverride = targetSkeletonPaths };
                 var skeletonRetarget = CharacterRaceCatalog.RequiresSkeletonProportionRetarget(sourceRaceCode, targetIdentity.Code);
                 var distinctRigs = skeletonRetarget || !sourceSkeletonPaths.SequenceEqual(targetSkeletonPaths, StringComparer.OrdinalIgnoreCase);
@@ -857,7 +878,8 @@ internal sealed class ConversionService
                 preparedFits.Add(new PreparedOutfitFit(specPath, solvedGlb, model.FileName, $"{prefix} — rebuilding for {targetIdentity.DisplayName}", async reply =>
                 {
                     var mdl = await _bridge.ImportAsync(new ModelImportRequest(targetGamePath, targetTemplateMdl, solvedGlb), cancellationToken).ConfigureAwait(false);
-                    if (transplantTargetBody)
+                    var nativeTransplant = NativeBodyTransplantPolicy.ShouldTransplant(transplantTargetBody, reply);
+                    if (nativeTransplant)
                         mdl = await RestoreNativeTargetBodyAsync(mdl, targetTemplateMdl, work, reply, targetBodies.Mdls, cancellationToken).ConfigureAwait(false);
                     if (requiresBoneRemap)
                     {
@@ -882,7 +904,7 @@ internal sealed class ConversionService
                         throw new InvalidOperationException($"The race-swap transaction attempted to generate '{generated.GamePath}' more than once.");
 
                     // Accessory body slots provide fitting support only.
-                    if (transplantTargetBody && physicalBodySlot is not null)
+                    if (nativeTransplant && physicalBodySlot is not null)
                     {
                         var primarySelection = slots.Single(selection => string.Equals(selection.Slot, modelSlot, StringComparison.OrdinalIgnoreCase));
                         var effectiveBodyRace = ResolveRaceSwapBodyRaceCode(primarySelection.Target, targetIdentity.Code);
@@ -969,11 +991,87 @@ internal sealed class ConversionService
         return defaults;
     }
 
-    private string? ResolveTargetSkeletonChoice(string? choice, IReadOnlyList<SlotConversionSelection> slots,
-        IReadOnlyList<FitSupportSelection>? support, string race, string? sourceRace = null)
-        => _bridge.ResolveBodyRig(choice, slots.Select(s => (s.Target, race))
-            .Concat((support ?? []).Where(s => s.Target is not null && _bodies.IsEnabled(s.Target) && CompatibleTemporarySupport(s.Target, s.Slot, race, sourceRace ?? race))
-                .Select(s => (s.Target!, race))));
+    private async Task<IReadOnlyList<string>> ResolveTargetSkeletonPathsAsync(ModelExportRequest request,
+        IReadOnlyList<SlotConversionSelection> slots, IReadOnlyList<FitSupportSelection>? support, string race,
+        string sourceRace, string work, CancellationToken cancellationToken)
+    {
+        var bodies = slots.Select(selection => selection.Target)
+            .Concat((support ?? []).Where(s => s.Target is not null && _bodies.IsEnabled(s.Target)
+                && !slots.Any(selection => string.Equals(selection.Slot, s.Slot, StringComparison.OrdinalIgnoreCase))
+                && CompatibleTemporarySupport(s.Target, s.Slot, race, sourceRace)).Select(s => s.Target!))
+            .DistinctBy(body => (body.RBodyPath, body.BodyId, body.Slot, body.VariantId)).ToArray();
+        var required = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var body in bodies)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var payloadRace = CharacterRaceCatalog.ResolveBodyPayloadRace(body, race)
+                ?? throw new InvalidOperationException($"{body.BodyName} / {body.VariantName} has no body payload for c{race}.");
+            var bones = body.RigBonesForCharacter(race);
+            if (bones is null)
+            {
+                // Legacy/custom catalogues can omit the payload index's bone
+                // metadata. Read the exact native MDL rather than guessing.
+                var path = Path.Combine(work, $"rig-evidence-{Guid.NewGuid():N}.mdl");
+                try
+                {
+                    using var reply = await _solver.CallAsync("extract_payload", new
+                    {
+                        rbody = body.RBodyPath, body = body.BodyId, slot = body.Slot,
+                        variant = body.VariantId, race_code = payloadRace, destination = path,
+                    }, cancellationToken).ConfigureAwait(false);
+                    bones = await _bridge.GetReferencedBoneNamesAsync(path, cancellationToken).ConfigureAwait(false);
+                }
+                finally { if (File.Exists(path)) File.Delete(path); }
+            }
+            required.UnionWith(bones);
+        }
+        return await _bridge.ResolveTargetRigAsync(request, race, required, bodies, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ValidateProxyRequirement(IReadOnlyList<string> missing, bool distinctRigs, bool vanillaSource)
+    {
+        if (missing.Count == 0) return;
+        if (!distinctRigs || vanillaSource || !_solver.RaceProxyReady)
+            throw new NotSupportedException($"The target body's exact rig is missing source controls ({string.Join(", ", missing.Take(12))}). "
+                + (vanillaSource ? "Vanilla-source remapping has not been qualified for this rig."
+                    : !_solver.RaceProxyReady ? "Update the runtime assets for target-native anatomical remapping."
+                    : "The source rig cannot be verified."));
+    }
+
+    private async Task<Dictionary<string, string>?> PrepareRigProxyAsync(IReadOnlyList<string> missing,
+        string sourceRestGlb, string sourceGlb, string targetRigGlb, IReadOnlyList<SlotConversionSelection> slots,
+        string sourceRace, CancellationToken cancellationToken)
+    {
+        if (missing.Count == 0) return null;
+        using var reply = await _solver.CallAsync("prepare_race_proxy", new
+        {
+            source_rest_glb = sourceRestGlb,
+            target_rig_glb = targetRigGlb,
+            output_glb = sourceGlb,
+            missing_bones = missing,
+            source_bodies = slots.Select(selection => new
+            {
+                rbody = selection.Source!.RBodyPath, body = selection.Source.BodyId, variant = selection.Source.VariantId,
+                slot = selection.Slot, race_code = ResolveBodyRaceCode(selection.Source, sourceRace),
+                support_surface = selection.Source.IsSmallclothesSupport ? "smallclothes" : "body",
+            }).ToArray(),
+        }, cancellationToken).ConfigureAwait(false);
+        var map = reply.RootElement.GetProperty("bone_map").Deserialize<Dictionary<string, string>>()
+            ?? throw new InvalidDataException("Target rig proxy did not return its verified bone map.");
+        if (!File.Exists(sourceGlb) || new FileInfo(sourceGlb).Length == 0)
+            throw new InvalidDataException("Target rig proxy did not produce a GLB.");
+        _log.Information("RavaFit target-native proxy remapped {Count} unavailable anatomical controls.", map.Count);
+        return map;
+    }
+
+    private async Task ValidateNativeRigAsync(ModelExportRequest targetRig, byte[] mdl, string work, CancellationToken cancellationToken)
+    {
+        var nativePath = Path.Combine(work, "target-native-validated.mdl");
+        await File.WriteAllBytesAsync(nativePath, mdl, cancellationToken).ConfigureAwait(false);
+        var remaining = await _bridge.FindMissingBonesAsync(targetRig with { PhysicalMdlPath = nativePath }, cancellationToken).ConfigureAwait(false);
+        if (remaining.Count != 0)
+            throw new InvalidDataException($"Rebuilt target MDL contains unsupported bones: {string.Join(", ", remaining.Take(12))}.");
+    }
 
     private async Task<TargetBodyArtifacts> PrepareRaceSwapTargetBodiesAsync(IReadOnlyList<SlotConversionSelection> slots, string work, string targetRaceCode, IReadOnlyList<EstSkeletonOverride> targetEstOverrides, IReadOnlyList<string> targetSkeletonPaths, Dictionary<string, TargetBodyArtifact>? reuseCache, CancellationToken cancellationToken)
     {
@@ -1160,23 +1258,10 @@ internal sealed class ConversionService
 
     private async Task<byte[]> RestoreNativeTargetBodyAsync(byte[] importedMdl, string sourceMdl, string work, JsonElement conversionReply, IReadOnlyDictionary<string, string> targetBodyMdls, CancellationToken cancellationToken)
     {
-        // Bodyless garments use body surfaces for fitting context without transplanting a body.
-        if (conversionReply.TryGetProperty("transplant", out var transplantNode) && transplantNode.ValueKind == JsonValueKind.Object)
+        if (!NativeBodyTransplantPolicy.ShouldTransplant(true, conversionReply))
         {
-            if (transplantNode.TryGetProperty("enabled", out var enabledNode)
-                && enabledNode.ValueKind is JsonValueKind.True or JsonValueKind.False
-                && !enabledNode.GetBoolean())
-            {
-                _log.Information("RavaFit conversion used body support for fitting only; no native target-body graft was required.");
-                return importedMdl;
-            }
-            if (transplantNode.TryGetProperty("inserted", out var insertedNode)
-                && insertedNode.ValueKind == JsonValueKind.Array
-                && insertedNode.GetArrayLength() == 0)
-            {
-                _log.Information("RavaFit conversion produced no transplanted body meshes; no native target-body graft was required.");
-                return importedMdl;
-            }
+            _log.Information("RavaFit conversion used body support for fitting only; no native target-body graft was required.");
+            return importedMdl;
         }
 
         if (!conversionReply.TryGetProperty("report", out var reportNode) || reportNode.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(reportNode.GetString()))

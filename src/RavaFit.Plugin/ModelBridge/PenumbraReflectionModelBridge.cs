@@ -69,7 +69,7 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
                 ?? throw new InvalidDataException("Penumbra glTF armature does not expose its bone-name map.");
             var missing = bindings.GetLod0ReferencedBoneNames(mdl).Where(name => !boneNames.Contains(name)).OrderBy(name => name, StringComparer.Ordinal).ToArray();
             if (missing.Length > 0)
-                throw new InvalidDataException($"Selected reference rig for {request.GamePath} is missing {missing.Length} referenced bone(s): {string.Join(", ", missing.Take(12))}. Select the exact source or target rig.");
+                throw new InvalidDataException($"Selected reference rig for {request.GamePath} is missing {missing.Length} referenced bone(s): {string.Join(", ", missing.Take(12))}. No compatible exact source or target rig was resolved.");
 
 
             var notifier = bindings.CreateNotifier();
@@ -151,6 +151,32 @@ internal sealed partial class PenumbraReflectionModelBridge : IModelBridge
 
     private BridgeBindings RequireBindings()
         => _bindings ?? throw new InvalidOperationException($"Model bridge is unavailable: {_status.Detail}");
+
+    public async Task<IReadOnlyList<string>> GetReferencedBoneNamesAsync(string physicalMdlPath, CancellationToken cancellationToken = default)
+    {
+        var bindings = RequireBindings();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var mdl = bindings.MdlConstructor.Invoke([await File.ReadAllBytesAsync(physicalMdlPath, cancellationToken).ConfigureAwait(false)]);
+            return bindings.GetLod0ReferencedBoneNames(mdl);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<IReadOnlyList<string>> GetSkeletonBoneNamesAsync(ModelExportRequest request, CancellationToken cancellationToken = default)
+    {
+        var bindings = RequireBindings();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var skeleton = await BuildGltfSkeletonAsync(bindings, ResolveSkeletonPaths(request), cancellationToken).ConfigureAwait(false);
+            var names = bindings.SkeletonNamesMember.GetValue(skeleton) as IDictionary
+                ?? throw new InvalidDataException("Penumbra glTF armature does not expose its bone-name map.");
+            return names.Keys.Cast<string>().ToArray();
+        }
+        finally { _gate.Release(); }
+    }
 
     public async Task<IReadOnlyList<string>> FindMissingBonesAsync(ModelExportRequest request, CancellationToken cancellationToken = default)
     {
