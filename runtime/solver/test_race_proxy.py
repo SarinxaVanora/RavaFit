@@ -114,3 +114,31 @@ def test_unweighted_native_table_entries_do_not_force_fake_bones(tmp_path):
     data=ProductionGLB(out).data("mesh 0.0")
     assert data["joint_names"]==["n_root","j_kosi"]
     np.testing.assert_allclose(data["W"],np.tile([0,1],(3,1)))
+
+
+@pytest.mark.parametrize("proxy_map", [None, {}, {"iv_nitoukin_l": "j_ude_a_l"}])
+def test_retarget_accepts_target_only_joint_with_or_without_proxy_remap(tmp_path, proxy_map):
+    from production_b14 import _race_retarget_context, _retarget_points_by_skin
+    source=tmp_path/"source.glb";target=tmp_path/"target.glb"
+    fixture(source,["n_root","j_kosi","j_ude_a_l"],[-1,0,1],
+            [[1,2,0,0]]*3,[[100,155,0,0]]*3)
+    fixture(target,["n_root","j_kosi","j_ude_a_l","n_hara_noanim_trans"],[-1,0,1,1],
+            [[1,2,0,0]]*3,[[100,155,0,0]]*3,offset=.2)
+    spec=dict(race_skeleton_retarget=True,source_rest_glb=str(source),
+              source_glb=str(target),target_proxy_bone_map=proxy_map)
+    names=["n_root","j_kosi","j_ude_a_l","n_hara_noanim_trans"]
+    context=_race_retarget_context(spec,names)
+    assert context["target_only_joints"]==["n_hara_noanim_trans"]
+    assert context["missing_joint_count"]==0
+    assert "n_hara_noanim_trans" not in context["transforms"]
+    P=np.array([[1.,2.,3.]])
+    result=_retarget_points_by_skin(P,np.array([[0.,.5,.5,0.]]),names,context)
+    np.testing.assert_allclose(result,P+[.2,0.,0.],atol=1e-7)
+    # Do not accept unknown requested bones, or real source joints absent
+    # from the target, just because a proxy remapping dictionary exists.
+    with pytest.raises(ValueError,match="unknown_joint"):
+        _race_retarget_context(spec,names+["unknown_joint"])
+    fixture(source,["n_root","j_kosi","j_ude_a_l","source_only"],[-1,0,1,1],
+            [[1,2,3,0]]*3,[[100,100,55,0]]*3)
+    with pytest.raises(ValueError,match="source_only"):
+        _race_retarget_context(spec,names+["source_only"])

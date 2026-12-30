@@ -97,3 +97,28 @@ def test_source_target_joint_distribution_is_explicit_even_when_bone_is_missing(
     assert physics["missing_from_outfit_rig"] is True
     assert comparison["newly_weighted_target_bones"] == []
     assert compare_body_rig_audits(None, target["rig_projection_audit"]) is None
+
+
+def test_native_material_assignments_respect_authored_model_view(monkeypatch):
+    from rbody_v3_loader import RBodyV3
+    ref=_example_body()
+    # Three standard meshes with one hidden by the selected native attributes;
+    # the final visible mesh must retain its original (non-contiguous) index.
+    for key in ("positions","normals","uv0","joints","weights"):
+        ref[key]=np.concatenate([ref[key]]*3)
+    ref["indices"]=np.arange(9,dtype=np.uint32)
+    ref["mesh_records"]=[
+        dict(mesh_index=i,vertex_offset=3*i,vertex_count=3,index_offset=3*i,index_count=3,material_index=i,
+             submeshes=[dict(local_index_offset=0,index_count=3,attributes=["atr_optional"] if i==1 else [])])
+        for i in range(3)
+    ]
+    ref["materials"]=["body.mtrl","hidden.mtrl","visible.mtrl"]
+    lib=object.__new__(RBodyV3)
+    monkeypatch.setattr(lib,"payload_meta",lambda _id:ref)
+    monkeypatch.setattr(lib,"parsed_payload",lambda _id:ref)
+    assert set(lib.mesh_material_assignments("fixture"))=={0,1,2}
+    selected=lib.mesh_material_assignments("fixture",{"attributes":{"atr_optional":False}})
+    assert set(selected)=={0,2}
+    assert selected[2]["record_ordinal"]==2
+    assert selected[2]["material"]=="visible.mtrl"
+    assert lib.mesh_material_assignments("fixture",{"attributes":{"atr_optional":True}})[1]["material"]=="hidden.mtrl"

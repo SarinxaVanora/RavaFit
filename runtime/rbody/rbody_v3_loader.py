@@ -98,9 +98,17 @@ class RBodyV3:
         if not pid:raise KeyError(f'{body} / {slot} / {variant} has no canonical payload')
         return pid
     def payload_meta(self,payload_id):return self.payload_index[payload_id]
-    def mesh_material_assignments(self,payload_id):
-        """Return standard-mesh material assignments for an RBODY payload."""
-        meta=self.payload_meta(payload_id);records=list(meta.get('mesh_records') or []);materials=list(meta.get('materials') or [])
+    def mesh_material_assignments(self,payload_id,model_view=None):
+        """Return standard-mesh assignments for the selected native model view.
+
+        An authored attribute choice may disable every submesh of a standard
+        mesh. Its original ordinal remains reserved, but the exported GLB
+        correctly contains no geometry for it.
+        """
+        meta=self.payload_meta(payload_id)
+        if model_view:
+            meta=apply_model_view(self.parsed_payload(payload_id),model_view)
+        records=list(meta.get('mesh_records') or []);materials=list(meta.get('materials') or [])
         if len(records)!=len(materials):raise ValueError(f'RBODY payload {payload_id} has {len(records)} mesh records but {len(materials)} per-mesh materials')
         out={}
         for ordinal,(record,material) in enumerate(zip(records,materials)):

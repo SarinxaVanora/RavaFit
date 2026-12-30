@@ -37,7 +37,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # Compatibility module name: native export helpers only; geometry is owned by lobofit.authored_driver.
-PRODUCTION_REVISION = "1.2.20-authored-universal"
+PRODUCTION_REVISION = "1.2.21-authored-universal"
 
 
 def runtime_self_test() -> dict[str, object]:
@@ -267,11 +267,15 @@ def _race_retarget_context(spec: dict[str, Any], joint_names: list[str]) -> dict
     if not transforms:raise ValueError("Source and target race skeletons expose no common invertible skinned joints")
 
     requested=list(dict.fromkeys(str(name) for name in joint_names if name))
-    missing=[name for name in requested if name not in transforms]
-    if spec.get("target_proxy_bone_map") is not None:
-        # Target-only joints cannot have source weights; the native proxy
-        # already validated all actual source influences and retired controls.
-        missing=[name for name in missing if name in source_skin_names]
+    # Both directly exported target rigs and remapped target-native proxies
+    # may contain additional joints absent from the source skin table. Such
+    # target-only joints cannot have source skin influences and therefore do
+    # not need a source-to-target rest transform. A null remapping dictionary
+    # means the model required no bone retirement, not that both rigs are
+    # identical. Keep rejecting unknown names and unresolved shared joints.
+    source_skin_set=set(source_skin_names)
+    target_only=[name for name in requested if name in target_skin_names and name not in source_skin_set]
+    missing=[name for name in requested if name not in transforms and name not in target_only]
     if missing:
         shown=", ".join(missing[:12]);remainder=f" (+{len(missing)-12} more)" if len(missing)>12 else ""
         raise ValueError(f"Race skeleton retarget cannot resolve {len(missing)} required source joint(s) in both rest skeletons: {shown}{remainder}")
@@ -285,6 +289,7 @@ def _race_retarget_context(spec: dict[str, Any], joint_names: list[str]) -> dict
         "source_race_code":str(spec.get("source_race_code") or ""),"target_race_code":str(spec.get("target_race_code") or ""),
         "joint_count":int(len(transforms)),"requested_joint_count":int(len(requested)),
         "missing_joint_count":int(len(missing)),"missing_joints":missing[:32],"singular_joint_count":int(len(singular)),
+        "target_only_joint_count":len(target_only),"target_only_joints":target_only[:32],
         "joint_shift_p50_mm":float(np.percentile(shift,50)*1000.0) if len(shift) else 0.0,
         "joint_shift_p95_mm":float(np.percentile(shift,95)*1000.0) if len(shift) else 0.0,
         "joint_shift_max_mm":float(np.max(shift)*1000.0) if len(shift) else 0.0,
@@ -594,7 +599,7 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
             tgt_ref["_cross_sex_collision_F"]=np.asarray(target_body_collision_ref["F"],dtype=np.int64).copy()
             tgt_ref["_cross_sex_collision_W"]=np.asarray(target_body_collision_ref["W"],dtype=np.float64).copy()
             tgt_ref["_cross_sex_collision_mode"]="body_only_with_smallclothes_support"
-        tgt_meta=tgt_lib.payload_meta(tgt_ref["payload_id"]);tgt_assignments=tgt_lib.mesh_material_assignments(tgt_ref["payload_id"])
+        tgt_meta=tgt_lib.payload_meta(tgt_ref["payload_id"]);tgt_assignments=tgt_lib.mesh_material_assignments(tgt_ref["payload_id"],tgt_ref.get("model_view"))
         for assignment in tgt_assignments.values():assignment["normalised_material"]=_normalise_material(assignment["material"])
         tgt_mats={assignment["normalised_material"] for assignment in tgt_assignments.values()}
         target_surface_mats={_normalise_material(x) for x in tgt_meta.get("body_surface_materials",[]) if x}
