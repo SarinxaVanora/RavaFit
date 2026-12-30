@@ -13,9 +13,9 @@ from surface_distance import closest_surface
 
 
 def is_body_hair_material(material):
-    """Only the explicitly known Bibo body-hair material names, not anatomy."""
+    """Known native body-hair material roles, never garment _h materials."""
     name=str(material or "").replace(chr(92),"/").rsplit("/",1)[-1].casefold()
-    return re.fullmatch(r"mt_c[0-9]{4}b0001_(?:betterpube|bibopube)\.mtrl",name) is not None
+    return re.fullmatch(r"mt_c[0-9]{4}b(?:0001_(?:betterpube|bibopube)|[0-9]{4}_h)\.mtrl",name) is not None
 
 
 def attached_body_hair(vertices, faces, skin):

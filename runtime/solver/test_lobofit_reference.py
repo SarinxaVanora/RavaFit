@@ -238,11 +238,10 @@ def test_invalid_connections_cannot_refer_to_later_layer():
                    stitches=[[Stitch(0, pairs, pairs)]], steps=4)
 
 
-def test_host_method_never_calls_legacy_solver(monkeypatch):
+def test_host_exposes_only_native_conversion():
     import server_core
-    monkeypatch.setattr(server_core, "_load_production_module", lambda: pytest.fail("B14 loaded"))
-    monkeypatch.setattr(ffxiv, "from_spec", lambda f: f)
-    assert server_core.METHODS["lobofit_geometry"]({"spec":"test"}) == 'test'
+    assert "convert" in server_core.METHODS
+    assert "lobofit_geometry" not in server_core.METHODS
 
 
 def test_output_is_separate_and_not_overwritten(tmp_path):
@@ -281,7 +280,7 @@ def test_diagnostic_round_trip_retains_original_corners_and_both_stages(tmp_path
                 lobofit_layers=[dict(meshes=["fabric"], focus="all", coarse_ratio=1)])
     path = tmp_path / "spec.json"
     path.write_text(json.dumps(spec))
-    assert ffxiv.from_spec(path)["geometry_only"]
+    assert ffxiv.run(json.loads(path.read_text()))["geometry_only"]
     with np.load(output, allow_pickle=False) as data:
         np.testing.assert_array_equal(data["layer_0_source_corners"], f)
         np.testing.assert_array_equal(data["layer_0_source"][data["layer_0_faces"]], v[f])
@@ -695,7 +694,7 @@ def test_assembly_extra_slots_are_measured_without_moving_the_guides(monkeypatch
     parts = dict(Chest='torso', Hands='wrist')
     class Library:
         def reference(self, name, slot, *args, **kwargs):
-            return dict(mesh_records=[dict(material=parts[slot], face_count=1)], V=np.zeros((3,3)), F=np.array([[0,1,2]]))
+            return dict(mesh_records=[dict(material=parts[slot], face_offset=0, face_count=1, vertex_offset=0, vertex_count=3)], V=np.zeros((3,3)), F=np.array([[0,1,2]]), N=np.zeros((3,3)), UV=np.zeros((3,2)), W=np.ones((3,1)))
 
     monkeypatch.setattr(ffxiv, 'get_cached_rbody', lambda _: Library())
     monkeypatch.setattr(ffxiv, 'avatar', lambda points, surfaces, **kw: SimpleNamespace(parts=surfaces))

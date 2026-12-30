@@ -70,9 +70,8 @@ def main():
             with model.open("rb") as f:
                 digest = hashlib.file_digest(f, "sha256").hexdigest()
             data = json.loads(report.read_text(encoding="utf-8"))
-            projection = data["solve"].get("cpu_projection", {})
-            if not projection.get("fused_calls", 0) or projection.get("reference_calls", 0):
-                raise RuntimeError(f"{label}: production CPU kernel not exercised: {projection}")
+            if data['solve'].get('geometry_driver') != 'authored_shared_native_field':
+                raise RuntimeError(f'{label}: unexpected production geometry driver')
             return digest
 
         started = time.perf_counter()

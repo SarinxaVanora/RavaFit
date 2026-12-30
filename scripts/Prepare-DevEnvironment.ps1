@@ -9,7 +9,7 @@ $DevAssets = Join-Path $RepoRoot "DevAssets"
 $BodiesDir = Join-Path $DevAssets "Bodies"
 $RuntimeDir = Join-Path $DevAssets "Runtime"
 $IncomingDir = Join-Path $DevAssets "Incoming"
-$ExpectedRuntimeVersion = "1.2.19"
+$ExpectedRuntimeVersion = "1.2.20"
 $productionSource = Get-Content -LiteralPath (Join-Path $RepoRoot 'runtime\solver\production_b14.py') -Raw
 $revisionMatch = [regex]::Match($productionSource, 'PRODUCTION_REVISION\s*=\s*["''](?<revision>[^"'']+)["'']')
 if (-not $revisionMatch.Success) { throw 'Could not read the production solver revision from source.' }
@@ -70,13 +70,15 @@ function Sync-RavaFitRuntimeCode([string]$Target) {
     $rbodyTarget = Join-Path $Target "rbody"
     $b14Target = Join-Path $Target "b14_frozen\scripts"
 
+    # Refresh the complete runtime code tree, not just changed files: a retired
+    # module must never survive a warm-cache refresh.
+    foreach ($oldCode in @($solverTarget, $b14Target)) {
+        if (Test-Path -LiteralPath $oldCode) { Remove-Item -LiteralPath $oldCode -Recurse -Force }
+    }
     New-Item -ItemType Directory -Force -Path $solverTarget, $rbodyTarget, $b14Target | Out-Null
 
-    # Replace the nested research package to avoid stale deleted modules in a cached runtime.
-    $lobofitTarget = Join-Path $solverTarget 'lobofit'
-    if (Test-Path -LiteralPath $lobofitTarget) { Remove-Item -LiteralPath $lobofitTarget -Recurse -Force }
     Get-ChildItem -LiteralPath $solverSource -Recurse -Force -File -Filter "*.py" |
-        Where-Object { $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]' } |
+        Where-Object { $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]' -and $_.Name -notlike 'test_*.py' } |
         ForEach-Object {
             $relative = $_.FullName.Substring($solverSource.Length).TrimStart('\', '/')
             $destination = Join-Path $solverTarget $relative
@@ -98,10 +100,6 @@ function Sync-RavaFitRuntimeCode([string]$Target) {
     foreach ($name in @(
         'ffxiv_lobofit.py',
         'b14_mesh_worker.py',
-        'structural_refine.py',
-        'construction_fields.py',
-        'collision_eval.py',
-        'lobofit_official_refine.py',
         'glb_patch_legacy.py'
     )) {
         Copy-Item -LiteralPath (Join-Path $RepoRoot "runtime\b14_frozen\scripts\$name") -Destination (Join-Path $b14Target $name) -Force

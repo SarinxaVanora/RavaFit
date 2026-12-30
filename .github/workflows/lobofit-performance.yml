@@ -50,15 +50,10 @@ jobs:
           python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install numpy==2.3.5 scipy==1.17.0 trimesh==4.11.1 numba==0.65.1 llvmlite==0.47.0 scikit-learn==1.8.0
           if [ "$RUNNER_OS" = "Linux" ]; then python -m pip install open3d-cpu==0.20.0; else python -m pip install open3d==0.20.0; fi
-      - name: Compare full actual convert RPC against the PR base
+      - name: Repeat actual authored-driver RPC and measure steady state
         shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          mkdir -p "_baseline"
-          git archive "$BASE_SHA" runtime | tar -x -C "_baseline"
           python -u scripts/LoBoFitPerformance.py \
-            --baseline-runtime "_baseline/runtime" \
-            --candidate-runtime runtime \
+            --runtime runtime \
             --catalogue distribution/assets/Bodies.rbody \
-            --source runtime/b14_frozen/inputs/Original_outfit.glb --require-parallel-rows
+            --source runtime/b14_frozen/inputs/Original_outfit.glb

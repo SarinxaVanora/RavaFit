@@ -127,62 +127,31 @@ def test_native_jewellery_is_reported_but_anatomy_crossing_still_detected(monkey
     assert not warnings and len(native)==2
 
 
-def test_adaptive_clearance_retry_uses_same_untouched_spec(monkeypatch):
+def test_authored_clearance_gate_never_retries_another_driver(monkeypatch):
     from lobofit import production
     spec=dict(source_glb='untouched.glb',output_glb='result.glb')
     calls=[]
-    def candidate(specification,export,*,adaptive_optimizer,retry_reason=None):
+    def candidate(specification,export):
         assert specification is spec
-        calls.append((adaptive_optimizer,retry_reason))
-        if adaptive_optimizer:raise production.FitClearanceError('candidate skin crossing')
-        return {'ok':True}
+        calls.append(specification)
+        raise production.FitClearanceError('candidate skin crossing')
     monkeypatch.setattr(production,'_convert',candidate)
-    assert production.convert(spec,object())=={'ok':True}
-    assert calls==[(True,None),(False,'candidate skin crossing')]
+    with pytest.raises(production.FitClearanceError,match='candidate skin crossing'):
+        production.convert(spec,object())
+    assert calls==[spec]
     monkeypatch.setattr(production,'_convert',lambda *a,**kw: (_ for _ in ()).throw(ValueError('invalid input')))
     with pytest.raises(ValueError,match='invalid input'):
         production.convert(spec,object())
 
 
-def test_full_schedule_proof_requires_all_levels_and_phases():
-    from copy import deepcopy
-    from lobofit.production import complete_reference_schedule
-    level=dict(maximum=8000,executed=8000,phases=[dict(start=0,end=4000,executed=4000),dict(start=4000,end=8000,executed=4000)])
-    rows=[dict(coarse=deepcopy(level),fine=deepcopy(level))]
-    assert complete_reference_schedule(rows,guides=1,steps=8000)
-    assert not complete_reference_schedule(rows,guides=2,steps=8000)
-    assert not complete_reference_schedule([],guides=1,steps=8000)
-    rows[0]['fine']['phases'][0]['executed']=3999
-    assert not complete_reference_schedule(rows,guides=1,steps=8000)
-    rows[0]['fine']['phases'][0]['executed']=4000
-    rows[0]['fine']['executed']=5750
-    assert not complete_reference_schedule(rows,guides=1,steps=8000)
-
-
-def test_reference_equivalent_self_contact_warns_but_anatomical_gate_remains_strict():
+def test_authored_clearance_remains_strict():
     from lobofit.production import audit_fit_clearance, FitClearanceError
     row=dict(body_crossing_faces=0,inward_vertices=0,source_self_crossing_faces=0,output_self_crossing_faces=6)
-    assert '6 self-crossing' in audit_fit_clearance('mesh 1.1',row,retry_reference=False)
-    with pytest.raises(FitClearanceError) as adaptive:
-        audit_fit_clearance('mesh 1.1',row,retry_reference=True)
-    assert adaptive.value.retry_reference
+    assert '6 self-crossing' in audit_fit_clearance('mesh 1.1',row)
     for key in ('body_crossing_faces','inward_vertices'):
         invalid=dict(row,**{key:1})
-        with pytest.raises(FitClearanceError) as full:
-            audit_fit_clearance('mesh 1.1',invalid,retry_reference=False)
-        assert not full.value.retry_reference
-
-
-def test_reference_equivalent_clearance_failure_is_not_retried(monkeypatch):
-    from lobofit import production
-    calls=[]
-    def candidate(specification,export,*,adaptive_optimizer,retry_reason=None):
-        calls.append(adaptive_optimizer)
-        raise production.FitClearanceError('already executed full reference',retry_reference=False)
-    monkeypatch.setattr(production,'_convert',candidate)
-    with pytest.raises(production.FitClearanceError,match='already executed full reference'):
-        production.convert(dict(source_glb='untouched.glb',output_glb='result.glb'),object())
-    assert calls==[True]
+        with pytest.raises(FitClearanceError):
+            audit_fit_clearance('mesh 1.1',invalid)
 
 
 def test_covered_known_body_hair_is_not_skin_but_only_if_excluded_from_fitting_support():
@@ -209,31 +178,59 @@ def test_covered_known_body_hair_is_not_skin_but_only_if_excluded_from_fitting_s
     assert review['meshes']['fabric']['body_crossing_faces']==1 and not plan
 
 
-def test_guarded_reduced_path_fallback_uses_untouched_input(monkeypatch):
+def test_authored_driver_same_entry_for_same_and_changed_rig(monkeypatch):
     from lobofit import production
     spec=dict(source_glb='untouched.glb',output_glb='result.glb',source_race_code='0201',target_race_code='0201')
     calls=[]
-    def candidate(specification,export,*,adaptive_optimizer,retry_reason=None,fast_optimizer=False):
+    def candidate(specification,export):
         assert specification is spec
-        calls.append((adaptive_optimizer,fast_optimizer,retry_reason))
-        if fast_optimizer:raise production.FastQualityFallback('new contact')
+        calls.append(specification['target_race_code'])
         return {'ok':True}
     monkeypatch.setattr(production,'_convert',candidate)
-    assert production.convert(spec,object())=={'ok':True}
-    assert calls==[(False,True,None),(False,False,'new contact')]
-    calls.clear()
-    spec['target_race_code']='1801'
-    assert production.convert(spec,object())=={'ok':True}
-    assert calls==[(True,False,None)]
+    for target in ('0201','1801','1201','0901'):
+        spec['target_race_code']=target
+        assert production.convert(spec,object())=={'ok':True}
+    assert calls==['0201','1801','1201','0901']
 
 
-def test_guarded_quality_gate_rejects_new_anatomy_and_self_contacts():
-    from lobofit.quality_gate import reference_reason
-    row=dict(body_crossing_faces=0,inward_vertices=0,source_self_crossing_faces=4,output_self_crossing_faces=4)
-    review=dict(meshes={'cloth':row},layer_crossings=[])
-    assert reference_reason(review) is None
-    row['output_self_crossing_faces']=5
-    assert reference_reason(review)
-    row['output_self_crossing_faces']=4
-    row['body_crossing_faces']=1
-    assert reference_reason(review)
+
+
+def test_native_hair_is_excluded_at_fitting_authority_not_export():
+    from lobofit.production_spec import anatomical_support_materials,excluded_anatomical_material
+    from piercing_coverage import is_body_hair_material
+    plane=np.array([[0,0,0],[1,0,0],[0,1,0]],float)
+    names=["/mt_c0901b0001_b.mtrl","/mt_c0901b0001_h.mtrl","/mt_c0101e0000_dwn_d.mtrl"]
+    surface=dict(V=np.vstack([plane,plane+[0,0,.004],plane+[0,0,.01]]),
+                 N=np.tile([0,0,1.],(9,1)),F=np.arange(9).reshape(3,3),
+                 mesh_records=[dict(material=m,face_offset=i,face_count=1)for i,m in enumerate(names)])
+    assert anatomical_support_materials(surface,"smallclothes")==sorted([names[0],names[2]])
+    assert anatomical_support_materials(surface,"smallclothes",names)==[names[0],names[2]]
+    assert excluded_anatomical_material(names[1]) and is_body_hair_material(names[1])
+    assert not excluded_anatomical_material("/mt_c0901e0001_top_h.mtrl")
+    assert not is_body_hair_material("/mt_c0901e0001_top_h.mtrl")
+    with pytest.raises(ValueError,match="Unknown or empty"):
+        anatomical_support_materials(surface,"smallclothes",[names[1]])
+
+
+def test_each_solved_layer_uses_its_own_source_support(monkeypatch):
+    from lobofit.production_spec import infer_layers
+    from lobofit.reference import GarmentDeformer
+    import torch
+    # Two real source-supported shells occupy distinct anatomical regions.
+    # Neither an equipment label nor the other layer's focus can override
+    # evidence from the source positions of the individual guide.
+    t=np.array([[0,0,0],[.1,0,0],[0,.1,0]],dtype=np.float32)
+    f=np.array([[0,1,2]])
+    class Model:
+        def mesh_names(self):return ["first","second"]
+        def data(self,name):
+            v=t+np.array([-.2,0,.002]if name=="first"else [.2,0,.006],dtype=np.float32)
+            return {"V":v,"F":f,"material":name}
+    class Avatar:
+        def verts_project_to_abk(self,v):return None,v
+    monkeypatch.setattr(GarmentDeformer,"abk_fit_focus",
+        lambda v,fit_mode:torch.where(v[:,0]>0)[0])
+    body=np.array([[[-1,-1,0],[1,-1,0],[-1,1,0]],[[1,-1,0],[1,1,0],[-1,1,0]]],dtype=np.float32)
+    layers,_,evidence=infer_layers(Model(),body,set(),None,"Legs",source_avatar=Avatar())
+    assert [r["focus"]for r in layers]==["all","waist"]
+    assert all("focus_evidence"in r for r in evidence)

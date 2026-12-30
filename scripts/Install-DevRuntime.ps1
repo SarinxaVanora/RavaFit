@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RuntimeVersion = "1.2.19"
+$RuntimeVersion = "1.2.20"
 $PythonVersion = "3.13.5"
 $PipZipappVersion = "26.2.1"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -126,6 +126,11 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
     $rbodyTarget = Join-Path $Target 'rbody'
     $b14Target = Join-Path $Target 'b14_frozen\scripts'
 
+    # Rebuild code directories in the staging runtime. Removed solver files
+    # must not be retained from the previously installed archive.
+    foreach ($oldCode in @($solverTarget, $b14Target)) {
+        if (Test-Path -LiteralPath $oldCode) { Remove-Item -LiteralPath $oldCode -Recurse -Force }
+    }
     New-Item -ItemType Directory -Force -Path $solverTarget, $rbodyTarget, $b14Target | Out-Null
 
     # SolverHost is an internally-coupled Python module set.
@@ -138,7 +143,7 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
     $solverFiles = @(
         Get-ChildItem -LiteralPath $solverSource -Recurse -Force -File -Filter '*.py' |
             Where-Object {
-                $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]'
+                $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]' -and $_.Name -notlike 'test_*.py'
             } |
             Sort-Object FullName
     )
@@ -178,16 +183,12 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
     foreach ($name in @(
         'ffxiv_lobofit.py',
         'b14_mesh_worker.py',
-        'structural_refine.py',
-        'construction_fields.py',
-        'collision_eval.py',
-        'lobofit_official_refine.py',
         'glb_patch_legacy.py'
     )) {
         $source = Join-Path $RepoRoot "runtime\b14_frozen\scripts\$name"
 
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw "Required B14 production source is missing: $source"
+            throw "Required native GLB helper source is missing: $source"
         }
 
         Copy-Item -LiteralPath $source -Force -Destination (Join-Path $b14Target $name)

@@ -654,6 +654,8 @@ def _covered_piercing_triangles(native, mesh_index, topology_block, part_offsets
             eligible=row.get('slot')=='Legs' and is_body_hair_material(material)
         elif kind=='piercing':
             eligible='pierc' in material
+        elif kind=='source_cutaway':
+            eligible=True
         else:
             eligible=False
         if material!=_mesh_material_key(native,mesh_index) or not eligible:
@@ -818,10 +820,11 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     mapping = _mapping_from_report(report, target_body_mdls)
     suppression_rows=list((((report.get('transplant') or {}).get('body_suppression') or {}).get('native_suppression') or []))
     suppression_by_native: dict[tuple[str,int], set[int]] = {}
+    source_cutaway_rows=list((((report.get('transplant') or {}).get('body_suppression') or {}).get('native_evidence') or []))
     piercing_rows=list(((report.get('transplant') or {}).get('piercing_suppression') or []))
     hair_rows=list(((report.get('transplant') or {}).get('body_hair_suppression') or []))
     piercing_by_native: dict[tuple[str,int],list[dict[str,Any]]] = {}
-    for row in piercing_rows+hair_rows:
+    for row in piercing_rows+hair_rows+source_cutaway_rows:
         piercing_by_native.setdefault((str(row['slot']),int(row['native_mesh'])),[]).append(row)
     mapped_native={(row['slot'],row['native_mesh']) for row in mapping}
     if set(piercing_by_native)-mapped_native:
@@ -975,9 +978,10 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
         adornment_rows=piercing_by_native.get(key,[])
         piercing_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind','piercing')=='piercing'])
         hair_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind')=='body_hair'])
-        if any(r.get('kind','piercing') not in ('piercing','body_hair') for r in adornment_rows):
+        cutaway_suppressed=_covered_piercing_triangles(native,nm,topology_block,topology_part_offsets,topology_part_counts,[r for r in adornment_rows if r.get('kind')=='source_cutaway'])
+        if any(r.get('kind','piercing') not in ('piercing','body_hair','source_cutaway') for r in adornment_rows):
             raise ValueError('Unknown covered native adornment kind')
-        suppressed = suppression_by_native.get(key, set()) | piercing_suppressed | hair_suppressed
+        suppressed = suppression_by_native.get(key, set()) | piercing_suppressed | hair_suppressed | cutaway_suppressed
         suppression_by_native[key]=suppressed
         expected_index_block = _suppress_index_block(topology_block, nm, suppressed) if suppressed else topology_block
         expected_index_blocks[om] = expected_index_block

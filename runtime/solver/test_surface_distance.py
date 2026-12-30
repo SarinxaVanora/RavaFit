@@ -104,3 +104,11 @@ def test_accelerated_ordered_pairs_match_reference():
         for first in (False,True):
             expected=np.asarray(_intersections_reference(a,na,*_index(b.tobytes()),first),dtype=np.int64).reshape(-1,2)
             np.testing.assert_array_equal(crossings(a,b,first=first),expected)
+
+def test_parallel_surface_queries_are_exact():
+    import numpy as np
+    from surface_distance import _query,_query_parallel,_crossed_faces,_crossed_faces_parallel,_refit_index
+    rng=np.random.default_rng(772);a=rng.normal(size=(300,3,3));b=rng.normal(size=(180,3,3));points=rng.normal(size=(1300,3));ind=_refit_index(b.astype(np.float64).tobytes());u=_query(points,*ind);v=_query_parallel(points,*ind)
+    for x,y in zip(u,v):np.testing.assert_array_equal(x,y)
+    normal=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0]);normal/=np.linalg.norm(normal,axis=1)[:,None];args=(a,normal,*ind,b.min(1)-1e-9,b.max(1)+1e-9)
+    np.testing.assert_array_equal(_crossed_faces(*args),_crossed_faces_parallel(*args))

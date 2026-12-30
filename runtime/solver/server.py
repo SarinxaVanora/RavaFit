@@ -16,21 +16,6 @@ if _solver_tools not in sys.path:
 # the same conservative limit to avoid oversubscribing independent fits.
 os.environ.setdefault("NUMBA_NUM_THREADS","2" if (os.cpu_count() or 1)>=8 else "1")
 import server_core as _server
-from core_fit_entrypoint import install_core_fit_entrypoint
-
-
-_original_load_production_module = _server._load_production_module
-
-
-def _load_production_module():
-    production = _original_load_production_module()
-    install_core_fit_entrypoint(production)
-    return production
-
-
-_server._load_production_module = _load_production_module
-
-
 if __name__ == "__main__":
     if "--health-json" in sys.argv[1:]:
         raise SystemExit(_server._health_cli())

@@ -66,6 +66,12 @@ def test_flat_and_mismatched_source_evidence_do_not_activate(monkeypatch):
     wrong=dict(posed,W=posed["W"][:,::-1])
     assert foot_pose.detect(spec(),Model(wrong),{"mesh 0"})==(None,None)
     other=spec();other["slots"][0]["target_race_code"]="1801"
+    # A race label is not geometric evidence: identical native skin
+    # correspondence still qualifies, while an incompatible target does not.
+    detected,_=foot_pose.detect(other,Model(posed),{"mesh 0"})
+    assert detected is not None
+    moved=dict(neutral,V=neutral["V"]+np.array([0.,.08,0.]))
+    monkeypatch.setattr(foot_pose,"reference",lambda row,side:neutral if side=="source" else moved)
     assert foot_pose.detect(other,Model(posed),{"mesh 0"})==(None,None)
     assert foot_pose.detect(dict(spec(),model_slot="Legs"),Model(posed),{"mesh 0"})==(None,None)
 

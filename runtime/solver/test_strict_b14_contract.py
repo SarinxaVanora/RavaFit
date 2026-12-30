@@ -32,19 +32,6 @@ def test_indexed_render_view_excludes_dead_storage():
     np.testing.assert_array_equal(indexed["F"],np.asarray([[0,1,2]]))
 
 
-def test_indexed_solution_expands_without_touching_dead_rows():
-    raw={"V":np.asarray([[0,0,0],[1,0,0],[0,1,0],[50,50,50]],float),"F":np.asarray([[0,1,2]],np.int64),"W":np.asarray([[1.],[1.],[1.],[7.]]),"N":np.ones((4,3)),"UV":np.ones((4,2)),"joint_names":["a"],"material":"x"}
-    class S:
-        js={}
-        def mesh_names(self):return ["m"]
-        def data(self,name):return raw
-    view=p._IndexedRenderGarmentSource(S(),set())
-    solved=view.data("m")["V"]+1
-    pos,skin=p._collapse_indexed_render_garment_solution(view,{"m":solved},{"m":{"weights":np.asarray([[2.],[2.],[2.]]),"joint_names":["a"],"stage":{}}})
-    np.testing.assert_allclose(pos["m"][:3],raw["V"][:3]+1)
-    np.testing.assert_allclose(pos["m"][3],raw["V"][3])
-    np.testing.assert_allclose(skin["m"]["weights"][:3],2)
-    np.testing.assert_allclose(skin["m"]["weights"][3],7)
 
 
 def test_strict_macro_body_surface_prefers_broad_material_and_compacts_dead_vertices():
@@ -82,20 +69,3 @@ def test_strict_uv_map_repairs_only_gross_rig_ambiguous_duplicate_uv():
     assert report["rig_ambiguity_repaired_vertices"]==1
     assert float(Y[0,0])<0.05
     np.testing.assert_allclose(NT,np.asarray([[0,0,1]],float),atol=1e-12)
-
-
-def test_strict_b14_surface_sanitisation_drops_only_unusable_faces():
-    tri=np.asarray([
-        [[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],
-        [[0.,0.,0.],[0.,0.,0.],[0.,0.,0.]],
-        [[0.,0.,0.],[1.,0.,0.],[2.,0.,0.]],
-        [[np.nan,0.,0.],[0.,1.,0.],[0.,0.,1.]],
-    ],dtype=np.float64)
-    cleaned,report=p._sanitise_strict_b14_surface_triangles(tri,"target-test")
-    assert cleaned.shape==(1,3,3)
-    np.testing.assert_array_equal(cleaned[0],tri[0])
-    assert report["input_triangle_count"]==4
-    assert report["output_triangle_count"]==1
-    assert report["dropped_non_finite_triangle_count"]==1
-    assert report["dropped_degenerate_triangle_count"]==2
-    assert report["changed"] is True

@@ -641,12 +641,6 @@ def _replace_piercings(payload):
     from customise_mod import replace_piercings_glb
     return replace_piercings_glb(Path(payload["source_glb"]).resolve(), Path(payload["donor_glb"]).resolve(), Path(payload["output_glb"]).resolve())
 
-def _lobofit_geometry(payload):
-    # This is a separate method so diagnostics never enter the game import path.
-    from lobofit.ffxiv import from_spec
-    return from_spec(payload["spec"])
-
-
 def _prepare_race_proxy(payload):
     from lobofit.race_proxy import build
     from rbody_v3_loader import get_cached_rbody
@@ -670,6 +664,9 @@ def _convert(payload):
     batch=discover_batch(spec_path,spec)
     spec["_motion_batch_sources"]=[row.get("source_rest_glb") or row["source_glb"]
                                     for path,row in batch.items() if path!=spec_path]
+    # The same authored geometry driver sees the complete certified outfit
+    # transaction before it evaluates individual native output domains.
+    spec["_authored_batch_specs"]=[row for path,row in sorted(batch.items()) if path!=spec_path]
     return finalize(spec_path,spec,convert(spec, production),production)
 
 
@@ -691,11 +688,6 @@ METHODS = {
     "extract_piercings": _extract_piercings,
     "replace_piercings": _replace_piercings,
 }
-
-# Keep the independent diagnostic endpoint available alongside native conversion.
-if (Path(__file__).parent / "lobofit" / "ffxiv.py").is_file():
-    METHODS["lobofit_geometry"] = _lobofit_geometry
-
 
 def main():
     for raw in sys.stdin:

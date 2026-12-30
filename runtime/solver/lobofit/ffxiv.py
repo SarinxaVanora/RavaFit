@@ -28,7 +28,11 @@ def _body(spec, side, points):
             code = selection.get('payload_race_code', row.get(side + '_race_code', spec.get(side + '_race_code')))
             surface = library.reference(selection['body'], row['slot'], selection['variant'],
                                         code, surface_mode=row.get(side + '_support_surface', 'body'))
-        materials = selection.get('support_materials')
+        # The fitting-only material contract also applies to pre-built specs.
+        from .production_spec import anatomical_support_materials
+        materials = anatomical_support_materials(
+            surface, row.get(side + '_support_surface', 'body'),
+            selection.get('support_materials', sorted({m['material'] for m in surface['mesh_records']})))
         if materials is not None:
             chosen = [m for m in surface['mesh_records'] if m['material'] in materials]
             if not chosen or set(materials) != {m['material'] for m in chosen}:
@@ -56,6 +60,8 @@ def _body(spec, side, points):
         raise ValueError("No catalogue body selected")
     query = spec.get("collision_query", "reference") if side == "target" else "reference"
     body = avatar(points, surfaces, collision_query=query)
+    body.native_support_surfaces = tuple(surfaces)
+    body.native_points = points
     body.region_slots = np.asarray([row['slot'] for row in spec['slots']])
     body.region_retained = np.asarray([not row.get('temporary_support', False) for row in spec['slots']])
     body.region_vertex_ranges = np.asarray([(sum(len(x['V']) for x in surfaces[:i]), sum(len(x['V']) for x in surfaces[:i+1])) for i in range(len(surfaces))])
@@ -122,7 +128,8 @@ def assembly_options(spec, target):
 
 def _inputs(spec):
     path = spec['source_glb']
-    rest = spec.get('source_rest_glb') or path
+    native_ref=spec.get('_authored_reference') or {}
+    rest = native_ref.get('source_rest_glb') or spec.get('source_rest_glb') or path
     source = ProductionGLB(rest)
     if 'target_skeleton' in spec and spec['target_skeleton'] is not None:
         if not spec['target_skeleton']:
@@ -137,7 +144,7 @@ def _inputs(spec):
             raise ValueError("Expected one target skeleton race")
         target = landmarks_from_skeleton(spec['target_skeleton'], codes.pop())
     else:
-        target = landmarks(ProductionGLB(spec.get('target_rig_glb') or path))
+        target = landmarks(ProductionGLB(native_ref.get('target_rig_glb') or spec.get('target_rig_glb') or path))
     src = _body(spec, 'source', landmarks(source))
     dst = _body(spec, 'target', target)
     if spec.get('race_skeleton_retarget') and np.allclose(src.Bones.headArray, dst.Bones.headArray):
@@ -208,7 +215,7 @@ def prepare(spec):
 
 
 def run(spec, report=None, optimizer=None):
-    """Only geometry is exported. No game file can be replaced with a diagnostic."""
+    """Internal source-local geometry objective; never a native conversion entry point."""
     path = Path(spec['output_geometry']).resolve()
     if path.suffix != '.npz' or path.exists():
         raise ValueError("Choose a fresh .npz geometry output")
@@ -301,7 +308,3 @@ def run(spec, report=None, optimizer=None):
     return dict(ok=True, solver='lobofit', geometry_only=True, steps_per_level=steps,
                 output_geometry=str(path), layers=summary, collision_query=str(arrays['collision_query']),
                 collision_updates=updates,optimization=optimization,adaptive_optimizer=adaptive_optimizer,cpu_projection=projection)
-
-
-def from_spec(filename, report=None):
-    return run(json.loads(Path(filename).read_text(encoding='utf-8-sig')), report)

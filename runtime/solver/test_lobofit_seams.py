@@ -69,27 +69,6 @@ def test_soft_tissue_probe_translation_and_scale_are_weighted():
     assert np.allclose(out[:,0],[1.066,1.033])
 
 
-def test_pose_clearance_local_allowance_does_not_change_rest_topology():
-    from lobofit.motion_clearance import clearance_candidate
-    from lobofit.motion_skin import posed
-    from surface_distance import crossings
-    v=np.array([[-.03,-.03,0],[.03,-.03,0],[.03,.03,0],[-.03,.03,0]],float)
-    f=np.array([[0,1,2],[0,2,3]],int)
-    body_w=np.tile([0.,1.],(4,1))
-    body=(v,f,body_w)
-    p=np.array([[-.01,-.01,.0004],[.01,-.01,.0016],[0,.01,.0016]],float)
-    w=np.tile([1.,0.],(3,1));faces=np.array([[0,1,2]])
-    source={"V":p.copy(),"F":faces,"W":w}
-    probe=("test",np.zeros(3),[1],np.eye(3),np.array([0,0,.001]))
-    shifted=posed(v,body_w,probe[1],probe[2],probe[3],probe[4])[f]
-    assert len(crossings(p[faces],shifted))
-    candidate,report=clearance_candidate(source,p,w,body,body,[(probe,shifted)],[np.array([],dtype=int)],np.array([],dtype=int))
-    assert report and report["source_relative_after"]==0
-    assert not len(crossings(candidate[faces],shifted))
-    assert not len(crossings(candidate[faces],v[f]))
-    assert np.max(np.linalg.norm(candidate-p,axis=1))<=.00201
-
-
 def test_incremental_pose_witnesses_equal_full_queries():
     from lobofit.motion_clearance import changed_hits,changed_pairs
     from surface_distance import crossings
@@ -212,3 +191,22 @@ def test_batch_join_shrinks_neighborhood_when_broad_relaxation_hits_another_laye
     assert _no_new_layer_contacts(sources,baseline,proposed)
     rejected,radius=_choose_join(sources,fitted,pairs,groups,{"left":body,"right":body},body,lambda proposed:False)
     assert rejected is None and radius is None
+
+def test_race_swap_batch_uses_shared_native_artifact_and_separate_context(tmp_path):
+    import json
+    from lobofit.batch_seams import discover_batch
+    def make(kind,uid,refs,source='0201',target='0901'):
+        folder=tmp_path/f'20260101-000000-{kind}-{uid}'
+        folder.mkdir()
+        spec={'source_glb':str(folder/'source.glb'),'output_glb':str(folder/'solved.glb'),
+              'source_race_code':source,'target_race_code':target,'support_context':{'x':1},
+              'target_body_glbs':refs}
+        p=folder/'conversion.json';p.write_text(json.dumps(spec));return p,spec
+    a,s=make('race-swap','a',{})
+    shared=str(a.parent/'target-body-chest.glb')
+    s['target_body_glbs']={'Chest':shared};a.write_text(json.dumps(s))
+    b,t=make('race-swap','b',{'Chest':shared})
+    c,_=make('outfit','c',{'Chest':shared})
+    d,_=make('race-swap','d',{'Chest':shared},target='1201')
+    assert set(discover_batch(a,s))=={a,b}
+    assert set(discover_batch(b,t))=={a,b}

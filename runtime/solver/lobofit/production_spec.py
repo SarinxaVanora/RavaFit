@@ -94,6 +94,37 @@ def backing_materials(surface, *, shell_only=False):
     return keep
 
 
+def excluded_anatomical_material(name):
+    """Native body-hair material is cosmetic, never a body fitting surface.
+
+    Match the native character-body material convention, not a garment
+    material ending in _h and not an arbitrary separate mesh. Native
+    export options are independent of this fitting-only classification.
+    """
+    base = str(name).replace(chr(92), "/").rsplit("/", 1)[-1].casefold()
+    return re.fullmatch(r"mt_c[0-9]{4}b[0-9]{4}_h\.mtrl", base) is not None
+
+
+def anatomical_support_materials(surface, mode="body", explicit=None):
+    allowed = sorted({m["material"] for m in surface["mesh_records"]
+                      if not excluded_anatomical_material(m["material"])})
+    if explicit is not None:
+        # Existing specs may already have stored a contaminated selection.
+        # Never silently accept unknown non-hair material names.
+        chosen = [m for m in explicit if not excluded_anatomical_material(m)]
+        if not chosen or not set(chosen).issubset(allowed):
+            raise ValueError("Unknown or empty anatomical support material")
+        return chosen
+    if not allowed:
+        raise ValueError("No anatomical support material")
+    if mode == "smallclothes":
+        # Keep authored smallclothes and true skin, but never decorative hair.
+        return allowed
+    filtered = dict(surface, mesh_records=[m for m in surface["mesh_records"]
+                      if m["material"] in allowed])
+    return backing_materials(filtered)
+
+
 def native_materials(row, assignments):
     """Native output follows the selected anatomical mode, not every raw MDL part.
 
@@ -281,9 +312,8 @@ def complete_slots(spec):
         for row in rows:
             row[side+"_race_code"] = row.get(side+"_race_code",out.get(side+"_race_code"))
             r = reference(row,side)
-            inferred=(sorted({m["material"] for m in r["mesh_records"]})
-                      if row.get(side+"_support_surface","body")=="smallclothes" else backing_materials(r))
-            row[side].setdefault("support_materials",inferred)
+            row[side]["support_materials"] = anatomical_support_materials(
+                r, row.get(side+"_support_surface","body"), row[side].get("support_materials"))
             refs[side][row["slot"]] = (r, row[side]["support_materials"])
     omitted = []
     for slot in SLOTS:
@@ -303,7 +333,7 @@ def complete_slots(spec):
             if side=="source" and vanilla:
                 row["source"]={"glb":vanilla_glbs[slot]}
                 row["source_race_code"]=out.get("source_race_code") or primary["source_race_code"]
-                r=reference(row,side);mats=backing_materials(r)
+                r=reference(row,side);mats=anatomical_support_materials(r)
                 row["source"]["support_materials"]=mats
                 row["source_mode"]="vanilla"
                 refs[side][slot]=(r,mats)
@@ -315,7 +345,7 @@ def complete_slots(spec):
             for sel,e,mode in entries:
                 trial=dict(row,**{side:sel,side+"_support_surface":mode})
                 r=reference(trial,side)
-                mats=(sorted({m["material"] for m in r["mesh_records"]}) if mode=="smallclothes" else backing_materials(r))
+                mats=anatomical_support_materials(r,mode)
                 pts=_points(r,mats)
                 boundary=_boundary(r,mats)
                 seam=sum(_seam_score(boundary,n) for n in neighbors)
@@ -421,24 +451,29 @@ def infer_layers(source, body_triangles, body_meshes, mesh_filter, slot, source_
         i=min(choices,key=lambda i:(rows[i]["gap"], rows[i]["material"]))
         ordered.append(rows[i]);pending.remove(i)
     rows=ordered
-    focus={"Chest":"torso","Legs":"waist"}.get(slot,"all")
-    if len(rows)==1 and source_avatar is not None and focus!="all":
-        import torch
-        from .reference.GarmentDeformer import abk_fit_focus
-        pts=rows[0]["_points"]
-        close=closest_surface(pts,body_triangles)[3]<.02
-        _,proj=source_avatar.verts_project_to_abk(torch.as_tensor(pts,dtype=torch.float32))
-        selected=abk_fit_focus(proj,fit_mode=focus).cpu().numpy()
-        actual=choose_source_focus(focus,close,selected)
-        rows[0]["focus_evidence"]={"nominal":focus,"chosen":actual,
-                                   "near_source_vertices":int(close.sum()),
-                                   "near_source_vertices_in_nominal_focus":int(close[selected].sum())}
-        focus=actual
-    for r in rows:
-        r.pop("_points");r.pop("_triangles")
-    layers=[{"meshes":r["meshes"],"focus":focus,"clearance":"source_gap" if i==0 else "reference"}
-            for i,r in enumerate(rows)]
+    nominal={"Chest":"torso","Legs":"waist"}.get(slot,"all")
     guides=min(2,len(rows))
+    # The fit region belongs to each actual solved source guide, not to an
+    # equipment slot or the race. Long near-skin layers can have no support
+    # whatsoever within a nominal waist/torso region. Carried detail layers
+    # are not optimized, so there is no point sampling their focus.
+    for i,r in enumerate(rows):
+        actual=nominal
+        if i<guides and source_avatar is not None and nominal!="all":
+            import torch
+            from .reference.GarmentDeformer import abk_fit_focus
+            pts=r["_points"]
+            close=closest_surface(pts,body_triangles)[3]<.02
+            _,proj=source_avatar.verts_project_to_abk(torch.as_tensor(pts,dtype=torch.float32))
+            selected=abk_fit_focus(proj,fit_mode=nominal).cpu().numpy()
+            actual=choose_source_focus(nominal,close,selected)
+            r["focus_evidence"]={"nominal":nominal,"chosen":actual,
+                                "near_source_vertices":int(close.sum()),
+                                "near_source_vertices_in_nominal_focus":int(close[selected].sum())}
+        r["focus"]=actual
+        r.pop("_points");r.pop("_triangles")
+    layers=[{"meshes":r["meshes"],"focus":r["focus"],"clearance":"source_gap" if i==0 else "reference"}
+            for i,r in enumerate(rows)]
     assembly={"guides":guides,"adaptive":True}
     if len(rows)>guides and rows[-1]["detail_fraction"]>.25:
         assembly["details"]={"layer":len(rows)-1,"max_span":.035}

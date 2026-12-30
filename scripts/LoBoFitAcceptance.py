@@ -26,7 +26,6 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--save-output", type=Path, help="Optional fresh destination for regression comparison")
     parser.add_argument("--save-report", type=Path, help="Optional fresh native review JSON for comparison")
-    parser.add_argument("--full-reference", action="store_true", help="Disable convergence-based stopping for the reference control")
     parser.add_argument("--partial-target", action="store_true", help="Build a partial target catalogue with only coverage-required body regions")
     args = parser.parse_args()
     for path in (args.save_output,args.save_report):
@@ -77,7 +76,6 @@ def main():
         spec.write_text(json.dumps(dict(source_glb=str(source), output_glb=str(output), model_slot="Chest",
                                         source_race_code="0201", target_race_code="0201",
                                         source_contains_body=True, fit_only=True,
-                                        **({"adaptive_optimizer": False} if args.full_reference else {}),
                                         transplant_target_body=False, slots=rows)))
         req = json.dumps(dict(id=1, method="convert", payload=dict(spec=str(spec)))) + "\n"
         flags = ["-I"] if os.name == "nt" else []

@@ -9,7 +9,7 @@ from collections import OrderedDict
 from threading import RLock
 
 import numpy as np
-from numba import njit
+from numba import njit, prange, get_num_threads
 from scipy.spatial import cKDTree
 
 
@@ -78,7 +78,7 @@ _index.__wrapped__=_build_index
 # enumeration retains the original centroid-tree order, including first=True.
 # A triangle's position is never assumed to be near its old position: every
 # leaf and internal bound is reconstructed from the new, complete triangles.
-@njit(cache=True)
+@njit(cache=True,nogil=True)
 def _refit_bounds(triangles, nodes, indices):
     bounds = np.empty((len(nodes), 2, 3), dtype=np.float64)
     for i in range(len(nodes) - 1, -1, -1):
@@ -236,6 +236,48 @@ def _query(points, triangles, normals, nodes, bounds, indices, depth):
     return cp, faces
 
 
+@njit(cache=True, nogil=True, parallel=True)
+def _query_parallel(points, triangles, normals, nodes, bounds, indices, depth):
+    cp = np.empty_like(points)
+    faces = np.empty(len(points), dtype=np.int64)
+    for i in prange(len(points)):
+        stack = np.empty(depth, dtype=np.int64)
+        p = points[i]
+        best = np.inf
+        winner = -1
+        stack[0] = 0
+        count = 1
+        while count:
+            count -= 1
+            node = stack[count]
+            if _box_distance(p, bounds[node]) > best:
+                continue
+            left, right, start, stop = nodes[node]
+            if left >= 0:
+                dl = _box_distance(p, bounds[left])
+                dr = _box_distance(p, bounds[right])
+                if dl < dr:
+                    left, right, dl, dr = right, left, dr, dl
+                if dl <= best:
+                    stack[count] = left
+                    count += 1
+                if dr <= best:
+                    stack[count] = right
+                    count += 1
+                continue
+            for j in range(start, stop):
+                face = indices[j]
+                n = normals[face]
+                if n[0] == n[1] == n[2] == 0.:
+                    continue
+                d, x, y, z = _point_on_triangle(p, triangles[face], n)
+                if d < best or (d == best and face < winner):
+                    best, winner = d, face
+                    cp[i, 0], cp[i, 1], cp[i, 2] = x, y, z
+        faces[i] = winner
+    return cp, faces
+
+
 def closest_surface(points, triangles):
     """Return closest point, face normal, signed projection, distance and original face id."""
     points = np.ascontiguousarray(points, dtype=np.float64)
@@ -246,7 +288,8 @@ def closest_surface(points, triangles):
     if not np.all(np.isfinite(points)) or not np.all(np.isfinite(triangles)):
         raise ValueError("Non-finite surface query.")
     index = _refit_index(triangles.tobytes())
-    cp, faces = _query(points, *index)
+    query = _query_parallel if len(points)>=1024 and get_num_threads()>1 else _query
+    cp, faces = query(points, *index)
     if (faces < 0).any():
         raise ValueError("Could not find a finite surface witness.")
     normals = index[1][faces]
@@ -301,7 +344,7 @@ def _intersections_reference(a, normals_a, b, normals_b, nodes, bounds, indices,
     return result
 
 
-@njit(cache=True)
+@njit(cache=True,nogil=True)
 def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, first):
     result = []
     stack = np.empty(depth, dtype=np.int64)
@@ -343,7 +386,33 @@ def crossings(a, b, *, first=False):
     return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 
 
-@njit(cache=True)
+def crossings_selected(a, b, face_ids):
+    """Exact subset of crossings(a,b), retaining original face indices.
+
+    Preserve the complete query's bounding-box test and target index, so
+    selecting a witness never alters the intersection predicate or its
+    numerical edge cases. Unselected A faces cannot change selected pairs.
+    """
+    a,b=(np.asarray(t,dtype=np.float64) for t in (a,b))
+    ids=np.asarray(face_ids,dtype=np.int64)
+    if not len(a) or not len(b) or not len(ids) or (a.max((0,1))<b.min((0,1))).any() or (b.max((0,1))<a.min((0,1))).any():
+        return np.empty((0,2),dtype=np.int64)
+    q=a[ids]
+    na=np.cross(q[:,1]-q[:,0],q[:,2]-q[:,0])
+    length=np.linalg.norm(na,axis=1)
+    if not length.any():
+        # A selected patch may consist partly/entirely of degenerate faces;
+        # retain the whole query's original error contract.
+        all_n=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0])
+        if not np.linalg.norm(all_n,axis=1).any():
+            raise ValueError("Surface contains no usable triangles.")
+    na/=np.where(length>0,length,1)[:,None]
+    pairs=np.asarray(_intersections(q,na,*_index(b.tobytes()),False),dtype=np.int64).reshape(-1,2)
+    pairs[:,0]=ids[pairs[:,0]]
+    return pairs
+
+
+@njit(cache=True,nogil=True)
 def _crossed_faces(a, normals_a, b, normals_b, nodes, bounds, indices, depth,bmin,bmax):
     """Same transverse intersection predicate, stop once each face is witnessed."""
     result = np.empty(len(a),dtype=np.int64)
@@ -373,6 +442,35 @@ def _crossed_faces(a, normals_a, b, normals_b, nodes, bounds, indices, depth,bmi
     return result[:n_results]
 
 
+@njit(cache=True, nogil=True, parallel=True)
+def _crossed_faces_parallel(a, normals_a, b, normals_b, nodes, bounds, indices, depth,bmin,bmax):
+    """Same transverse intersection predicate, stop once each face is witnessed."""
+    result = np.zeros(len(a),dtype=np.uint8)
+    for i in prange(len(a)):
+        stack=np.empty(depth,dtype=np.int64)
+        # Scalar AABB tests avoid allocating tiny temporary arrays at every
+        # tree node. The per-triangle box check is an exact rejection, not
+        # an approximation or a different intersection predicate.
+        lx=min(a[i,0,0],a[i,1,0],a[i,2,0]);hx=max(a[i,0,0],a[i,1,0],a[i,2,0])
+        ly=min(a[i,0,1],a[i,1,1],a[i,2,1]);hy=max(a[i,0,1],a[i,1,1],a[i,2,1])
+        lz=min(a[i,0,2],a[i,1,2],a[i,2,2]);hz=max(a[i,0,2],a[i,1,2],a[i,2,2])
+        stack[0]=0;count=1;found=False
+        while count and not found:
+            count-=1;node=stack[count]
+            if (lx>bounds[node,1,0] or ly>bounds[node,1,1] or lz>bounds[node,1,2] or
+                hx<bounds[node,0,0] or hy<bounds[node,0,1] or hz<bounds[node,0,2]):continue
+            left,right,start,stop=nodes[node]
+            if left>=0:
+                stack[count]=left;stack[count+1]=right;count+=2;continue
+            for k in range(start,stop):
+                j=indices[k]
+                if (lx>bmax[j,0] or ly>bmax[j,1] or lz>bmax[j,2] or
+                    hx<bmin[j,0] or hy<bmin[j,1] or hz<bmin[j,2]):continue
+                if _cuts(a[i],b[j],normals_b[j]) or _cuts(b[j],a[i],normals_a[i]):
+                    result[i]=1;found=True;break
+    return np.flatnonzero(result)
+
+
 def crossed_faces(a,b):
     """Return unique first-surface crossing face IDs, exactly as crossings(...)."""
     a,b=(np.asarray(t,dtype=np.float64) for t in (a,b))
@@ -385,4 +483,5 @@ def crossed_faces(a,b):
     # The original point-on-triangle predicate tolerates distances below
     # 1e-10. A conservative margin keeps near-edge numeric witnesses
     # eligible while still rejecting truly separated leaf triangles.
-    return _crossed_faces(a,normals,*_refit_index(b.tobytes()),b.min(1)-1e-9,b.max(1)+1e-9)
+    query = _crossed_faces_parallel if len(a)>=1024 and get_num_threads()>1 else _crossed_faces
+    return query(a,normals,*_refit_index(b.tobytes()),b.min(1)-1e-9,b.max(1)+1e-9)

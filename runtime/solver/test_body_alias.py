@@ -1,6 +1,10 @@
 import numpy as np
 from lobofit.body_alias import transfer
-from lobofit.stress_refit import blend_pose
+from lobofit.motion_skin import posed
+
+def blend_pose(v,w,probes):
+    assert len(probes)==1
+    return posed(v,w,*probes[0][1:])
 
 
 NAMES = ['root', 'body_parent', 'body_leaf', 'cloth_control']

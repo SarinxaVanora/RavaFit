@@ -43,22 +43,3 @@ def compute_tangents(vertices,faces,uv,normals,fallback):
     s=np.where(np.sum(np.cross(n,t)*bit,axis=1)<0,-1.0,1.0)
     out=np.column_stack([t,s]).astype(np.float32);out[bad,3]=fallback[bad,3]
     return out
-
-def patch_outfit(source_path,output_path,positions_by_mesh,hide_body=True):
-    import trimesh
-    ed=GLBEditor(source_path)
-    for name,newpos in positions_by_mesh.items():
-        mi,pr=ed.mesh_primitive(name);pos_acc=pr['attributes']['POSITION'];old=ed.accessor(pos_acc);new=np.asarray(newpos,dtype=np.float32)
-        if old.shape!=new.shape:raise ValueError(f'{name} position count mismatch {old.shape} vs {new.shape}')
-        idx=ed.accessor(pr['indices']).reshape(-1).astype(np.int64);faces=idx.reshape(-1,3)
-        mesh=trimesh.Trimesh(vertices=new,faces=faces,process=False);normals=np.asarray(mesh.vertex_normals,dtype=np.float32)
-        ed.write_accessor(pos_acc,new);ed.write_accessor(pr['attributes']['NORMAL'],normals)
-        if 'TANGENT' in pr['attributes'] and 'TEXCOORD_0' in pr['attributes']:
-            uv=ed.accessor(pr['attributes']['TEXCOORD_0']).astype(np.float32);fallback=ed.accessor(pr['attributes']['TANGENT']).astype(np.float32)
-            ed.write_accessor(pr['attributes']['TANGENT'],compute_tangents(new,faces,uv,normals,fallback))
-        ed.js['accessors'][pos_acc]['min']=new.min(axis=0).astype(float).tolist();ed.js['accessors'][pos_acc]['max']=new.max(axis=0).astype(float).tolist()
-    if hide_body:
-        body_mesh_indices={i for i,m in enumerate(ed.js.get('meshes',[])) if m.get('name','').startswith('mesh 0.')}
-        for scene in ed.js.get('scenes',[]):
-            scene['nodes']=[ni for ni in scene.get('nodes',[]) if ed.js['nodes'][ni].get('mesh') not in body_mesh_indices]
-    ed.save(output_path)

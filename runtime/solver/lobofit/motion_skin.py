@@ -9,6 +9,7 @@ an improvement to a weight-distance score.
 import numpy as np
 from scipy.spatial.transform import Rotation
 from surface_distance import closest_surface,crossed_faces
+from .production_spec import excluded_anatomical_material
 
 def _remap(data,names):
     out=np.zeros((len(data["V"]),len(names)),dtype=float)
@@ -16,15 +17,57 @@ def _remap(data,names):
         if n in names:out[:,names.index(n)]=data["W"][:,i]
     return out
 
-def surface(glb,mesh_names,names):
+def native_donor_weights(weights, source_names, target_names, retired=None):
+    """Project source-native influence mass into the target donor basis.
+
+    This is only a comparison basis for sampling the target anatomy. Original
+    native source weights must still be used to articulate source motion.
+    The caller supplies the hierarchy-certified retirement plan; never guess
+    a donor or silently renormalize a missing source joint.
+    """
+    weights=np.asarray(weights,dtype=float)
+    if (weights.ndim!=2 or weights.shape[1]!=len(source_names)
+            or len(set(source_names))!=len(source_names)
+            or len(set(target_names))!=len(target_names)
+            or not np.isfinite(weights).all() or np.any(weights<0)):
+        raise ValueError("Invalid native weight basis")
+    dest={n:i for i,n in enumerate(target_names)}
+    retired=retired or {}
+    out=np.zeros((len(weights),len(target_names)),dtype=float)
+    for i,n in enumerate(source_names):
+        j=dest.get(n if n in dest else retired.get(n))
+        if j is None:
+            if np.any(weights[:,i]>1e-8):
+                raise ValueError(f"Unmapped active native source joint {n}")
+            continue
+        out[:,j]+=weights[:,i]
+    if not np.allclose(out.sum(1),weights.sum(1),rtol=0,atol=1e-7):
+        raise ValueError("Native source influence mass changed")
+    return out
+
+
+def native_pose_pairs(source_glb, source_names, target_glb, target_names, *, distal=False):
+    """Match common articulation probes; each preserves its own native pivot
+    and descendant column indices. Missing source or target controls do not
+    manufacture a counterpart. Synthetic diagnostics, not game playback.
+    """
+    def key(p):
+        return p[0],p[3].tobytes(),p[4].tobytes()
+    source={key(p):p for p in (pose_probes(source_glb,source_names,distal=True) if distal else pose_probes(source_glb,source_names))}
+    target={key(p):p for p in (pose_probes(target_glb,target_names,distal=True) if distal else pose_probes(target_glb,target_names))}
+    return [(source[k],target[k]) for k in sorted(source.keys() & target.keys())]
+
+
+def surface(glb,mesh_names,names,body_suppression=None):
+    from .source_body_cutaway import body_faces
     vs=[];fs=[];ws=[];offset=0
     for name in mesh_names:
         d=glb.data(name)
         # Native decorative surfaces are not a skin-weight authority.
         material=d.get("material","").casefold()
-        if any(x in material for x in ("pierc","pube","nail")):continue
+        if excluded_anatomical_material(material) or any(x in material for x in ("pierc","pube","nail")):continue
         w=_remap(d,names)
-        f=d["F"];f=f[(w.sum(1)[f]>.999).all(1)]
+        f=body_faces(body_suppression,name,d["F"]);f=f[(w.sum(1)[f]>.999).all(1)]
         if not len(f):continue
         vs.append(d["V"]);ws.append(w);fs.append(f+offset);offset+=len(w)
     if not vs:return None
@@ -73,7 +116,7 @@ def candidate(orig,fit,W,src,tgt,capacity):
             out[i]=whole/255.
     return out
 
-def pose_probes(glb,names):
+def pose_probes(glb,names,*,distal=False):
     """Single-joint, descendant-coherent diagnostic sweeps (not game playback)."""
     skin=glb.js["skins"][0];nodes=glb.js["nodes"]
     jnames=[nodes[i]["name"] for i in skin["joints"]]
@@ -87,11 +130,20 @@ def pose_probes(glb,names):
     # Moderate hip/knee flexion, ankle motion and upper-body bends. Both
     # directions avoid fitting a specific authored motion or clothing item.
     probes=[]
-    for base,axis,angles in (("j_asi_a",0,(-35,35)),("j_asi_a",2,(-20,20)),
-                             ("j_asi_b",0,(-45,45)),("j_asi_d",0,(-20,20)),
-                             ("j_ude_a",2,(-30,30)),("j_ude_b",0,(-45,45)),
-                             ("j_sako",2,(-15,15)),("j_mune",0,(-12,12)),
-                             ("j_sebo_b",0,(-25,25)),("j_sebo_c",1,(-25,25))):
+    articulations=[("j_asi_a",0,(-35,35)),("j_asi_a",2,(-20,20)),
+                   ("j_asi_b",0,(-45,45)),("j_asi_d",0,(-20,20)),
+                   ("j_ude_a",2,(-30,30)),("j_ude_b",0,(-45,45)),
+                   ("j_sako",2,(-15,15)),("j_mune",0,(-12,12)),
+                   ("j_sebo_b",0,(-25,25)),("j_sebo_c",1,(-25,25))]
+    # Final whole-outfit qualification also exercises actual wrist, finger
+    # and toe controls wherever present in both native rigs. These are not
+    # new local geometry/weight objectives or race-specific rules.
+    if distal:articulations.extend([("j_te",0,(-25,25)),("j_te",2,(-20,20)),
+                                   ("j_naka_a",0,(-25,25)),("j_oya_a",2,(-20,20)),
+                                   ("j_asi_e",0,(-15,15)),("j_mune",1,(-12,12)),
+                                   ("j_mune",2,(-12,12)),("j_ude_a",1,(-25,25)),
+                                   ("j_ude_b",1,(-20,20))])
+    for base,axis,angles in articulations:
         for side in (("",) if base.startswith("j_sebo") else ("_l","_r")):
             n=base+side
             if n not in pivots or n not in by_name:continue
@@ -105,7 +157,9 @@ def pose_probes(glb,names):
     # Exercise both directions at modest magnitudes wherever those body
     # controls exist; these are synthetic stress poses, not game animations.
     for n in names:
-        if not (n.startswith("j_mune_") or n.startswith("iv_kyokin_phys_") or n.startswith("iv_shiri_") or n.startswith("iv_daitai_phys_") or n=="iv_fukubu_phys"):continue
+        standard=(n.startswith(("j_mune_","iv_kyokin_phys_","iv_shiri_","iv_daitai_phys_")) or n=="iv_fukubu_phys")
+        extended=distal and (n.startswith(("iv_c_mune_","ya_daitai_phys_","ya_shiri_phys_")) or n=="ya_fukubu_phys")
+        if not (standard or extended):continue
         if n not in pivots or n not in by_name:continue
         descendant=children(by_name[n])
         cols=[i for i,name in enumerate(names) if by_name.get(name) in descendant]
@@ -116,6 +170,11 @@ def pose_probes(glb,names):
                 probes.append((n,pivots[n],cols,np.eye(3),offset))
         for scale in (.94,1.06):
             probes.append((n,pivots[n],cols,np.eye(3)*scale,np.zeros(3)))
+        if distal and n.startswith(("iv_c_mune_","iv_kyokin_phys_")):
+            for axis in (1,2):
+                for angle in (-12,12):
+                    vec=np.zeros(3);vec[axis]=np.deg2rad(angle)
+                    probes.append((n,pivots[n],cols,Rotation.from_rotvec(vec).as_matrix(),np.zeros(3)))
     return probes
 
 def posed(v,w,pivot,cols,R,offset=None):
@@ -174,3 +233,80 @@ def audit_fit(orig,positions,skinning,source_glb,target_glb,src_body,tgt_body,ca
                 eligible.discard(a);eligible.discard(b);again=True
     if diagnostics is not None:diagnostics.update(stats)
     return {n:{"weights":proposed[n],"pose_audit":stats[n]} for n in eligible}
+
+
+def compound_pose_pairs(source_glb,source_names,target_glb,target_names,*,extended=False):
+    """Matched multi-joint diagnostic movements in each rig's own bind frame.
+    These deterministic motions cover coupled arm/spine and leg/hip articulation;
+    no outfit, race, game animation or user pose is embedded in the solver.
+    """
+    pairs=native_pose_pairs(source_glb,source_names,target_glb,target_names)
+    groups={}
+    for a,b in pairs:
+        if np.allclose(a[4],0) and np.isclose(np.linalg.det(a[3]),1):groups.setdefault(a[0],[]).append((a,b))
+    def combinations_for(actors,flip):
+        selected=[]
+        for n,choice in actors:
+            pool=groups.get(n,[])
+            if pool:selected.append(pool[(choice+flip)%len(pool)])
+        return selected
+    def matrices(probes,N):
+        mats=np.repeat(np.eye(4)[None],N,axis=0)
+        # An ancestor's bind-space motion is composed first; descendants then
+        # retain their own pivots and receive their own relative rotation.
+        for _,pivot,cols,R,offset in sorted(probes,key=lambda p:-len(p[2])):
+            A=np.eye(4);A[:3,:3]=R;A[:3,3]=pivot-R@pivot+offset;mats[cols]=mats[cols]@A
+        return mats
+    actions=[
+       [('j_sebo_b',0),('j_sebo_c',1),('j_sako_l',1),('j_ude_a_l',1),('j_ude_b_l',0),('j_sako_r',0),('j_ude_a_r',0),('j_ude_b_r',1)],
+       [('j_sebo_b',1),('j_asi_a_l',0),('j_asi_b_l',1),('j_asi_d_l',0),('j_asi_a_r',1),('j_asi_b_r',0),('j_asi_d_r',1)],
+       [('j_sebo_c',0),('j_sako_l',1),('j_ude_a_l',0),('j_ude_b_l',1),('j_asi_a_r',1),('j_asi_b_r',1)],
+       [('j_sebo_c',1),('j_sako_r',0),('j_ude_a_r',1),('j_ude_b_r',0),('j_asi_a_l',0),('j_asi_b_l',0)],
+       [('j_sebo_b',0),('j_asi_a_l',2),('j_asi_b_l',0),('j_asi_a_r',3),('j_asi_b_r',1),('j_ude_a_l',1),('j_ude_a_r',0)],
+    ]
+    # Cross-arm, twist and reach motions require rotation around multiple
+    # axes; they aren't represented by the isolated elbow/flexion probes.
+    from .rig import landmarks
+    def anatomical_probe(glb,names,name,axis,angle):
+        rest=landmarks(glb)
+        if name not in rest:return None
+        def descendant(j):
+            while j in rest.parents:
+                if j==name:return True
+                j=rest.parents[j]
+            return j==name
+        cols=[i for i,j in enumerate(names)if descendant(j)]
+        if not cols:return None
+        v=np.zeros(3);v[axis]=np.deg2rad(angle)
+        return (name,rest[name],cols,Rotation.from_rotvec(v).as_matrix(),np.zeros(3))
+    reaches=[
+        [('j_sebo_c',1,25),('j_sako_l',2,12),('j_ude_a_l',1,-55),('j_ude_b_l',2,-55),('j_sako_r',2,-12),('j_ude_a_r',1,55),('j_ude_b_r',2,55)],
+        [('j_sebo_b',1,-20),('j_ude_a_l',1,-40),('j_ude_b_l',0,65),('j_ude_a_r',1,45),('j_ude_b_r',0,-65),('j_asi_a_l',1,-20),('j_asi_b_l',0,40)],
+        [('j_sebo_c',1,30),('j_ude_a_l',1,-65),('j_ude_b_l',1,30),('j_ude_a_r',2,-25),('j_ude_b_r',0,45),('j_asi_a_r',1,25),('j_asi_b_r',0,40)],
+    ]
+    if extended:
+        # Source-valid upper-body reach and lateral soft-tissue motion
+        # happen together. Each rig retains its own native pivots.
+        reaches.extend([
+            [("j_sebo_c",1,15),("j_sako_l",2,12),("j_ude_a_l",1,-40),("j_ude_b_l",0,45),("j_mune_l",1,12),("j_mune_r",2,-12),("iv_c_mune_l",1,12),("iv_c_mune_r",2,-12)],
+            [("j_sebo_b",0,12),("j_sako_r",2,-12),("j_ude_a_r",1,40),("j_ude_b_r",0,-45),("j_mune_r",1,-12),("j_mune_l",2,12),("iv_c_mune_r",1,-12),("iv_c_mune_l",2,12)],
+        ])
+    R=[]
+    for config in reaches:
+        for flip in (1,-1):
+            p=[]
+            for name,axis,degrees in config:
+                a=anatomical_probe(source_glb,source_names,name,axis,degrees*flip);b=anatomical_probe(target_glb,target_names,name,axis,degrees*flip)
+                if a is not None and b is not None:p.append((a,b))
+            if len(p)>=3:R.append((('compound',matrices([a for a,_ in p],len(source_names))),('compound',matrices([b for _,b in p],len(target_names)))))
+    for config in actions:
+        for flip in (0,1):
+            p=combinations_for(config,flip)
+            if len(p)>=3:R.append((('compound',matrices([a for a,_ in p],len(source_names))),('compound',matrices([b for _,b in p],len(target_names)))))
+    return R
+
+
+def posed_native(v,w,probe):
+    if probe[0]!='compound':return posed(v,w,*probe[1:])
+    h=np.c_[v,np.ones(len(v))];mat=probe[1]
+    return np.einsum('vni,vi->vn',np.einsum('vj,jni->vni',w,mat),h)[:,:3]

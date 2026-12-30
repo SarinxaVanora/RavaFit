@@ -105,11 +105,9 @@ class LaplacianOperator(object):
         contrib = w_ij[:, None] * diff  # [E, *]
         out.index_add_(0, i, contrib)
         out.index_add_(0, j, -contrib)
-
         if if_norm:
             s = out.norm().clamp_min(eps).detach()
             out = out/s
-
         return out
 
 

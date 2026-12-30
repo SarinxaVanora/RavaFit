@@ -1,17 +1,15 @@
 name: LoBoFit CPU tests
 on:
+  push:
+    branches: [master]
+    paths:
+      - "runtime/solver/**"
+      - "runtime/rbody/**"
+      - ".github/workflows/lobofit.yml"
   pull_request:
     paths:
-      - "runtime/solver/lobofit/**"
-      - "runtime/solver/test_lobofit_reference.py"
-      - "runtime/solver/test_lobofit_production.py"
-      - "runtime/solver/test_race_proxy.py"
-      - "runtime/solver/test_lobofit_seams.py"
-      - "runtime/solver/test_foot_pose.py"
-      - "runtime/solver/test_native_body_graft.py"
-      - "runtime/solver/native_body_graft.py"
-      - "runtime/solver/piercing_coverage.py"
-      - "runtime/solver/test_piercing_coverage.py"
+      - "runtime/solver/**"
+      - "runtime/rbody/**"
       - ".github/workflows/lobofit.yml"
 
 permissions:
@@ -43,7 +41,7 @@ jobs:
           python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install numpy==2.3.5 scipy==1.17.0 trimesh==4.11.1 numba==0.65.1 llvmlite==0.47.0 scikit-learn==1.8.0 pytest
           if [ "$RUNNER_OS" = "Linux" ]; then python -m pip install open3d-cpu==0.20.0; else python -m pip install open3d==0.20.0; fi
-      - name: Exercise the optional solver with synthetic inputs
+      - name: Exercise the universal CPU runtime
         working-directory: runtime/solver
         env:
           PYTHONPATH: ../rbody
@@ -52,4 +50,4 @@ jobs:
           MKL_NUM_THREADS: "1"
         run: |
           python -c "import open3d, torch"
-          python -m pytest -q test_surface_distance.py test_lobofit_reference.py test_lobofit_production.py test_race_proxy.py test_piercing_coverage.py test_foot_pose.py test_native_body_graft.py test_lobofit_seams.py test_residual_contact.py
+          python -m pytest -q

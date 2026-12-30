@@ -117,16 +117,16 @@ def _controls(points,limit):
 
 
 def detect(spec, original, body_meshes):
-    """Only activate on independently proven same-race, same-chart heel pose.
+    """Only activate on independently proven same-chart heel pose.
 
-    Normal flat footwear, uncertain UV lineage, and cross-race conversions
+    Normal flat footwear and uncertain UV lineage
     retain the existing LoBoFit route.  A detected pose which fails the
     smooth-field quality gate fails closed instead of fitting flat feet.
     """
-    if spec.get("model_slot")!="Feet" or not body_meshes or spec.get("race_skeleton_retarget"):
+    if spec.get("model_slot")!="Feet" or not body_meshes:
         return None,None
     row=next((r for r in spec["slots"] if r["slot"]=="Feet" and not r.get("temporary_support")),None)
-    if row is None or row.get("source_race_code")!=row.get("target_race_code") or not row["source"].get("rbody"):
+    if row is None or not row["source"].get("rbody"):
         return None,None
     source=reference(row,"source")
     target=reference(row,"target")
