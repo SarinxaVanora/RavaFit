@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   build-distribution:
+    # Temporary owner-requested release hold pending visual fit review.
+    if: ${{ false }}
     name: Build and hydrate distribution
     runs-on: windows-latest
     timeout-minutes: 120
