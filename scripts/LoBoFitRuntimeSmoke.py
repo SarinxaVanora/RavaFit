@@ -144,7 +144,9 @@ def main():
         def convert(path,output):
             proc=subprocess.run([sys.executable,*flags,"-u",str(server)],input=json.dumps(dict(id=1,method="convert",payload=dict(spec=str(path))))+"\n",
                                 text=True,stdout=subprocess.PIPE,stderr=None,check=True,timeout=900)
-            reply=json.loads(proc.stdout.strip().splitlines()[-1])
+            if len(proc.stdout.splitlines()) != 1:
+                raise RuntimeError("Unexpected stdout during convert RPC: " + repr(proc.stdout[:2000]))
+            reply=json.loads(proc.stdout)
             if not reply.get("ok") or reply.get("solver")!="lobofit" or reply.get("geometry_only") or not output.is_file():
                 raise RuntimeError("Packaged convert smoke failed: "+str(reply))
             return reply

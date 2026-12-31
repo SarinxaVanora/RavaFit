@@ -1,4 +1,5 @@
 """Source-signed exact face contacts as an opt-in LoBoFit diagnostic objective."""
+import sys
 import numpy as np
 import torch
 from surface_distance import closest_surface,crossings
@@ -26,7 +27,7 @@ class SignedTriangleContact:
             k=(sd.reshape(len(ids),len(self.bary))*sign).argmin(1)
             sel=k+np.arange(len(ids))*len(self.bary)
             self.rows.append((torch.as_tensor(self.f[ids],device=p.device,dtype=torch.long),torch.as_tensor(self.bary[k],device=p.device),torch.as_tensor(q[sel],device=p.device,dtype=p.dtype),torch.as_tensor(n[sel]*sign,device=p.device,dtype=p.dtype)))
-        print('[Signed contacts]',len(cuts), 'concealed',int(self.inside[cuts].sum()),flush=True)
+        print('[Signed contacts]',len(cuts), 'concealed',int(self.inside[cuts].sum()),file=sys.stderr,flush=True)
     def __call__(self,p):
         loss=p.sum()*0
         for f,b,q,n in self.rows:

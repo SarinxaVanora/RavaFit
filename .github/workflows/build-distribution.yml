@@ -155,8 +155,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.23") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.23)."
+          if ($manifest.runtime.version -ne "1.2.24") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.24)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."
@@ -176,7 +176,11 @@ jobs:
           if (-not (Test-Path -LiteralPath $python)) { throw "Missing embedded Python in packaged ZIP." }
           & $python -I -u ./scripts/PrivateRuntimeProbe.py
           if ($LASTEXITCODE -ne 0) { throw "Installed runtime package probe failed." }
-          $health = (& $python -I -u (Join-Path $installed "solver/server.py") --health-json | Select-Object -Last 1) | ConvertFrom-Json
+          & $python -I -u ./scripts/SolverProtocolSmoke.py --runtime $installed
+          if ($LASTEXITCODE -ne 0) { throw "Installed runtime stdout protocol isolation failed." }
+          $healthLines = @(& $python -I -u (Join-Path $installed "solver/server.py") --health-json)
+          if ($LASTEXITCODE -ne 0 -or $healthLines.Count -ne 1) { throw "Installed SolverHost returned unexpected health output." }
+          $health = $healthLines[0] | ConvertFrom-Json
           if (-not $health.ok -or -not $health.capabilities.convert -or $health.conversion_backend -ne "lobofit" -or $health.production_revision -ne $manifest.runtime.productionRevision) {
               throw "Installed runtime did not expose the expected LoBoFit backend."
           }

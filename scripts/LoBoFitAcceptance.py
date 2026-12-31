@@ -83,7 +83,9 @@ def main():
         result = subprocess.run([sys.executable, *flags, "-u", str(server)], input=req, text=True,
                                 stdout=subprocess.PIPE, stderr=None, check=True, timeout=5100)
         elapsed = time.perf_counter() - started
-        reply = json.loads(result.stdout.strip().splitlines()[-1])
+        if len(result.stdout.splitlines()) != 1:
+            raise RuntimeError("Unexpected stdout during convert RPC: " + repr(result.stdout[:2000]))
+        reply = json.loads(result.stdout)
         if not reply.get("ok") or reply.get("solver")!="lobofit" or reply.get("geometry_only") or not output.is_file():
             raise RuntimeError("Fresh Neolithe production conversion failed: " + str(reply))
         review = reply["solve"]["geometry_review"]["meshes"]

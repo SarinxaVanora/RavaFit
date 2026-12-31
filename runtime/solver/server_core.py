@@ -12,6 +12,13 @@ import traceback
 import zipfile
 from pathlib import Path
 
+# Direct execution must apply the same isolation as the normal launcher.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rpc_stdio import reserve, response_stream
+if __name__ == "__main__":
+    reserve()
+
 sys.dont_write_bytecode = True
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
@@ -85,8 +92,9 @@ def _json_safe(value):
 def _response(req_id, **payload):
     out = _json_safe({"id": req_id, **payload})
     # Keep allow_nan=False so bad protocol values fail here rather than reaching .NET.
-    sys.stdout.write(json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n")
-    sys.stdout.flush()
+    stream = response_stream()
+    stream.write(json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n")
+    stream.flush()
 
 
 def _health():

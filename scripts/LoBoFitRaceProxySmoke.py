@@ -80,7 +80,8 @@ server=runtime/'solver'/'server.py'
 source_sel=dict(rbody=str(catalogue),body='yab',variant='Medium',slot='Chest',race_code='0201',support_surface='body')
 def rpc(method,payload):
  proc=subprocess.run([sys.executable,*(['-I'] if os.name=='nt' else []),'-u',str(server)],input=json.dumps(dict(id=1,method=method,payload=payload))+'\n',stdout=subprocess.PIPE,text=True,timeout=900,check=True)
- response=json.loads(proc.stdout.strip().splitlines()[-1]);(root/(method+'.json')).write_text(json.dumps(response,indent=2));assert response['ok'],response;return response
+ assert len(proc.stdout.splitlines()) == 1, repr(proc.stdout[:2000])
+ response=json.loads(proc.stdout);(root/(method+'.json')).write_text(json.dumps(response,indent=2));assert response['ok'],response;return response
 r=rpc('prepare_race_proxy',dict(source_rest_glb=str(rest),target_rig_glb=str(root/'target-stress.glb'),output_glb=str(proxy),missing_bones=[bone],source_bodies=[source_sel]))
 assert r['bone_map'][bone]=='j_ude_a_l',r
 print('proxy result',r,flush=True)

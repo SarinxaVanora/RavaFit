@@ -6,6 +6,7 @@ from .object_Handle import BodyMesh, GarmentMesh
 from .data_IO import float_numpy_to_tensor, int_numpy_to_tensor, float_tensor_to_numpy
 from .Loss_def import compute_feats_loss, compute_loss_collision
 from .cpu_deformer import try_deformer_regularized
+import sys
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
@@ -87,7 +88,7 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
         anchor= torch.as_tensor(axial_anchor,device=device,dtype=src_verts.dtype)
         direction=torch.as_tensor(direction,device=device,dtype=src_verts.dtype)
     hidden=torch.as_tensor(hidden,device=device)
-    print("[LoBoFit] source hidden return vertices",int(hidden.sum()),flush=True)
+    print("[LoBoFit] source hidden return vertices",int(hidden.sum()),file=sys.stderr,flush=True)
     # Same solver and loss: signed fit feature also covers certified source
     # hidden returns outside a nominal anatomical focus.
     fit_parts=torch.unique(torch.cat((fit_parts.long(),torch.where(hidden)[0])))
@@ -224,7 +225,7 @@ def optimize_garment_deformer(GDeformer: GarmentDeformer, DeformerOpt, ini_lbs,
             phases.append(dict(start=phase_start,end=phase_end,executed=phase_actual,converged=False))
             phase_start=itt
     if region_fitness is not None:
-        print("[Regional fitness] corrected incompatible target contacts:",region_fitness.modified,flush=True)
+        print("[Regional fitness] corrected incompatible target contacts:",region_fitness.modified,file=sys.stderr,flush=True)
     if statistics is not None:
         statistics.update(executed=actual,maximum=iterations,adaptive=adaptive,phases=phases)
 

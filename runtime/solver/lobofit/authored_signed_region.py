@@ -3,6 +3,7 @@ Ported directly from the accepted source-regional diagnostic code. Eligibility
 is an original closed hidden boundary and actual source-relative gap drift.
 No garment, race, gender or mesh identifiers determine the guide.
 """
+import sys
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import factorized
@@ -37,7 +38,7 @@ def clear_guide(v,f,x,S,T):
      before=hidden.copy();hidden[edges[hidden[edges].any(1)].ravel()]=True;hidden&=sg< -1e-5
      if np.array_equal(hidden,before):break
     allowed=np.zeros(len(f),bool);allowed[sc]=hidden[f[sc]].any(1)
-    print('certified hidden',hidden.sum(),'source crossing faces',len(sc),'authored return cut faces',allowed.sum(),flush=True)
+    print('certified hidden',hidden.sum(),'source crossing faces',len(sc),'authored return cut faces',allowed.sum(),file=sys.stderr,flush=True)
     row,col=edges.T;A=sparse.coo_matrix((np.ones(2*len(row)),(np.r_[row,col],np.r_[col,row])),shape=(n,n)).tocsr();L=sparse.csgraph.laplacian(A);D=sparse.diags(1/np.maximum(L.diagonal(),1))@L
     # Geometry-preserving smooth pressure field only for introduced contacts;
     # keep source-hidden authority fixed and exact native topology.
@@ -47,7 +48,7 @@ def clear_guide(v,f,x,S,T):
      return hits,q,n,s
     for it in range(22):
      hit,q,norm,sd=audit(x);iv=(~hidden)&(sd<.001)
-     if it%3==0:print('clear',it,'new cuts',len(np.unique(hit[:,0])),'outward violations',np.count_nonzero((~hidden)&(sd< -1e-5)),flush=True)
+     if it%3==0:print('clear',it,'new cuts',len(np.unique(hit[:,0])),'outward violations',np.count_nonzero((~hidden)&(sd< -1e-5)),file=sys.stderr,flush=True)
      if not len(hit) and not iv.any():break
      depth=np.where(iv,.001-sd,0);push=depth[:,None]*norm
      if len(hit):
@@ -59,7 +60,7 @@ def clear_guide(v,f,x,S,T):
      push[hidden]=0
      length=np.linalg.norm(push,axis=1,keepdims=True);push*=np.minimum(1,.005/np.maximum(length,1e-10))
      x+=spread(push) if it<18 else push
-    hit,q,norm,sd=audit(x);print('final unexpected crossings',len(np.unique(hit[:,0])),'new inward',np.count_nonzero((~hidden)&(sd< -1e-5)),'hidden preserved',np.count_nonzero(hidden&(sd< -1e-5)),'/',hidden.sum(),flush=True)
+    hit,q,norm,sd=audit(x);print('final unexpected crossings',len(np.unique(hit[:,0])),'new inward',np.count_nonzero((~hidden)&(sd< -1e-5)),'hidden preserved',np.count_nonzero(hidden&(sd< -1e-5)),'/',hidden.sum(),file=sys.stderr,flush=True)
     return x.astype(np.float32)
 
 
@@ -75,7 +76,7 @@ def finish_hidden(v,f,x,S,T):
     for it in range(12):
      cuts=np.unique(crossings(x[f],T)[:,0]);new=np.setdiff1d(cuts,sourcecuts);bad=new[source_hidden[new]];other=new[~source_hidden[new]]
      q,nn,sd,_,_=closest_surface(x,T)
-     print('pass',it,'exposed hidden triangles',len(bad),'unexpected other',len(other),flush=True)
+     print('pass',it,'exposed hidden triangles',len(bad),'unexpected other',len(other),file=sys.stderr,flush=True)
      if not len(bad):break
      ids=np.unique(f[bad]);push=np.zeros_like(x)
      # We know these entire faces should remain hidden. Move all corners inside
@@ -96,7 +97,7 @@ def finish_hidden(v,f,x,S,T):
      x[hids]+=solve(push[hids]) if it<8 else push[hids]
      # Keep source exterior fixed exactly and no source-collision "exemption".
      if not np.array_equal(x[~hidden],x0[~hidden]):raise AssertionError('exterior moved')
-    cuts=np.unique(crossings(x[f],T)[:,0]);ts=closest_surface(x,T)[2];print('new intersections',len(np.setdiff1d(cuts,sourcecuts)),'exterior inward',np.count_nonzero((ss>=-1e-5)&(ts< -1e-5)),'max move',1000*np.linalg.norm(x-x0,axis=1).max(),flush=True)
+    cuts=np.unique(crossings(x[f],T)[:,0]);ts=closest_surface(x,T)[2];print('new intersections',len(np.setdiff1d(cuts,sourcecuts)),'exterior inward',np.count_nonzero((ss>=-1e-5)&(ts< -1e-5)),'max move',1000*np.linalg.norm(x-x0,axis=1).max(),file=sys.stderr,flush=True)
     return x.astype(np.float32)
 
 def follow_guide(v,f,x,gv,gf,gx,gy):
@@ -127,7 +128,7 @@ def guard_attachment(v,f,base,x,S,T):
     for it in range(12):
      h=crossings(x[f],T);h=h[~np.isin(h[:,0],allowed)];q,nn,sd,_,_=closest_surface(x,T)
      iv=affected&(ss>=-1e-5)&(sd< -1e-5)
-     print('attachment step',it,'new cuts',len(np.unique(h[:,0])),'new inward',iv.sum(),flush=True)
+     print('attachment step',it,'new cuts',len(np.unique(h[:,0])),'new inward',iv.sum(),file=sys.stderr,flush=True)
      if not len(h) and not iv.any():break
      push=np.zeros_like(x);push[iv]=nn[iv]*(.0005-sd[iv])[:,None]
      if len(h):
@@ -156,7 +157,7 @@ def guard_guide(v,f,base,x,S,T):
     def audit(y):
      cc=np.unique(crossings(y[f],T)[:,0]);sd=closest_surface(y,T)[2]
      return len(np.setdiff1d(cc,sc)),int(((ss>=-1e-5)&(sd< -1e-5)).sum())
-    raw=audit(start);best=start;bestc=len(contact(start));print('initial',bestc,raw,flush=True)
+    raw=audit(start);best=start;bestc=len(contact(start));print('initial',bestc,raw,file=sys.stderr,flush=True)
     for it in range(16):
      hits=contact(current)
      if not len(hits):break
@@ -179,7 +180,7 @@ def guard_guide(v,f,base,x,S,T):
       if c<bestc and b<=raw:
        current=y;best=y;bestc=c;break
      else:break
-     print('pass',it,bestc,audit(best),flush=True)
+     print('pass',it,bestc,audit(best),file=sys.stderr,flush=True)
     return best.astype(np.float32)
 
 def refit_signed_guides(src,dst,arrays,source,positions,progress=None):

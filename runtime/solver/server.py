@@ -15,6 +15,9 @@ if _solver_tools not in sys.path:
 # The host also sets this before launch. Direct CPU/Linux invocations use
 # the same conservative limit to avoid oversubscribing independent fits.
 os.environ.setdefault("NUMBA_NUM_THREADS","2" if (os.cpu_count() or 1)>=8 else "1")
+if __name__ == "__main__":
+    from rpc_stdio import reserve
+    reserve()
 import server_core as _server
 if __name__ == "__main__":
     if "--health-json" in sys.argv[1:]:
