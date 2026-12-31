@@ -37,7 +37,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # Compatibility module name: native export helpers only; geometry is owned by lobofit.authored_driver.
-PRODUCTION_REVISION = "1.2.24-authored-universal"
+PRODUCTION_REVISION = "1.2.25-authored-universal"
 
 
 def runtime_self_test() -> dict[str, object]:
@@ -591,10 +591,10 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
         target_path=str(Path(row["target"]["rbody"]).resolve())
         tgt_lib=get_cached_rbody(target_path)
         target_race=row.get("target_race_code",row.get("race_code"));target_support_surface=str(row.get("target_support_surface") or "body")
-        tgt_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode=target_support_surface)
+        tgt_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode=target_support_surface,strip_target_clothing=True)
         # Cross-sex leg smallclothes provide support shape, not a signed collision solid.
         if bool(row.get("cross_sex_smallclothes_bridge")) and str(row.get("slot") or "").casefold()=="legs" and target_support_surface.casefold()=="smallclothes":
-            target_body_collision_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode="body")
+            target_body_collision_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode="body",strip_target_clothing=True)
             tgt_ref["_cross_sex_collision_V"]=np.asarray(target_body_collision_ref["V"],dtype=np.float64).copy()
             tgt_ref["_cross_sex_collision_F"]=np.asarray(target_body_collision_ref["F"],dtype=np.int64).copy()
             tgt_ref["_cross_sex_collision_W"]=np.asarray(target_body_collision_ref["W"],dtype=np.float64).copy()
@@ -674,7 +674,7 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
         target_materials_by_slot.setdefault(row["slot"],set()).update(tgt_mats)
         target_mesh_materials_by_slot[row["slot"]]=tgt_assignments
         payload_details.append({
-            "slot":row["slot"],"source_mode":source_mode,"source_payload":source_payload,"target_payload":tgt_ref["payload_id"],"source_race_code":source_race,"target_race_code":target_race,"source_support_surface":str(row.get("source_support_surface") or "body"),"target_support_surface":target_support_surface,"cross_sex_smallclothes_bridge":bool(row.get("cross_sex_smallclothes_bridge")),
+            "slot":row["slot"],"source_mode":source_mode,"source_payload":source_payload,"target_payload":tgt_ref["payload_id"],"source_race_code":source_race,"target_race_code":target_race,"source_support_surface":str(row.get("source_support_surface") or "body"),"target_support_surface":target_support_surface,"target_clothing":tgt_ref.get("target_clothing"),"cross_sex_smallclothes_bridge":bool(row.get("cross_sex_smallclothes_bridge")),
             "source_materials":sorted(actual_outfit_body_materials if source_mode=="vanilla" else (embedded_source_mats if source_mode=="rbody" and embedded_source_mats else src_mats)),"source_support_materials":sorted(src_mats),"target_materials":sorted(tgt_mats),"source_surface_materials":sorted(source_surface_mats),"target_surface_materials":sorted(target_surface_mats),
             "embedded_source_authority":embedded_source_report if source_mode=="rbody" else {"enabled":source_mode=="embedded","mode":source_mode},
             "target_mesh_material_assignments":[tgt_assignments[index] for index in sorted(tgt_assignments)],

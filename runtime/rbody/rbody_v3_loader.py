@@ -56,9 +56,9 @@ class RBodyV3:
             self._bodies_by_name.setdefault(b['display_name'].casefold(),[]).append(b)
         self._body_by_name={k:v[0] for k,v in self._bodies_by_name.items() if len(v)==1}
         self._ambiguous_body_names={k:tuple(v) for k,v in self._bodies_by_name.items() if len(v)>1}
-        self._raw=OrderedDict();self._parsed=OrderedDict()
+        self._raw=OrderedDict();self._parsed=OrderedDict();self._target_views={}
     def close(self):
-        self._raw.clear();self._parsed.clear();self.z.close()
+        self._raw.clear();self._parsed.clear();self._target_views.clear();self.z.close()
     def __enter__(self):return self
     def __exit__(self,*_):self.close()
     def bodies(self):return [b['display_name'] for b in self.catalogue['bodies']]
@@ -139,12 +139,18 @@ class RBodyV3:
         parsed=parse_rigged_mdl(self.raw_mdl(payload_id));self._parsed[payload_id]=parsed;self._parsed.move_to_end(payload_id)
         while len(self._parsed)>self._PARSED_CACHE_LIMIT:self._parsed.popitem(last=False)
         return parsed
-    def reference(self,body,slot,variant,race_code=None,rig_joint_names=None,surface_mode="body"):
+    def target_model_view(self,body,slot,variant,race_code=None):
+        from target_anatomy_view import plan
+        key=(str(body),str(slot),str(variant),str(race_code))
+        if key not in self._target_views:self._target_views[key]=plan(self,body,slot,variant,race_code)
+        return self._target_views[key]
+    def reference(self,body,slot,variant,race_code=None,rig_joint_names=None,surface_mode="body",strip_target_clothing=False):
         pid=self.resolve_payload_id(body,slot,variant,race_code)
         entry=self.entry(body,slot,variant)
-        d=apply_model_view(self.parsed_payload(pid),entry.get('model_view'))
+        view,clothing_report=self.target_model_view(body,slot,variant,race_code) if strip_target_clothing else (entry.get('model_view'),None)
+        d=apply_model_view(self.parsed_payload(pid),view)
         ref=body_surface_view(d,rig_joint_names=rig_joint_names,surface_mode=surface_mode)
-        ref['payload_id']=pid;ref['body']=self.body(body)['display_name'];ref['slot']=slot;ref['variant']=entry['display_name'];ref['race_code']=race_code;ref['model_view']=entry.get('model_view');ref['surface_mode']=str(surface_mode or 'body')
+        ref['payload_id']=pid;ref['body']=self.body(body)['display_name'];ref['slot']=slot;ref['variant']=entry['display_name'];ref['race_code']=race_code;ref['model_view']=view;ref['target_clothing']=clothing_report;ref['surface_mode']=str(surface_mode or 'body')
         return ref
     def write_pristine_mdl(self,destination,body,slot,variant,race_code=None):
         pid=self.resolve_payload_id(body,slot,variant,race_code); p=Path(destination);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(self.raw_mdl(pid));return p

@@ -9,7 +9,7 @@ $DevAssets = Join-Path $RepoRoot "DevAssets"
 $BodiesDir = Join-Path $DevAssets "Bodies"
 $RuntimeDir = Join-Path $DevAssets "Runtime"
 $IncomingDir = Join-Path $DevAssets "Incoming"
-$ExpectedRuntimeVersion = "1.2.24"
+$ExpectedRuntimeVersion = "1.2.25"
 $productionSource = Get-Content -LiteralPath (Join-Path $RepoRoot 'runtime\solver\production_b14.py') -Raw
 $revisionMatch = [regex]::Match($productionSource, 'PRODUCTION_REVISION\s*=\s*["''](?<revision>[^"'']+)["'']')
 if (-not $revisionMatch.Success) { throw 'Could not read the production solver revision from source.' }
@@ -92,7 +92,8 @@ function Sync-RavaFitRuntimeCode([string]$Target) {
         'rbody_b14_adapter.py',
         'prepare_b14_rbody_cache.py',
         'body_rig_audit.py',
-        'rbody_v3_core.py'
+        'rbody_v3_core.py',
+        'target_anatomy_view.py'
     )) {
         Copy-Item -LiteralPath (Join-Path $RepoRoot "runtime\rbody\$name") -Destination (Join-Path $rbodyTarget $name) -Force
     }

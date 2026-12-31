@@ -185,6 +185,15 @@ def _convert(spec,export):
         metadata_spec["slots"].append(copy)
     names,cache,source_materials,source_by_slot,target_materials,target_mesh_materials,payloads = export._load_pairs(metadata_spec,names,source,export_only=True)
     cache=dict(cache)
+    target_clothing_warnings=[]
+    for payload in payloads:
+        clothing=payload.get("target_clothing") or {}
+        if clothing.get("status")=="stripped":
+            print(f"[LoBoFit] {payload['slot']}: removed default target clothing before fitting; restored {clothing['restored_skin_faces']} authored skin faces.",file=sys.stderr,flush=True)
+        elif str(clothing.get("status","")).startswith("retained_"):
+            warning=f"{payload['slot']}: target default clothing is retained only because the selected payload lacks certified underlying native skin. Select an anatomy-backed body view to remove it."
+            target_clothing_warnings.append(warning)
+            print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
     target_materials={slot:set(values) for slot,values in target_materials.items()}
     target_mesh_materials={slot:dict(values) for slot,values in target_mesh_materials.items()}
     # The same certified redundant anatomical shells must not be reintroduced
@@ -287,7 +296,7 @@ def _convert(spec,export):
             if residual_report:
                 print(f"[LoBoFit] Source-shape recovery resolved sparse residual contacts in {len(residual_report)} garment mesh(es).",file=sys.stderr,flush=True)
                 review=inspect_final_geometry(original,positions,body)
-        warnings=[]
+        warnings=list(target_clothing_warnings)
         def finish_fit_review(coords_by_name, geometry):
             for name,coords in coords_by_name.items():
                 ids=np.unique(original.data(name)["F"])

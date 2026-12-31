@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RuntimeVersion = "1.2.24"
+$RuntimeVersion = "1.2.25"
 $PythonVersion = "3.13.5"
 $PipZipappVersion = "26.2.1"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -169,7 +169,8 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
         'rbody_b14_adapter.py',
         'prepare_b14_rbody_cache.py',
         'body_rig_audit.py',
-        'rbody_v3_core.py'
+        'rbody_v3_core.py',
+        'target_anatomy_view.py'
     )) {
         $source = Join-Path $RepoRoot "runtime\rbody\$name"
 

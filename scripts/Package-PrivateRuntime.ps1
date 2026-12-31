@@ -21,6 +21,7 @@ $required = @(
     "solver\coverage_analysis.py",
     "solver\customise_mod.py",
     "rbody\rbody_v3_loader.py",
+    "rbody\target_anatomy_view.py",
     "packages\numpy\__init__.py",
     "packages\scipy\__init__.py",
     "packages\torch\__init__.py",

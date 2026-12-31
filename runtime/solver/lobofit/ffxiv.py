@@ -27,7 +27,7 @@ def _body(spec, side, points):
             library = get_cached_rbody(selection['rbody'])
             code = selection.get('payload_race_code', row.get(side + '_race_code', spec.get(side + '_race_code')))
             surface = library.reference(selection['body'], row['slot'], selection['variant'],
-                                        code, surface_mode=row.get(side + '_support_surface', 'body'))
+                                        code, surface_mode=row.get(side + '_support_surface', 'body'), strip_target_clothing=side=='target')
         # The fitting-only material contract also applies to pre-built specs.
         from .production_spec import anatomical_support_materials
         materials = anatomical_support_materials(

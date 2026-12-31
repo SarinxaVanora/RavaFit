@@ -471,7 +471,9 @@ def bake_model_view_mdl(data: bytes, model_view: dict[str,Any]|None) -> tuple[by
     requested_shapes=[str(x) for x in (view.get('shapes') or []) if str(x)]
     aliases={str(k):str(v) for k,v in (view.get('shape_aliases') or {}).items()}
     strict=bool(view.get('strict',False))
-    if not attribute_states and not requested_shapes:return data,{'applied':False,'shapes':[],'disabled_submeshes':0}
+    by_mesh={int(k):{str(a):bool(b) for a,b in v.items()} for k,v in (view.get('mesh_attributes') or {}).items()}
+    exclude={int(k) for k in view.get('exclude_meshes',[])}
+    if not attribute_states and not requested_shapes and not by_mesh and not exclude:return data,{'applied':False,'shapes':[],'disabled_submeshes':0}
     ref=parse_rigged_mdl(data);out=bytearray(data);ioff=int(ref['lod0_index_buffer_offset'])
     found=[]
     for requested in requested_shapes:
@@ -490,9 +492,18 @@ def bake_model_view_mdl(data: bytes, model_view: dict[str,Any]|None) -> tuple[by
     disabled=0;degenerate_triangles=0
     for mr in ref.get('mesh_records',[]):
         source_index_offset=int(mr.get('source_index_offset',0))
+        mesh_index=int(mr['mesh_index']);states=by_mesh.get(mesh_index,attribute_states)
+        if mesh_index in exclude:
+            # Remove the complete clothing mesh even when no submesh attributes exist.
+            for rel in range(0,int(mr['index_count'])-2,3):
+                absolute=ioff+(source_index_offset+rel)*2
+                if absolute<0 or absolute+6>len(out):raise ValueError('RBODY excluded mesh index range points outside MDL')
+                first=struct.unpack_from('<H',out,absolute)[0]
+                struct.pack_into('<HHH',out,absolute,first,first,first);degenerate_triangles+=1
+            continue
         for sm in mr.get('submeshes',[]):
             names=set(str(x) for x in sm.get('attributes',[]))
-            if not any(name in names and not state for name,state in attribute_states.items()):continue
+            if not any(name in names and not state for name,state in states.items()):continue
             disabled+=1;local=max(0,int(sm.get('local_index_offset',0)));count=max(0,int(sm.get('index_count',0)))
             # Preserve the exact index count for native grafting; hidden triangles become degenerate.
             for rel in range(0,count-(count%3),3):
@@ -510,7 +521,9 @@ def apply_model_view(ref: dict[str,Any], model_view: dict[str,Any]|None) -> dict
     enabled_shapes=[str(x) for x in (view.get('shapes') or []) if str(x)]
     aliases={str(k):str(v) for k,v in (view.get('shape_aliases') or {}).items()}
     strict=bool(view.get('strict',False))
-    if not attribute_states and not enabled_shapes:return ref
+    by_mesh={int(k):{str(a):bool(b) for a,b in v.items()} for k,v in (view.get('mesh_attributes') or {}).items()}
+    exclude={int(k) for k in view.get('exclude_meshes',[])}
+    if not attribute_states and not enabled_shapes and not by_mesh and not exclude:return ref
 
     available_shapes=ref.get('shapes') or {}
     resolved_shapes=[]
@@ -534,12 +547,14 @@ def apply_model_view(ref: dict[str,Any], model_view: dict[str,Any]|None) -> dict
                     if 0<=int(base_index)<len(local):local[int(base_index)]=int(replacement)
 
         submeshes=list(mr.get('submeshes') or [])
-        if attribute_states and submeshes:
+        mesh_index=int(mr.get('mesh_index',ordinal));states=by_mesh.get(mesh_index,attribute_states)
+        if mesh_index in exclude:local=np.zeros((0,),dtype=np.int64)
+        elif states and submeshes:
             kept=[]
             for sm in submeshes:
                 names=set(str(x) for x in sm.get('attributes',[]))
                 # A Penumbra attribute explicitly disabled by this catalogue state hides the submesh.
-                if any(name in names and not state for name,state in attribute_states.items()):continue
+                if any(name in names and not state for name,state in states.items()):continue
                 lo=max(0,int(sm.get('local_index_offset',0)));hi=min(len(local),lo+max(0,int(sm.get('index_count',0))))
                 if hi>lo:kept.append(local[lo:hi])
             local=np.concatenate(kept) if kept else np.zeros((0,),dtype=np.int64)

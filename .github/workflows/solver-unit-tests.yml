@@ -37,7 +37,7 @@ jobs:
 
       - name: Run native export, multi-primitive and body catalogue regressions
         working-directory: runtime/solver
-        run: python -m pytest -q test_adaptive_skinning.py test_multi_primitive_glb.py test_rbody_rig_audit.py test_target_guided_bone_retirement.py test_customise_preview.py test_source_body_name_hints.py test_batch_geometry_once.py
+        run: python -m pytest -q test_adaptive_skinning.py test_multi_primitive_glb.py test_rbody_rig_audit.py test_target_guided_bone_retirement.py test_customise_preview.py test_source_body_name_hints.py test_batch_geometry_once.py test_target_anatomy_view.py
 
       - name: Verify strict stdout protocol with noisy providers
         run: python scripts/SolverProtocolSmoke.py --runtime runtime

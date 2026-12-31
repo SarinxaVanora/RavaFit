@@ -155,8 +155,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.24") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.24)."
+          if ($manifest.runtime.version -ne "1.2.25") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.25)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."
@@ -184,6 +184,8 @@ jobs:
           if (-not $health.ok -or -not $health.capabilities.convert -or $health.conversion_backend -ne "lobofit" -or $health.production_revision -ne $manifest.runtime.productionRevision) {
               throw "Installed runtime did not expose the expected LoBoFit backend."
           }
+          & $python -I -u ./scripts/TargetAnatomySmoke.py --runtime $installed --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody")
+          if ($LASTEXITCODE -ne 0) { throw "Installed target anatomy extraction failed." }
           & $python -I -u ./scripts/LoBoFitPartialSupport.py `
             --runtime $installed `
             --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody")

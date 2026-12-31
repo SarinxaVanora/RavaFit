@@ -41,7 +41,7 @@ def reference(row, side):
     return get_cached_rbody(sel["rbody"]).reference(
         sel["body"], row["slot"], sel["variant"],
         sel.get("payload_race_code", row.get(side+"_race_code")),
-        surface_mode=row.get(side+"_support_surface", "body"))
+        surface_mode=row.get(side+"_support_surface", "body"), strip_target_clothing=side=="target")
 
 
 def backing_materials(surface, *, shell_only=False):

@@ -131,6 +131,9 @@ def _health():
         from lobofit.collision import SurfaceBody
         from lobofit.race_proxy import build as race_proxy_build
         from lobofit.batch_geometry_once import once as batch_geometry_once
+        from target_anatomy_view import plan as target_anatomy_plan
+        if not callable(target_anatomy_plan):
+            raise RuntimeError("Target anatomy selection support is unavailable")
         if not callable(batch_geometry_once):
             raise RuntimeError("Multi-model geometry transaction support is unavailable")
         import numpy as np
@@ -544,7 +547,10 @@ def _extract_payload(payload):
     library = get_cached_rbody(source)
     entry = library.entry(payload["body"], payload["slot"], payload["variant"])
     payload_id = library.resolve_payload_id(payload["body"], payload["slot"], payload["variant"], race_code=race)
-    model_view = entry.get("model_view") or {}
+    # This RPC prepares body-support assets (including every native target
+    # export). The opt-out is for callers explicitly requesting a raw view.
+    strip = bool(payload.get("strip_target_clothing", True))
+    model_view, clothing_report = library.target_model_view(payload["body"], payload["slot"], payload["variant"], race) if strip else (entry.get("model_view") or {}, {"status": "raw_view_requested"})
     if model_view:
         from rbody_v3_core import bake_model_view_mdl
         raw = library.raw_mdl(payload_id)
@@ -568,7 +574,7 @@ def _extract_payload(payload):
                 break
     if not target_path:
         target_path = library.payload_meta(payload_id).get("canonical_source", {}).get("target")
-    return {"ok": True, "path": str(out), "payload_id": payload_id, "race_code": str(race) if race is not None else None, "target_path": target_path, "model_view": view_report}
+    return {"ok": True, "path": str(out), "payload_id": payload_id, "race_code": str(race) if race is not None else None, "target_path": target_path, "model_view": view_report, "target_clothing": clothing_report}
 
 
 
