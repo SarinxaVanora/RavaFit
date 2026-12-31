@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RuntimeVersion = "1.2.22"
+$RuntimeVersion = "1.2.23"
 $PythonVersion = "3.13.5"
 $PipZipappVersion = "26.2.1"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -278,6 +278,7 @@ function Invoke-SolverHealth([string]$PythonExe, [string]$ServerPath, [string]$L
         llvmlite = '0.47.0'
         open3d = '0.20.0'
         sklearn = '1.8.0'
+        filelock = '4.7.0'
     }
     foreach ($name in $expectedVersions.Keys) {
         $actual = [string]$health.versions.$name
@@ -334,7 +335,7 @@ try {
         '--target', $Packages,
         '--index-url', 'https://pypi.org/simple',
         '--extra-index-url', 'https://download.pytorch.org/whl/cpu',
-        'numpy==2.3.5', 'scipy==1.17.0', 'trimesh==4.11.1', 'torch==2.10.0+cpu', 'numba==0.65.1', 'llvmlite==0.47.0', 'scikit-learn==1.8.0', 'open3d==0.20.0'
+        'numpy==2.3.5', 'scipy==1.17.0', 'trimesh==4.11.1', 'torch==2.10.0+cpu', 'numba==0.65.1', 'llvmlite==0.47.0', 'scikit-learn==1.8.0', 'open3d==0.20.0', 'filelock==4.7.0'
     )
     $pipOutput = Invoke-NativeCaptured 'private-runtime dependency installation' $PythonExe $pipInstallArgs
     $pipText = Get-NativeText $pipOutput
@@ -342,7 +343,7 @@ try {
         foreach ($line in ($pipText -split '\r?\n')) { Write-Host "[RavaFit Runtime]   $line" }
     }
 
-    foreach ($requiredInit in @('numpy\__init__.py','scipy\__init__.py','trimesh\__init__.py','torch\__init__.py','numba\__init__.py','llvmlite\__init__.py','sklearn\__init__.py','open3d\__init__.py')) {
+    foreach ($requiredInit in @('numpy\__init__.py','scipy\__init__.py','trimesh\__init__.py','torch\__init__.py','numba\__init__.py','llvmlite\__init__.py','sklearn\__init__.py','open3d\__init__.py','filelock\__init__.py')) {
         $requiredPath = Join-Path $Packages $requiredInit
         if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
             throw "Dependency installation is incomplete; required package entry point is missing: $requiredPath"
@@ -389,7 +390,6 @@ try {
         @{ Path = (Join-Path $Packages 'functorch'); Label = 'functorch' },
         @{ Path = (Join-Path $Packages 'jinja2'); Label = 'jinja2' },
         @{ Path = (Join-Path $Packages 'fsspec'); Label = 'fsspec' },
-        @{ Path = (Join-Path $Packages 'filelock'); Label = 'filelock' },
         @{ Path = (Join-Path $Packages 'setuptools'); Label = 'setuptools' },
         @{ Path = (Join-Path $Packages 'scipy\optimize'); Label = 'scipy/optimize' },
         @{ Path = (Join-Path $Packages 'scipy\stats'); Label = 'scipy/stats' },

@@ -4,6 +4,7 @@ import importlib
 import json
 import pathlib
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
@@ -11,7 +12,7 @@ root = pathlib.Path(sys.executable).resolve().parent
 packages = (root / "packages").resolve()
 rows: dict[str, dict[str, str]] = {}
 
-for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d", "sklearn"):
+for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d", "sklearn", "filelock"):
     mod = importlib.import_module(name)
     raw_file = getattr(mod, "__file__", None)
     if not raw_file:
@@ -68,4 +69,20 @@ hit = scene.compute_closest_points(o3d.core.Tensor([[.2, .2, .5]], dtype=o3d.cor
 if not np.allclose(hit["points"].numpy(), [[.2, .2, 0.]], atol=1e-6):
     raise RuntimeError("Open3D closest point probe failed")
 
+# The real multi-model route is lazy and was previously omitted from the
+# package probe. Exercise its exact inter-process lock and cache implementation.
+sys.path.insert(0, str(root / "solver"))
+from lobofit.batch_geometry_once import once
+key = ("neutral-smoke-model", "mesh")
+expected = {key: vertices.shape}
+calls = []
+with tempfile.TemporaryDirectory(prefix="ravafit-package-batch-") as temp:
+    cache = pathlib.Path(temp) / "geometry.npz"
+    def compute():
+        calls.append(1)
+        return {key: vertices.astype(np.float32)}, {"fresh": True}
+    first, _ = once(cache, "test-transaction", expected, compute)
+    second, _ = once(cache, "test-transaction", expected, compute)
+    if calls != [1] or not np.array_equal(first[key], second[key]):
+        raise RuntimeError("Packaged multi-model lock/cache probe failed")
 print(json.dumps(rows, sort_keys=True))

@@ -91,7 +91,7 @@ def _response(req_id, **payload):
 
 def _health():
     versions = {"python": sys.version.split()[0]}
-    for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d", "sklearn"):
+    for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d", "sklearn", "filelock"):
         try:
             mod = __import__(name)
             versions[name] = getattr(mod, "__version__", "unknown")
@@ -122,6 +122,9 @@ def _health():
         from lobofit.production import convert as lobofit_convert, BACKEND
         from lobofit.collision import SurfaceBody
         from lobofit.race_proxy import build as race_proxy_build
+        from lobofit.batch_geometry_once import once as batch_geometry_once
+        if not callable(batch_geometry_once):
+            raise RuntimeError("Multi-model geometry transaction support is unavailable")
         import numpy as np
         import torch
         body = SurfaceBody()

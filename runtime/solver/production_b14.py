@@ -37,7 +37,7 @@ from multi_primitive_glb import ProductionGLB, mesh_domains, aggregate_mesh_data
 GLB = ProductionGLB
 
 # Compatibility module name: native export helpers only; geometry is owned by lobofit.authored_driver.
-PRODUCTION_REVISION = "1.2.22-authored-universal"
+PRODUCTION_REVISION = "1.2.23-authored-universal"
 
 
 def runtime_self_test() -> dict[str, object]:

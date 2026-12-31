@@ -26,7 +26,8 @@ $required = @(
     "packages\numba\__init__.py",
     "packages\llvmlite\__init__.py",
     "packages\open3d\__init__.py",
-    "packages\sklearn\__init__.py"
+    "packages\sklearn\__init__.py",
+    "packages\filelock\__init__.py"
 )
 foreach ($relative in $required) {
     $path = Join-Path $Runtime $relative

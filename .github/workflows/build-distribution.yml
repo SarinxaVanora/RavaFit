@@ -155,8 +155,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.22") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.22)."
+          if ($manifest.runtime.version -ne "1.2.23") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.23)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."
@@ -187,8 +187,9 @@ jobs:
           & $python -I -u ./scripts/LoBoFitRuntimeSmoke.py `
             --runtime $installed `
             --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody") `
-            --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb")
-          if ($LASTEXITCODE -ne 0) { throw "Installed runtime app-facing convert smoke failed." }
+            --rig (Join-Path $PWD "runtime/b14_frozen/inputs/Original_outfit.glb") `
+            --batch
+          if ($LASTEXITCODE -ne 0) { throw "Installed runtime multi-model app-facing convert smoke failed." }
           foreach ($slot in @("Chest", "Legs")) {
               & $python -I -u ./scripts/LoBoFitRuntimeSmoke.py `
                 --runtime $installed `

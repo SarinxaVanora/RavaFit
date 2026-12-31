@@ -20,7 +20,9 @@ def main():
     p.add_argument("--catalogue",type=Path,required=True)
     p.add_argument("--rig",type=Path,required=True)
     p.add_argument("--partial-slot",choices=("Chest","Legs"),help="Use a target catalogue containing only this selected body slot")
+    p.add_argument("--batch", action="store_true", help="Exercise two native model workers sharing a prepared transaction")
     a=p.parse_args()
+    if a.batch and a.partial_slot: p.error("--batch requires the complete reference catalogue")
     model_slot=a.partial_slot or "Chest"
     variant="Medium" if model_slot=="Chest" else "Small Watermelon Crushers A"
     runtime=a.runtime.resolve()
@@ -106,18 +108,58 @@ def main():
                 rows.append(dict(slot=slot,source=dict(sel),target=dict(sel),source_race_code="0201",
                                  target_race_code="0201",temporary_support=slot!="Chest"))
         out=temp/"output.glb";spec=temp/"spec.json"
-        spec.write_text(json.dumps(dict(source_glb=str(source),output_glb=str(out),model_slot=model_slot,
-                                        source_race_code="0201",target_race_code="0201",source_contains_body=False,
-                                        fit_only=True,transplant_target_body=False,slots=rows)))
+        definition=dict(source_glb=str(source),output_glb=str(out),model_slot=model_slot,
+                        source_race_code="0201",target_race_code="0201",source_contains_body=False,
+                        fit_only=True,transplant_target_body=False,slots=rows)
+        if a.batch:
+            # Same source/body selection, two separately prepared garment
+            # domains. The second patch is further out along the same normal
+            # so it represents an independent, non-intersecting layer.
+            # The shared rig-only target artifact is intentional for fit-only
+            # output; catalogue surfaces provide the anatomical clearance.
+            first=temp/"fixture-outfit-1";second=temp/"fixture-outfit-2"
+            first.mkdir();second.mkdir()
+            support=first/"target-body-Chest.glb"
+            support_ed=GLBEditor(source)
+            for node in support_ed.js["nodes"]:
+                node.pop("mesh",None);node.pop("skin",None)
+            support_ed.js["meshes"]=[]
+            support_ed.save(support)
+            source=first/"source.glb";ed.save(source)
+            other=second/"source.glb"
+            ed.js["meshes"][0]["primitives"][0]["attributes"]["POSITION"]=add(
+                (v+normal[selected]*.035).astype(np.float32),"VEC3",5126)
+            ed.js["buffers"][0]["byteLength"]=len(ed.bin)
+            ed.save(other)
+            out=first/"output.glb";spec=first/"conversion.json"
+            otherout=second/"output.glb";otherspec=second/"conversion.json"
+            definition.update(source_glb=str(source),output_glb=str(out),
+                              target_body_glbs={"Chest":str(support)})
+            otherspec.write_text(json.dumps(dict(definition,source_glb=str(other),output_glb=str(otherout))))
+        spec.write_text(json.dumps(definition))
         server=runtime/"solver"/"server.py"
         # When running inside the packaged interpreter, isolated mode is the
         # exact launch used by the client. Linux development uses PYTHONPATH.
         flags=["-I"] if os.name=="nt" else []
-        proc=subprocess.run([sys.executable,*flags,"-u",str(server)],input=json.dumps(dict(id=1,method="convert",payload=dict(spec=str(spec))))+"\n",
-                            text=True,stdout=subprocess.PIPE,stderr=None,check=True,timeout=900)
-        reply=json.loads(proc.stdout.strip().splitlines()[-1])
-        if not reply.get("ok") or reply.get("solver")!="lobofit" or reply.get("geometry_only") or not out.is_file():
-            raise RuntimeError("Packaged convert smoke failed: "+str(reply))
+        def convert(path,output):
+            proc=subprocess.run([sys.executable,*flags,"-u",str(server)],input=json.dumps(dict(id=1,method="convert",payload=dict(spec=str(path))))+"\n",
+                                text=True,stdout=subprocess.PIPE,stderr=None,check=True,timeout=900)
+            reply=json.loads(proc.stdout.strip().splitlines()[-1])
+            if not reply.get("ok") or reply.get("solver")!="lobofit" or reply.get("geometry_only") or not output.is_file():
+                raise RuntimeError("Packaged convert smoke failed: "+str(reply))
+            return reply
+        reply=convert(spec,out)
+        if a.batch:
+            shape=reply["solve"]["authored_shape"]
+            cache=Path(shape["transaction_geometry_cache"])
+            index=Path(shape["transaction_input_index"])
+            assert cache.is_file() and index.is_file(),shape
+            peer=convert(otherspec,otherout)
+            peer_shape=peer["solve"]["authored_shape"]
+            assert peer_shape["transaction_geometry_cache"]==str(cache),peer_shape
+            assert peer_shape["transaction_input_index"]==str(index),peer_shape
+            assert not cache.exists() and not index.exists(),"Batch cache leaked after both exports"
+            print("PACKAGED_LOBOFIT_MULTI_MODEL_CONVERT_OK",out.stat().st_size,otherout.stat().st_size,flush=True)
         if a.partial_slot:
             solve=reply["solve"]
             assert [row["slot"] for row in solve["support_slots"]]==[model_slot]

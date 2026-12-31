@@ -9,7 +9,7 @@ $DevAssets = Join-Path $RepoRoot "DevAssets"
 $BodiesDir = Join-Path $DevAssets "Bodies"
 $RuntimeDir = Join-Path $DevAssets "Runtime"
 $IncomingDir = Join-Path $DevAssets "Incoming"
-$ExpectedRuntimeVersion = "1.2.22"
+$ExpectedRuntimeVersion = "1.2.23"
 $productionSource = Get-Content -LiteralPath (Join-Path $RepoRoot 'runtime\solver\production_b14.py') -Raw
 $revisionMatch = [regex]::Match($productionSource, 'PRODUCTION_REVISION\s*=\s*["''](?<revision>[^"'']+)["'']')
 if (-not $revisionMatch.Success) { throw 'Could not read the production solver revision from source.' }
@@ -241,6 +241,7 @@ if (-not $SkipRuntime) {
                 llvmlite = '0.47.0'
                 open3d = '0.20.0'
                 sklearn = '1.8.0'
+                filelock = '4.7.0'
             }
             foreach ($name in $expectedVersions.Keys) {
                 $actual = [string]$health.versions.$name
