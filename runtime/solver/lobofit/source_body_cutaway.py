@@ -73,7 +73,7 @@ def plan(spec,original,target,graft,positions,foot_pose=None,correspondence=None
         # chart, anatomical weights and geometry. A heel pose is applied only
         # where already certified by the same native skin evidence.
         pose=foot_pose if slot=='Feet' else None
-        def source_pose(v):return pose.transform(v) if pose is not None else v
+        def source_pose(v):return pose.transform(v,side="source") if pose is not None else v
         hits=[];errors=[];agreements=[]
         for d in src:
             q,dist=_sample_uv(d['UV'],ref['UV'],rf,ref['V']);w,_=_sample_uv(d['UV'],ref['UV'],rf,ref['W']);
@@ -100,6 +100,20 @@ def plan(spec,original,target,graft,positions,foot_pose=None,correspondence=None
             valid=(uvd<.00015)&(alignment>.45);source_points=source_pose(mapped)
             if valid.mean()>=.80:
                 omitted=closest_surface(np.c_[u,np.zeros(len(u))],cutaway)[3]>.0006
+            elif pose is not None and pose.target_frames:
+                # The independently certified normalized native pose relates
+                # posed target and source foot coordinates without relying on
+                # unrelated UV charts or distant whole-body RBF controls.
+                tp=np.einsum('bi,fij->fbj',bary,d['V'][f]).reshape(-1,3)
+                estimate=tp.copy()
+                for sign,(a,b,scale) in pose.target_frames.items():
+                    same=tp[:,0]*sign>0
+                    estimate[same]=a+(tp[same]-b)/scale
+                source_points,projection,suv,sw=_project_source_chart(estimate,posed_ref,rf,ref['UV'],ref['W'])
+                alignment=anatomical_overlap(reduce_weights(_weights(sw),ref['joint_names'],src_parents),reduce_weights(_weights(w),d['joint_names'],tgt_parents))
+                valid=(projection<.012)&(alignment>.55)
+                if valid.mean()<.50:continue
+                omitted=(closest_surface(np.c_[suv,np.zeros(len(suv))],cutaway)[3]>.001)&(closest_surface(source_points,actual_skin)[3]>max(.004,2*np.percentile(errors,95)))
             elif tree is not None:
                 # Different UV lineages use the existing solver's certified
                 # bidirectional native anatomy controls, not a race rule.

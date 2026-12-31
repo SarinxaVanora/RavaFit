@@ -328,6 +328,10 @@ def _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expect
     models={root:{n:original.data(n)for n in sorted(expected)}}
     model_specs={root:root_spec or spec}
     native_geo={};nativeS={};nativeT={};native_regions=[]
+    shared_pose=spec.get("_authored_foot_pose")
+    normalized_pose=bool(posed_terminal and shared_pose is not None and getattr(shared_pose,"target_frames",{}))
+    def pose_native_skin(tri):
+        return shared_pose.transform(tri.reshape(-1,3)).astype(np.float32).reshape(tri.shape) if tri is not None else None
     from .rig import landmarks
     def add_region(owner,g,body,refs):
         if not refs or not body:return
@@ -335,7 +339,12 @@ def _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expect
         except (ValueError,KeyError,np.linalg.LinAlgError):return
     s=source_anatomy(original,body_meshes)
     if s is not None:native_geo[root]=s
-    if s is not None and root_native is not None:
+    if normalized_pose:
+        g,body,skin,target,refs=source_model_authority(export,root_spec or spec,native=True,detailed=True)
+        if skin is not None and target is not None:
+            nativeS[root]=skin;nativeT[root]=pose_native_skin(target)
+        if (root_spec or spec).get("model_slot")!="Feet":add_region(root,g,body,refs)
+    elif s is not None and root_native is not None:
         nativeS[root]=s;nativeT[root]=root_native
         if not posed_terminal:
             g,body,_,_,refs=source_model_authority(export,root_spec or spec,native=True,detailed=True)
@@ -345,7 +354,11 @@ def _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expect
         if key==root:continue
         # Batch discovery has already certified work-local shared target
         # artifacts and the selection context. Use only the actual source.
-        if posed_terminal:g,body=source_model_authority(export,row);skin=source_anatomy(g,body);target=None
+        if normalized_pose:
+            g,body,skin,target,refs=source_model_authority(export,row,native=True,detailed=True)
+            target=pose_native_skin(target)
+            if row.get("model_slot")!="Feet":add_region(key,g,body,refs)
+        elif posed_terminal:g,body=source_model_authority(export,row);skin=source_anatomy(g,body);target=None
         else:
             g,body,skin,target,refs=source_model_authority(export,row,native=True,detailed=True)
             add_region(key,g,body,refs)
@@ -368,10 +381,19 @@ def _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expect
         return fit_models_parallel(model_specs,spec,parts,progress=emit)
     def compute():
         fitted,report=solve_models(src_body,tgt_body,models,target_skin,
-            progress=emit,posed_terminal=posed_terminal,local_provider=local_provider,local_batch_provider=local_batch_provider,native_clearance=bool(nativeS) and not posed_terminal,native_regions=native_regions)
-        if nativeS and not posed_terminal:
+            progress=emit,posed_terminal=posed_terminal,local_provider=local_provider,local_batch_provider=local_batch_provider,native_clearance=bool(nativeS) and (not posed_terminal or normalized_pose),native_regions=native_regions)
+        if nativeS and (not posed_terminal or normalized_pose):
             domains={(model,n):d for model,parts in models.items()for n,d in parts.items()}
+            pose_owners={m for m,r in model_specs.items() if normalized_pose and r.get("model_slot")=="Feet" and m in nativeS}
+            if pose_owners:
+                from .posed_region_shape import transport,finish
+                fitted,pose_shape=transport(domains,fitted,shared_pose,pose_owners)
+                report["source_pose_region"]=pose_shape
+                emit(f"Source-certified regional pose transport: {pose_shape['changed_vertices']} vertices.")
             fitted,native_report=repair_native_outfit(src_body,domains,fitted,nativeS,nativeT,progress=emit)
+            if pose_owners:
+                fitted,pose_contact=finish(domains,fitted,nativeS,nativeT,pose_owners,progress=emit)
+                native_report["posed_region_contacts"]=pose_contact
             report["actual_native_rest"]=native_report
         return fitted,report
     if len(models)>1:

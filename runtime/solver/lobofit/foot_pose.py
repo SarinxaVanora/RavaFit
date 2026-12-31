@@ -6,6 +6,7 @@ Nothing is inferred from the shoe shape or from a failed solver result.
 """
 import numpy as np
 from scipy.interpolate import RBFInterpolator
+from scipy.spatial import cKDTree
 
 from surface_distance import closest_surface
 from .production_spec import reference
@@ -35,7 +36,7 @@ def _sample_uv(points, uv, faces, values):
 
 
 class FootPose:
-    def __init__(self, samples, displacement, ankle_y):
+    def __init__(self, samples, displacement, ankle_y, target_frames=None, toe_frames=None):
         self.samples=np.asarray(samples,dtype=float)
         self.displacement=np.asarray(displacement,dtype=float)
         self.ankle_y=float(ankle_y)
@@ -45,6 +46,19 @@ class FootPose:
                 or not np.isfinite(self.ankle_y)
                 or np.linalg.norm(self.displacement,axis=1).max(initial=0)>.20):
             raise ValueError("Invalid authored foot pose field")
+        self.target_frames={}
+        for row in target_frames or []:
+            side=int(row["side"]);a=np.asarray(row["source_anchor"],float);b=np.asarray(row["target_anchor"],float);scale=np.asarray(row["scale"],float)
+            if side not in (-1,1) or side in self.target_frames or any(x.shape!=(3,) or not np.isfinite(x).all() for x in (a,b,scale)) or np.any((scale<.2)|(scale>4.)):
+                raise ValueError("Invalid normalized native foot frame")
+            self.target_frames[side]=(a,b,scale)
+        if self.target_frames and set(self.target_frames)!= {-1,1}:raise ValueError("Incomplete target foot frames")
+        self.toe_frames={}
+        for row in toe_frames or []:
+            side=int(row["side"]);A=np.asarray(row["affine"],float);o=np.asarray(row["origin"],float);lo=float(row["start"]);hi=float(row["end"])
+            if side not in self.target_frames or side in self.toe_frames or A.shape!=(4,3) or o.shape!=(3,) or not np.isfinite(A).all() or not np.isfinite(o).all() or not 0<hi-lo<.15:
+                raise ValueError("Invalid distal native toe continuity field")
+            self.toe_frames[side]=(A,o,lo,hi)
         self.fields={}
         for side in (-1,1):
             mask=self.samples[:,0]*side>0
@@ -53,11 +67,32 @@ class FootPose:
             self.fields[side]=RBFInterpolator(self.samples[mask],self.displacement[mask],
                                                smoothing=SMOOTHING,kernel='thin_plate_spline')
 
-    def transform(self, positions):
+    def transform(self, positions, side="target"):
         v=np.asarray(positions,dtype=float)
+        if side=="target" and self.target_frames:
+            q=v.copy()
+            for sign,(a,b,scale) in self.target_frames.items():
+                # The local pose must be the identity outside the certified
+                # foot region, including neighbouring anatomical support.
+                limit=b[1]+(self.ankle_y-a[1])*scale[1]
+                mask=(v[:,0]*sign>0)&(v[:,1]<limit)
+                if mask.any():
+                    u=a+(v[mask]-b)/scale
+                    q[mask]=b+(self.transform(u,side="source")-a)*scale
+            for sign,(A,o,lo,hi) in self.toe_frames.items():
+                a,b,scale=self.target_frames[sign]
+                limit=b[1]+(self.ankle_y-a[1])*scale[1]
+                mask=(v[:,0]*sign>0)&(v[:,2]>lo)&(v[:,1]<limit)
+                if not mask.any():continue
+                x=v[mask];fade=np.clip((x[:,2]-lo)/(hi-lo),0,1);fade=fade*fade*(3-2*fade)
+                height=np.clip((limit-x[:,1])/(ANKLE_BAND*scale[1]),0,1)
+                fade*=height*height*(3-2*height)
+                affine=np.c_[x-o,np.ones(len(x))]@A
+                q[mask]+=fade[:,None]*(affine-q[mask])
+            return q
         dis=np.zeros_like(v)
         for side,field in self.fields.items():
-            mask=v[:,0]*side>0
+            mask=(v[:,0]*side>0)&(v[:,1]<self.ankle_y)
             if mask.any():
                 dis[mask]=field(v[mask])
         # Source ankle edge is proven unchanged; never move the connector
@@ -66,10 +101,26 @@ class FootPose:
         t=t*t*(3-2*t)
         return v+t[:,None]*dis
 
-    def jacobian(self, positions):
+    def linearize_target_toes(self,vertices):
+        # A small distal region uses a locally affine approximation of the
+        # certified deformation. A common map preserves the target's thin
+        # skin/toe-overlay relationship, which nonlinear interpolation over
+        # two differently tessellated layers can otherwise perturb.
+        v=np.asarray(vertices,float)
+        for sign in (-1,1):
+            p=v[v[:,0]*sign>0];zmin,zmax=p[:,2].min(),p[:,2].max();span=zmax-zmin
+            lo=zmax-span*.24;hi=zmax-span*.12
+            points=p[p[:,2]>=lo]
+            if len(points)<16:continue
+            y=self.transform(points);o=points.mean(0)
+            A=np.linalg.lstsq(np.c_[points-o,np.ones(len(points))],y,rcond=None)[0]
+            if np.linalg.matrix_rank(A[:3])!=3 or np.linalg.det(A[:3])<=0:continue
+            self.toe_frames[sign]=(A,o,lo,hi)
+
+    def jacobian(self, positions, side="target"):
         v=np.asarray(positions,dtype=float)
         eps=1e-4
-        jac=np.stack([(self.transform(v+b)-self.transform(v-b))/(2*eps)
+        jac=np.stack([(self.transform(v+b,side)-self.transform(v-b,side))/(2*eps)
                       for b in np.eye(3)*eps],axis=2)
         det=np.linalg.det(jac)
         singular=np.linalg.svd(jac,compute_uv=False)
@@ -79,14 +130,18 @@ class FootPose:
         return jac
 
     def report(self):
-        return dict(version=1,slot="Feet",samples=self.samples.tolist(),
+        d=dict(version=1,slot="Feet",samples=self.samples.tolist(),
                     displacement=self.displacement.tolist(),ankle_y=self.ankle_y)
+        if self.target_frames:
+            d.update(version=2,target_frames=[dict(side=s,source_anchor=a.tolist(),target_anchor=b.tolist(),scale=c.tolist())for s,(a,b,c) in sorted(self.target_frames.items())])
+        if self.toe_frames:d["toe_frames"]=[dict(side=s,affine=A.tolist(),origin=o.tolist(),start=lo,end=hi) for s,(A,o,lo,hi) in sorted(self.toe_frames.items())]
+        return d
 
     @classmethod
     def from_report(cls,row):
-        if row.get("version")!=1 or row.get("slot")!="Feet":
+        if row.get("version") not in (1,2) or row.get("slot")!="Feet":
             raise ValueError("Unsupported native foot pose report")
-        return cls(row["samples"],row["displacement"],row["ankle_y"])
+        return cls(row["samples"],row["displacement"],row["ankle_y"],row.get("target_frames"),row.get("toe_frames"))
 
 
 def _unit(v):
@@ -114,6 +169,46 @@ def _controls(points,limit):
         remaining[ids[:i+1]]=-1
         current=int(np.argmax(remaining))
     return np.sort(ids)
+
+
+def _native_target_frames(source,target):
+    """Use dimensions and actual independently weighted ankle/foot surfaces.
+
+    Pure translation is not evidence for a new body chart. Both sides need
+    real geometry and a close normalized surface with consistent foot bones.
+    """
+    from .production_spec import excluded_anatomical_material
+    def anatomy(ref,side):
+        names=ref['joint_names']
+        columns=[i for i,n in enumerate(names) if n.startswith(("j_asi_c_","j_asi_d_","j_asi_e_","iv_asi_","ya_asi_"))]
+        if not columns:return None
+        v=ref['V'];mask=(v[:,0]*side>0)&(ref['W'][:,columns].sum(1)>.8)
+        allowed=np.zeros(len(v),bool)
+        for m in ref['mesh_records']:
+            if not excluded_anatomical_material(m['material']):
+                allowed[m['vertex_offset']:m['vertex_offset']+m['vertex_count']]=True
+        p=v[mask&allowed]
+        return p if len(p)>=64 else None
+    frames=[]
+    for side in (-1,1):
+        s,t=anatomy(source,side),anatomy(target,side)
+        if s is None or t is None:return None
+        se,te=np.ptp(s,axis=0),np.ptp(t,axis=0)
+        if np.min(se)<.01 or np.min(te)<.01:return None
+        scale=te/se
+        if np.any((scale<.2)|(scale>4.)) or np.max(np.abs(scale-1))<.10:return None
+        def anchor(p,e):
+            a=np.median(p[p[:,1]>=p[:,1].max()-max(.003,e[1]*.08)],axis=0)
+            a[1]=p[:,1].max()
+            return a
+        a,b=anchor(s,se),anchor(t,te)
+        normalized=a+(t-b)/scale
+        # Both directions must have substantial anatomical proximity after
+        # normalization; a similar bounding box alone cannot certify a foot.
+        ds=cKDTree(s).query(normalized)[0];dt=cKDTree(normalized).query(s)[0]
+        if max(np.percentile(ds,90),np.percentile(dt,90))>max(.018,se.max()*.16):return None
+        frames.append(dict(side=side,source_anchor=a.tolist(),target_anchor=b.tolist(),scale=scale.tolist()))
+    return frames
 
 
 def detect(spec, original, body_meshes):
@@ -169,11 +264,16 @@ def detect(spec, original, body_meshes):
             or np.median(delta[front,1])>-.020 or np.median(delta[front,2])>-.020):
         return None,None
     target_recs=[r for r in target["mesh_records"] if r["material"]==authored["material"]]
-    if not target_recs:
-        return None,None
-    target_ids=np.unique(np.concatenate([target["F"][r["face_offset"]:r["face_offset"]+r["face_count"]].ravel() for r in target_recs]))
-    if np.percentile(closest_surface(target["V"][target_ids],source["V"][faces])[3],95)>.010:
-        return None,None
+    same_chart=False
+    if target_recs:
+        target_ids=np.unique(np.concatenate([target["F"][r["face_offset"]:r["face_offset"]+r["face_count"]].ravel() for r in target_recs]))
+        same_chart=np.percentile(closest_surface(target["V"][target_ids],source["V"][faces])[3],95)<=.010
+    frames=None
+    if not same_chart:
+        # Cross-chart rest shapes require a separately certified target
+        # anatomical frame, not source world-space displacements.
+        frames=_native_target_frames(source,target)
+        if frames is None:return None,None
     # Deduplicate neutral UV seam positions and require equal authored pose
     # there.  A deterministic held-out sample tests smooth interpolation.
     _,inv=np.unique(np.round(neutral,6),axis=0,return_inverse=True)
@@ -197,13 +297,14 @@ def detect(spec, original, body_meshes):
     if np.percentile(held,95)>.001 or max(held)>.003:
         raise ValueError("Authored foot pose is not reliably reconstructable")
     control_ids=np.sort(control_ids)
-    pose=FootPose(samples[control_ids],displacement[control_ids],ankle)
+    pose=FootPose(samples[control_ids],displacement[control_ids],ankle,frames)
+    if frames:pose.linearize_target_toes(target["V"])
     # Positive differential everywhere on both catalogue skins.  The
     # native mesh is checked again before export and at the byte-level graft.
-    pose.jacobian(source["V"]);pose.jacobian(target["V"])
+    pose.jacobian(source["V"],side="source");pose.jacobian(target["V"])
     evidence=dict(source_vertices=len(neutral),uv_weight_match_fraction=float(valid.mean()),
                   max_pose_mm=float(magnitude.max()*1000),heldout_p95_mm=float(np.percentile(held,95)*1000),
-                  heldout_max_mm=float(max(held)*1000))
+                  heldout_max_mm=float(max(held)*1000),target_frame_mode="normalized_native" if frames else "same_chart")
     return pose,evidence
 
 

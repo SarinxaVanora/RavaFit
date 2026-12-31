@@ -23,43 +23,112 @@ def witnesses(source,positions,S,T):
     total=max(float(area.sum()),1e-12);extent=float(np.ptp(T.reshape(-1,3),axis=0).max());faces=np.asarray(sorted(new-old),int)
     result['garment_area_m2']=total;result['anatomy_extent_m']=extent
     if not (result['new_crossing_faces'] or result['new_inward_vertices']):return result
-    ext_area=ret_area=0.;dep=np.empty(0);out=np.empty(0)
-    if len(faces):
-        bary=np.array([(i,j,5-i-j)for i in range(6)for j in range(6-i)],float)/5
-        sv=np.einsum('bi,fij->fbj',bary,v[f[faces]]).reshape(-1,3);tv=np.einsum('bi,fij->fbj',bary,tri[faces]).reshape(-1,3)
+    # Measure the affected surface itself, including fully inward faces
+    # incident on certified inward vertices. Do not assign a whole third of
+    # a large triangle just because one of its corners is slightly inside.
+    inward=np.zeros(len(v),bool);inward[used[new_inward]]=True
+    affected=np.union1d(faces,np.flatnonzero(inward[f].any(axis=1)))
+    # Equal-area interior quadrature (25 subtriangle centroids), so a fine
+    # mesh and a coarse mesh represent the same physical patch. Vertex
+    # witnesses still contribute to maximum penetration, never to area.
+    n=5
+    bary=np.array([(i+1/3,j+1/3,n-i-j-2/3)for i in range(n)for j in range(n-i)]+
+                  [(i+2/3,j+2/3,n-i-j-4/3)for i in range(n-1)for j in range(n-1-i)],float)/n
+    ext_area=ret_area=0.;dep=[];out=[];dw=[];ow=[]
+    for ids in np.array_split(affected,max(1,(len(affected)+1023)//1024)):
+        if not len(ids):continue
+        sv=np.einsum('bi,fij->fbj',bary,v[f[ids]]).reshape(-1,3)
+        tv=np.einsum('bi,fij->fbj',bary,tri[ids]).reshape(-1,3)
         a=closest_surface(sv,S);b=closest_surface(tv,T)
-        ext=(a[2]>=.00005)&(a[3]<.014)&(b[2]<-.00008);ret=(a[2]<-.00005)&(a[3]<.014)&(b[2]>.00008)
-        ext_area=float((area[faces]*ext.reshape(-1,len(bary)).mean(1)).sum());ret_area=float((area[faces]*ret.reshape(-1,len(bary)).mean(1)).sum());dep=-b[2][ext];out=b[2][ret]
-    if new_inward.any():
-        mass=np.bincount(f.ravel(),weights=np.repeat(area/3,3),minlength=len(v));ext_area=max(ext_area,float(mass[used[new_inward]].sum()));dep=np.r_[dep,-dst[2][new_inward]]
-    p95=lambda x:float(np.quantile(x,.95)) if len(x) else 0.
-    result['contact_margin']={'garment_area_m2':total,'anatomy_extent_m':extent,'new_face_area_m2':float(area[faces].sum()),'exterior_contact_area_m2':ext_area,'exterior_contact_fraction':ext_area/total,'exterior_depth_p95_mm':p95(dep)*1000,'exterior_depth_max_mm':float(dep.max(initial=0))*1000,'hidden_return_area_m2':ret_area,'hidden_return_fraction':ret_area/total,'hidden_return_outside_p95_mm':p95(out)*1000,'hidden_return_outside_max_mm':float(out.max(initial=0))*1000}
+        ext=(a[2]>=-.00005)&(a[3]<.014)&(b[2]<-.00008)
+        ret=(a[2]<-.00005)&(a[3]<.014)&(b[2]>.00008)
+        mass=np.repeat(area[ids]/len(bary),len(bary))
+        ext_area+=float(mass[ext].sum());ret_area+=float(mass[ret].sum())
+        dep.append(-b[2][ext]);out.append(b[2][ret]);dw.append(mass[ext]);ow.append(mass[ret])
+    dep=np.concatenate(dep)if dep else np.empty(0);out=np.concatenate(out)if out else np.empty(0)
+    dw=np.concatenate(dw)if dw else np.empty(0);ow=np.concatenate(ow)if ow else np.empty(0)
+    def p95(values,weights):
+        if not len(values)or not weights.sum():return 0.
+        order=np.argsort(values);acc=np.cumsum(weights[order])
+        return float(values[order[min(len(order)-1,np.searchsorted(acc,.95*acc[-1]))]])
+    max_depth=max(float(dep.max(initial=0)),float((-dst[2][new_inward]).max(initial=0)))
+    result['contact_margin']={'garment_area_m2':total,'anatomy_extent_m':extent,'new_face_area_m2':float(area[faces].sum()),'exterior_contact_area_m2':ext_area,'exterior_contact_fraction':ext_area/total,'exterior_depth_p95_mm':p95(dep,dw)*1000,'exterior_depth_max_mm':max_depth*1000,'hidden_return_area_m2':ret_area,'hidden_return_fraction':ret_area/total,'hidden_return_outside_p95_mm':p95(out,ow)*1000,'hidden_return_outside_max_mm':float(out.max(initial=0))*1000}
     return result
 
 
-def clearance_status(evidence):
-    """Minor physical defects are review warnings, severe deformation fails.
+DOMAIN_MARGIN_FRACTION=.03
+OUTFIT_MARGIN_FRACTION=.02
+DOMAIN_SHALLOW_FRACTION=.06
+OUTFIT_SHALLOW_FRACTION=.04
 
-    Relative affected area and actual distance, not triangle counts, are the
-    user-facing margin. A large affected patch, a deep protrusion or missing
-    measurement cannot be silently accepted. Structural integrity checks are
-    independent and remain strict.
-    """
-    if not(evidence.get('new_crossing_faces')or evidence.get('new_inward_vertices')):return 'clear'
-    m=evidence.get('contact_margin')
-    if not m:return 'failed'
-    extent=max(float(m['anatomy_extent_m']),.05)
-    # Approximate real-world tolerances: thin local slivers may be reported
-    # and exported, but a substantial area or deep body protrusion fails.
-    # Scale distance to the actual anatomy, keeping sensible absolute bounds.
-    minor_depth=max(1.5,min(5.,extent*6.0));deep=max(6.,min(12.,extent*18.0))
-    broad=m['exterior_contact_fraction']>.012 and m['exterior_contact_area_m2']>.00008
-    sizeable=m['exterior_contact_area_m2']>.001
-    hard_exterior=(m['exterior_depth_max_mm']>deep or
-                   ((broad or sizeable) and m['exterior_depth_p95_mm']>minor_depth) or
-                   (m['exterior_contact_fraction']>.045 and m['exterior_contact_area_m2']>.0001 and m['exterior_depth_p95_mm']>.5))
-    hard_return=(m['hidden_return_fraction']>.025 and m['hidden_return_area_m2']>.00015 and m['hidden_return_outside_p95_mm']>minor_depth) or (m['hidden_return_outside_max_mm']>max(12.,extent*25.) and m['hidden_return_area_m2']>.0001)
-    return 'failed' if hard_exterior or hard_return else 'minor_warning'
+
+def _limits(extent):
+    """Distances scale with the measured local anatomical support, with
+    absolute bounds so a large body cannot license deep penetration."""
+    return {'minor_exterior_fraction':DOMAIN_MARGIN_FRACTION,
+            'outfit_exterior_fraction':OUTFIT_MARGIN_FRACTION,
+            'shallow_exterior_fraction':DOMAIN_SHALLOW_FRACTION,
+            'outfit_shallow_fraction':OUTFIT_SHALLOW_FRACTION,
+            'shallow_depth_mm':max(.5,min(1.5,extent*1.5)),
+            'minor_depth_mm':max(1.5,min(6.,extent*6.)),
+            'maximum_depth_mm':max(6.,min(12.,extent*18.)),
+            'meaningful_area_m2':max(.000008,min(.0001,extent**2*.00008)),
+            'domain_large_area_m2':max(.00025,min(.002,extent**2*.002)),
+            'outfit_large_area_m2':max(.0004,min(.004,extent**2*.003125))}
+
+
+def _valid_measurement(evidence,contacts):
+    """No contact budget may turn absent or invalid measurements into a pass."""
+    try:
+        area=float(evidence['garment_area_m2']);extent=float(evidence.get('anatomy_extent_m',evidence.get('contact_margin',{}).get('anatomy_extent_m',0.)))
+        if not np.isfinite([area,extent]).all()or area<=0 or extent<=0:return None
+        if not contacts:return area,extent,None
+        m=evidence['contact_margin']
+        keys=('garment_area_m2','anatomy_extent_m','exterior_contact_area_m2','exterior_contact_fraction','exterior_depth_p95_mm','exterior_depth_max_mm',
+              'hidden_return_area_m2','hidden_return_fraction','hidden_return_outside_p95_mm','hidden_return_outside_max_mm')
+        data={k:float(m[k])for k in keys}
+        if not np.isfinite(list(data.values())).all()or min(data.values())<0:return None
+        if not np.isclose(area,data['garment_area_m2'],rtol=1e-6,atol=1e-12)or not np.isclose(extent,data['anatomy_extent_m'],rtol=1e-6,atol=1e-12):return None
+        for prefix in ('exterior_contact','hidden_return'):
+            fraction=data[prefix+'_area_m2']/area
+            if fraction>1+1e-8 or not np.isclose(fraction,data[prefix+'_fraction'],rtol=1e-6,atol=1e-9):return None
+        for prefix in ('exterior_depth','hidden_return_outside'):
+            if data[prefix+'_p95_mm']>data[prefix+'_max_mm']+1e-6:return None
+        return area,extent,data
+    except (KeyError,TypeError,ValueError,AttributeError,OverflowError):
+        return None
+
+
+def clearance_decision(evidence):
+    """A bounded physical margin, not a blanket exemption for crossings."""
+    try:
+        counts=[float(evidence[k])for k in ('new_crossing_faces','new_inward_vertices')]
+        if not np.isfinite(counts).all()or any(n<0 or not n.is_integer()for n in counts):raise ValueError
+    except (KeyError,TypeError,ValueError,OverflowError):return {'status':'failed','reason':'missing or invalid contact witnesses'}
+    contacts=any(counts)
+    measured=_valid_measurement(evidence,contacts)
+    if measured is None:return {'status':'failed','reason':'missing or invalid physical clearance measurement'}
+    area,extent,m=measured;limits=_limits(extent)
+    if not contacts:return {'status':'clear','reason':'no new source-relative contact','limits':limits}
+    ext=m['exterior_contact_area_m2'];fraction=ext/area;depth=m['exterior_depth_p95_mm'];shallow=limits['shallow_depth_mm']
+    ret=m['hidden_return_area_m2'];rdepth=m['hidden_return_outside_p95_mm']
+    if m['exterior_depth_max_mm']>limits['maximum_depth_mm']:
+        reason='deep exterior penetration'
+    elif ext>limits['meaningful_area_m2'] and (
+        (fraction>DOMAIN_MARGIN_FRACTION and depth>shallow)or
+        (fraction>DOMAIN_SHALLOW_FRACTION and depth>shallow/3)or
+        (ext>limits['domain_large_area_m2']and depth>limits['minor_depth_mm'])):
+        reason='substantial exterior surface contact'
+    elif ((ret/area>.025 and ret>.00015 and rdepth>limits['minor_depth_mm'])or
+          (m['hidden_return_outside_max_mm']>max(12.,extent*25.)and ret>.0001)):
+        reason='substantial source-hidden geometry returned outside'
+    else:
+        return {'status':'minor_warning','reason':'contacts within bounded physical margin','limits':limits}
+    return {'status':'failed','reason':reason,'limits':limits}
+
+
+def clearance_status(evidence):
+    return clearance_decision(evidence)['status']
 
 
 def retained_peer_skin(export, peers, source_contains_body, fit_only, posed_terminal=False):
@@ -79,19 +148,39 @@ def retained_peer_skin(export, peers, source_contains_body, fit_only, posed_term
 
 
 def aggregate_clearance(evidences):
-    """Reject cumulatively excessive imperfections across a complete output.
-    Individual tolerable contacts are not a license for dozens of affected
-    regions to add up to a major fit defect. Counts stay diagnostic rather
-    than penalizing a highly tessellated asset.
-    """
-    rows=[e for e in evidences if e is not None]
+    """Sum physical affected area across domains, not witness counts.
+    Domain depth failures stay fatal, and a large accumulated patch cannot
+    pass merely because it was split into many individually small meshes."""
+    evidences=list(evidences);rows=[e for e in evidences if e is not None]
     if not rows:return {'status':'not_measured'}
-    area=max(sum(float(e.get('garment_area_m2',e.get('contact_margin',{}).get('garment_area_m2',0)))for e in rows),1e-12)
-    ext=sum(e.get('contact_margin',{}).get('exterior_contact_area_m2',0)for e in rows)
-    ret=sum(e.get('contact_margin',{}).get('hidden_return_area_m2',0)for e in rows)
-    depth=max(e.get('contact_margin',{}).get('exterior_depth_p95_mm',0)for e in rows)
-    rdepth=max(e.get('contact_margin',{}).get('hidden_return_outside_p95_mm',0)for e in rows)
-    statuses=[clearance_status(e)for e in rows]
-    severe=('failed' in statuses or ((ext>.002 or (ext/area>.007 and ext>.00015))and depth>.75) or (ret/area>.015 and ret>.00025 and rdepth>3.))
-    return {'status':'failed' if severe else ('minor_warning' if 'minor_warning' in statuses else 'clear'),
-        'affected_domains':sum(s!='clear'for s in statuses),'garment_area_m2':area,'exterior_contact_area_m2':ext,'exterior_contact_fraction':ext/area,'hidden_return_area_m2':ret,'hidden_return_fraction':ret/area,'source_relative_crossing_faces':sum(e.get('new_crossing_faces',0)for e in rows),'source_relative_inward_vertices':sum(e.get('new_inward_vertices',0)for e in rows)}
+    decisions=[clearance_decision(e)for e in rows]
+    for decision in decisions:
+        if decision['status']=='failed' and decision['reason'].startswith('missing or invalid'):
+            return dict(decision)
+    measurements=[_valid_measurement(e,any(e.get(k)for k in ('new_crossing_faces','new_inward_vertices')))for e in rows]
+    if any(m is None for m in measurements):
+        return {'status':'failed','reason':'missing or invalid physical clearance measurement'}
+    area=sum(m[0]for m in measurements);extent=max(m[1]for m in measurements);limits=_limits(extent)
+    ext=ret=meaningful=shallow=0.;rdepth=0.
+    for _,local_extent,m in measurements:
+        if m is None:continue
+        a=m['exterior_contact_area_m2'];depth=m['exterior_depth_p95_mm'];threshold=_limits(local_extent)['shallow_depth_mm']
+        ext+=a;ret+=m['hidden_return_area_m2'];rdepth=max(rdepth,m['hidden_return_outside_p95_mm'])
+        if depth>threshold:meaningful+=a
+        if depth>threshold/3:shallow+=a
+    statuses=[d['status']for d in decisions]
+    if 'failed'in statuses:reason=next(d['reason']for d in decisions if d['status']=='failed')
+    elif meaningful>limits['meaningful_area_m2']and (meaningful/area>OUTFIT_MARGIN_FRACTION or meaningful>limits['outfit_large_area_m2']):
+        reason='cumulative exterior surface contact'
+    elif shallow>limits['meaningful_area_m2']and (shallow/area>OUTFIT_SHALLOW_FRACTION or shallow>2*limits['outfit_large_area_m2']):
+        reason='cumulative shallow exterior surface contact'
+    elif ret/area>.015 and ret>.00025 and rdepth>max(1.5,min(5.,extent*4.)):
+        reason='cumulative source-hidden geometry returned outside'
+    else:reason=None
+    return {'status':'failed'if reason else ('minor_warning'if 'minor_warning'in statuses else 'clear'),
+        'reason':reason or ('contacts within bounded physical margin'if 'minor_warning'in statuses else 'no new source-relative contact'),
+        'limits':limits,'affected_domains':sum(s!='clear'for s in statuses),'unmeasured_domains':len(evidences)-len(rows),
+        'garment_area_m2':area,'anatomy_extent_m':extent,'exterior_contact_area_m2':ext,'exterior_contact_fraction':ext/area,
+        'meaningful_exterior_contact_fraction':meaningful/area,'shallow_exterior_contact_fraction':shallow/area,
+        'hidden_return_area_m2':ret,'hidden_return_fraction':ret/area,
+        'source_relative_crossing_faces':sum(e.get('new_crossing_faces',0)for e in rows),'source_relative_inward_vertices':sum(e.get('new_inward_vertices',0)for e in rows)}

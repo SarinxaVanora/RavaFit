@@ -45,3 +45,59 @@ def test_many_small_contacts_cannot_bypass_outfit_margin():
     assert clearance_status(e)=='minor_warning'
     assert aggregate_clearance([e])['status']=='minor_warning'
     assert aggregate_clearance([e]*20)['status']=='failed'
+
+
+def _physical_contact(fraction,depth,maximum,*,area=.04,extent=.8,count=1):
+    return {'new_crossing_faces':count,'new_inward_vertices':count,'garment_area_m2':area,'anatomy_extent_m':extent,
+        'contact_margin':{'garment_area_m2':area,'anatomy_extent_m':extent,
+        'exterior_contact_area_m2':area*fraction,'exterior_contact_fraction':fraction,
+        'exterior_depth_p95_mm':depth,'exterior_depth_max_mm':maximum,
+        'hidden_return_fraction':0.,'hidden_return_area_m2':0.,
+        'hidden_return_outside_p95_mm':0.,'hidden_return_outside_max_mm':0.}}
+
+
+def test_bounded_margin_accepts_actual_small_patch_not_triangle_count():
+    from lobofit.native_clearance_gate import clearance_status,aggregate_clearance
+    minor=_physical_contact(.0079,2.35,5.41)
+    for count in (1,52,10000):
+        minor.update(new_crossing_faces=count,new_inward_vertices=count)
+        assert clearance_status(minor)=='minor_warning'
+        assert aggregate_clearance([minor])['status']=='minor_warning'
+
+
+def test_large_or_deep_clip_remains_fatal_and_depth_scales_to_anatomy():
+    from lobofit.native_clearance_gate import clearance_status,aggregate_clearance
+    assert clearance_status(_physical_contact(.1225,4,13.1))=='failed'
+    assert clearance_status(_physical_contact(.04,2,3))=='failed'
+    assert clearance_status(_physical_contact(.001,1,13.1))=='failed'
+    assert clearance_status(_physical_contact(.001,1,7,extent=.25))=='failed'
+    assert clearance_status(_physical_contact(.001,1,7,extent=1.7))=='minor_warning'
+    assert aggregate_clearance([_physical_contact(.025,2.5,3)])['status']=='failed'
+
+
+def test_unmeasured_nonfinite_or_inconsistent_contacts_never_pass():
+    from lobofit.native_clearance_gate import clearance_status,aggregate_clearance
+    for value in (float('nan'),float('inf'),-1.):
+        evidence=_physical_contact(.001,1,2)
+        evidence['contact_margin']['exterior_contact_area_m2']=value
+        assert clearance_status(evidence)=='failed'
+        assert aggregate_clearance([evidence])['status']=='failed'
+    evidence=_physical_contact(.001,1,2);del evidence['contact_margin']
+    assert clearance_status(evidence)=='failed'
+    assert aggregate_clearance([evidence])['status']=='failed'
+    evidence=_physical_contact(.01,1,2)
+    evidence['contact_margin']['exterior_contact_fraction']=0.
+    assert clearance_status(evidence)=='failed'
+
+
+def test_contact_surface_area_is_not_whole_adjacent_face_mass():
+    from lobofit.native_clearance_gate import witnesses
+    # One slight inward corner on a coarse, wide triangle creates only a
+    # small intersection near that corner, not one-third of the face.
+    source=np.array([[0.,0.,.004],[.10,0.,.004],[0.,.10,.004]])
+    target=source.copy();target[0,2]=-.001
+    evidence=witnesses({'V':source,'F':np.array([[0,1,2]])},target,body(),body())
+    assert evidence['new_crossing_faces']==1
+    m=evidence['contact_margin']
+    assert m['exterior_contact_fraction']<.10
+    assert m['exterior_depth_max_mm']==pytest.approx(1.,abs=.01)

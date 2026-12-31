@@ -54,7 +54,7 @@ def _body(spec, side, points):
         if foot_pose is not None and row['slot']=='Feet':
             # Quantize to the actual game coordinate precision before the
             # shared source/target surface queries, just like unposed support.
-            surface=dict(surface,V=foot_pose.transform(surface['V'].astype(np.float32)).astype(np.float32))
+            surface=dict(surface,V=foot_pose.transform(surface['V'].astype(np.float32),side=side).astype(np.float32))
         surfaces.append(surface)
     if not surfaces:
         raise ValueError("No catalogue body selected")

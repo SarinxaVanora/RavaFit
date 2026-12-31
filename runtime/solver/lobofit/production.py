@@ -124,21 +124,26 @@ class FitClearanceError(ValueError):
     pass
 
 
+def _clearance_margin_summary(evidence):
+    m=evidence.get("contact_margin",{})
+    if not m:return "physical contact measurement unavailable"
+    return (f"{m['exterior_contact_fraction']*100:.2f}% exterior affected area, "
+            f"{m['exterior_depth_p95_mm']:.2f} mm p95 / {m['exterior_depth_max_mm']:.2f} mm maximum sampled penetration")
+
+
 def audit_fit_clearance(name,row):
+    from .native_clearance_gate import clearance_decision
     evidence=row.get("native_qualification") or row.get("source_qualification")
     faces=evidence["new_crossing_faces"] if evidence else row["body_crossing_faces"]
     inside=evidence["new_inward_vertices"] if evidence else row["inward_vertices"]
-    if faces or inside:
-        from .native_clearance_gate import clearance_status
-        status=clearance_status(evidence) if evidence is not None else "failed"
-        row["clearance_status"]=status
-        if status=="failed":
-            raise FitClearanceError(f"LoBoFit body clearance failed on {name}: {faces} new crossing faces and {inside} new inward vertices")
-        margin=evidence["contact_margin"]
+    decision=clearance_decision(evidence) if evidence is not None else {
+        "status":"failed" if faces or inside else "clear","reason":"physical contact measurement unavailable"}
+    status=decision["status"];row["clearance_status"]=status;row["clearance_decision"]=decision
+    if status=="failed":
+        raise FitClearanceError(f"LoBoFit body clearance failed on {name}: {faces} new crossing faces and {inside} new inward vertices; {decision['reason']}")
+    if status=="minor_warning":
         return (f"Minor source-relative clearance contacts on {name}: {faces} crossing faces, {inside} inward vertices; "
-                f"{margin['exterior_contact_fraction']*100:.2f}% exterior affected area, "
-                f"{margin['exterior_depth_max_mm']:.2f} mm maximum sampled penetration. Inspect in game.")
-    row["clearance_status"]="clear"
+                f"{_clearance_margin_summary(evidence)}. Inspect in game.")
     if not row["source_self_crossing_faces"] and row["output_self_crossing_faces"]:
         return (f"Authored fit has {row['output_self_crossing_faces']} self-crossing garment faces in {name}. "
                 "Skin clearance passed separately; inspect this garment region.")
@@ -340,7 +345,8 @@ def _convert(spec,export):
                     warnings.append(warning)
                     print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
             review["aggregate_clearance"]=aggregate_clearance([r.get("native_qualification") or r.get("source_qualification") for r in review["meshes"].values()])
-            if review["aggregate_clearance"]["status"]=="failed":raise FitClearanceError("LoBoFit cumulative garment clearance exceeds the quality margin")
+            if review["aggregate_clearance"]["status"]=="failed":
+                raise FitClearanceError("LoBoFit cumulative garment clearance exceeds the quality margin: "+review["aggregate_clearance"].get("reason",""))
         except FitClearanceError as error:
             if transplant and retained_anatomy is not None:
                 # The complete selected body is fitting support, not the
@@ -551,17 +557,19 @@ def _convert(spec,export):
             review["serialized_body"]=export_review
             review["optional_piercing_contacts"]=[r for r in optional_contacts if r["kind"]=="piercing"]
             review["optional_body_hair_contacts"]=[r for r in optional_contacts if r["kind"]=="body_hair"]
-            from .native_clearance_gate import clearance_status
+            from .native_clearance_gate import clearance_decision
             failed={}
             for name,row in export_review["meshes"].items():
                 evidence=row.get("native_qualification")
                 if evidence is None:
+                    row["clearance_status"]="failed" if row["body_crossing_faces"] else "not_measured"
                     if row["body_crossing_faces"]:failed[name]=row
                     continue
-                status=clearance_status(evidence);row["clearance_status"]=status
+                decision=clearance_decision(evidence)
+                status=decision["status"];row["clearance_status"]=status;row["clearance_decision"]=decision
                 if status=="failed":failed[name]=row
                 elif status=="minor_warning":
-                    msg=f"Minor serialized native clearance contacts in {name}: {evidence['new_crossing_faces']} faces, {evidence['new_inward_vertices']} inward vertices."
+                    msg=f"Minor serialized native clearance contacts in {name}: {_clearance_margin_summary(evidence)}. Inspect in game."
                     if msg not in warnings:warnings.append(msg)
                     print(f"[LoBoFit] WARNING: {msg}",file=sys.stderr,flush=True)
             export_review["aggregate_clearance"]=aggregate_clearance([r.get("native_qualification") for r in export_review["meshes"].values()])
@@ -589,9 +597,9 @@ def _convert(spec,export):
                 final.replace(preview)
                 (d/"failed-native.json").replace(report)
                 if not failed:
-                    raise FitClearanceError(f"LoBoFit cumulative serialized native clearance exceeds the quality margin; diagnostic {report}")
+                    raise FitClearanceError(f"LoBoFit cumulative serialized native clearance exceeds the quality margin: {export_review['aggregate_clearance'].get('reason','')}; diagnostic {report}")
                 first, row = next(iter(failed.items()))
-                raise FitClearanceError(f"LoBoFit final native export has {row.get('native_qualification',{}).get('new_crossing_faces',row['body_crossing_faces'])} new body-crossing faces in {first}; diagnostic {report}")
+                raise FitClearanceError(f"LoBoFit final native export has {row.get('native_qualification',{}).get('new_crossing_faces',row['body_crossing_faces'])} new body-crossing faces in {first}; {row.get('clearance_decision',{}).get('reason','physical contact measurement unavailable')}; diagnostic {report}")
             if optional_contacts:
                 count=sum(len(set(face for r in optional_contacts if r["garment"]==name for face in r["garment_faces"])) for name in positions)
                 warning=f"Optional target-body adornments contact {count} garment faces. Skin clearance passed separately; check exposed jewellery or body-hair options if visible."

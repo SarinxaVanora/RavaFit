@@ -788,8 +788,10 @@ def prepare_posed_native_foot(native_path, posed_glb, pose, mesh_ids):
         if not names:
             raise ValueError("Posed native foot is missing from the target GLB")
         actual_points=np.vstack([glb.data(n)["V"] for n in names])
-        if len(actual_points)!=len(positions):
-            raise ValueError("Posed native foot vertex storage does not match target GLB")
+        # Penumbra can merge coincident native vertices or omit a storage
+        # duplicate. Validate the actual positions and every nondegenerate
+        # face below, not the exporter's storage count. Native streams remain
+        # untouched except for the independently certified pose.
         dist,index=cKDTree(positions).query(actual_points)
         if dist.max(initial=0)>1e-7 or cKDTree(actual_points).query(positions)[0].max(initial=0)>1e-7:
             raise ValueError("Posed GLB and native MDL positions disagree")

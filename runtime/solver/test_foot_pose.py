@@ -80,3 +80,31 @@ def test_oversized_or_nonfinite_pose_fails_closed():
     neutral,posed=heeled_surface()
     with pytest.raises(ValueError,match="Invalid authored foot pose"):
         foot_pose.FootPose(neutral["V"],np.ones_like(neutral["V"]),.15)
+
+
+def test_native_cross_chart_pose_keeps_target_ankle_and_source_pose(monkeypatch):
+    neutral,posed=heeled_surface()
+    target=dict(neutral,V=np.asarray(neutral['V'])*np.array([.7,.55,.65]),material="/other-skin.mtrl")
+    target["mesh_records"]=[dict(neutral["mesh_records"][0],material="/other-skin.mtrl")]
+    monkeypatch.setattr(foot_pose,"reference",lambda row,side:neutral if side=="source" else target)
+    pose,report=foot_pose.detect(spec(),Model(posed),{"mesh 0"})
+    assert report["target_frame_mode"]=="normalized_native"
+    assert np.percentile(np.linalg.norm(pose.transform(neutral["V"],side="source")-posed["V"],axis=1),95)<.001
+    assert np.linalg.norm(pose.transform(target["V"])-target["V"],axis=1).max()>.02
+    assert np.array_equal(pose.transform(target["V"])[target["V"][:,1]>=max(x[1][1]for x in pose.target_frames.values())],
+                          target["V"][target["V"][:,1]>=max(x[1][1]for x in pose.target_frames.values())])
+    restore=foot_pose.FootPose.from_report(pose.report())
+    np.testing.assert_allclose(restore.transform(target["V"]),pose.transform(target["V"]),atol=1e-12)
+
+
+def test_normalized_toe_map_is_identity_above_certified_ankle(monkeypatch):
+    neutral,posed=heeled_surface()
+    target=dict(neutral,V=np.asarray(neutral['V'])*np.array([.7,.55,.65]),material="/other-skin.mtrl")
+    target["mesh_records"]=[dict(neutral["mesh_records"][0],material="/other-skin.mtrl")]
+    monkeypatch.setattr(foot_pose,"reference",lambda row,side:neutral if side=="source" else target)
+    pose,_=foot_pose.detect(spec(),Model(posed),{"mesh 0"})
+    assert pose.toe_frames
+    # Above-ankle vertices may share toe-forward Z coordinates.
+    upper=np.array([[.08,.3,.16],[-.08,.3,.16],[.08,.5,.2],[-.08,.5,.2]])
+    assert np.array_equal(pose.transform(upper),upper)
+    np.testing.assert_allclose(pose.jacobian(upper),np.broadcast_to(np.eye(3),(4,3,3)),atol=1e-9)
