@@ -1,2 +1,2 @@
-0063a4a610204f413f15c1dda0fc21f1d17e834c8e9b25f3829a1ec61c45643c  distribution/assets/RavaFit.Runtime.win-x64.1.2.27.zip
+b446f037e654f67ede68a0192d276ac76b01ef7e82c7cbd60b5c9386200ba0a5  distribution/assets/RavaFit.Runtime.win-x64.1.2.28.zip
 5d8e2b301742e85038cd3ec74dabbe094c7005d37a07f05d48491826a4b8b0a0  distribution/assets/Bodies.rbody
