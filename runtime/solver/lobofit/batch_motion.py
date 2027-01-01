@@ -92,7 +92,7 @@ def guard(domains, proposed, poses, skinS=None, skinT=None, *, progress=None):
                     if extra:
                         if wkey not in layer_witness_cache:
                             sv=posed_native(x['V'],x['WS'],a)[x['F']];tv=posed_native(y['V'],y['WS'],a)[y['F']]
-                            layer_witness_cache[wkey]=set(map(tuple,crossings(sv,tv).tolist()))
+                            layer_witness_cache[wkey]=set(map(tuple,crossings(sv,tv,stable_order=False).tolist()))
                         extra=extra-layer_witness_cache[wkey]
                     layer_result_cache[wkey]=(version,extra)
                 if not extra:continue

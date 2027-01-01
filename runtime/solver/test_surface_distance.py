@@ -112,3 +112,28 @@ def test_parallel_surface_queries_are_exact():
     for x,y in zip(u,v):np.testing.assert_array_equal(x,y)
     normal=np.cross(a[:,1]-a[:,0],a[:,2]-a[:,0]);normal/=np.linalg.norm(normal,axis=1)[:,None];args=(a,normal,*ind,b.min(1)-1e-9,b.max(1)+1e-9)
     np.testing.assert_array_equal(_crossed_faces(*args),_crossed_faces_parallel(*args))
+
+
+def test_bounded_surface_keeps_every_near_witness_bit_identical():
+    from surface_distance import closest_surface
+    rng=np.random.default_rng(190)
+    tri=rng.normal(size=(80,3,3))
+    points=np.vstack([rng.normal(size=(1600,3)),rng.normal(size=(300,3))+12])
+    full=closest_surface(points,tri)
+    for radius in (.004,.008,.05,.25):
+        bounded=closest_surface(points,tri,max_distance=radius)
+        near=full[3]<radius
+        assert np.array_equal(bounded[3]<radius,near)
+        for a,b in zip(full,bounded): assert np.array_equal(a[near],b[near])
+
+
+def test_refit_unordered_crossings_preserve_all_face_pair_identities():
+    from surface_distance import crossings
+    rng=np.random.default_rng(737)
+    a=rng.normal(size=(90,3,3));b=rng.normal(size=(80,3,3))
+    for step in range(6):
+        x=a+step*.013*rng.normal(size=a.shape)
+        y=b+step*.011*rng.normal(size=b.shape)
+        ordered=crossings(x,y)
+        unordered=crossings(x,y,stable_order=False)
+        assert set(map(tuple,ordered))==set(map(tuple,unordered))

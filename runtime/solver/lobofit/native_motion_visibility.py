@@ -249,9 +249,16 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
     # and valid pose basis. Share only exact immutable authority; candidate
     # baseline visibility is always recomputed for every new weight field.
     context=shared_context if shared_context is not None else {}
-    identity=(tuple((k,id(domains[k]['V']),id(domains[k]['Q']),id(domains[k]['F']),id(domains[k]['WS']))for k in keys),
-              tuple(id(p)for p in poses),tuple((m,id(source_skin[m]),id(target_skin[m]))for m in source_skin if m in target_skin),size)
-    if context.get('identity')!=identity:context.clear();context['identity']=identity
+    source_identity=(tuple((k,id(domains[k]['V']),id(domains[k]['F']),id(domains[k]['WS']),tuple(domains[k]['joint_names'])) for k in keys),
+                     tuple(id(p)for p in poses),tuple(id(part)for part in retained_source.values()),size)
+    identity=(source_identity,tuple((k,id(domains[k]['Q']))for k in keys),
+              tuple((m,id(source_skin[m]),id(target_skin[m]))for m in source_skin if m in target_skin),
+              tuple(id(part)for part in retained_target.values()))
+    if context.get('source_identity')!=source_identity:
+        context.clear();context['source_identity']=source_identity
+    if context.get('identity')!=identity:
+        for cache_name in ('target_frames','authority_cache'):context.pop(cache_name,None)
+        context['identity']=identity
     if 'source_seams' in context:
         source_seams=context['source_seams']
     else:
@@ -275,7 +282,16 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
     # bytes and the whole-scene authority match, with the same witness mode.
     # Keep only one compact result per selected pose (no triangle arrays).
     target_frames=context.setdefault('target_frames',{})
-    workers=min(2,get_num_threads(),len(selected)) if pose_workers is None else min(max(1,pose_workers),len(selected),get_num_threads())
+    # Native probes are independent, and the transaction's other fit workers
+    # wait on the shared geometry/finalization lock. Use at most four CPU
+    # workers, one Numba thread each, while retaining ordered results.
+    import os
+    automatic=4 if get_num_threads()>1 and (os.cpu_count() or 1)>=8 else 1
+    if pose_workers is None:
+        try: automatic=max(1,min(automatic,int(os.environ.get('RAVAFIT_POSE_WORKERS',automatic))))
+        except ValueError: pass
+        workers=min(automatic,len(selected))
+    else:workers=min(max(1,pose_workers),len(selected),get_num_threads())
     # A source-region rollback changes only some native domains. Exact
     # witness identities for unaffected pose/domain pairs remain immutable.
     body_before_cache={};layer_before_cache={};body_after_cache={};layer_after_cache={};after_visibility_cache={};versions={k:0 for k in fields}
@@ -420,7 +436,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             for (k,j),source_hits in auth.items():
                 key=(index,k,j)
                 if mode=='before':
-                    hits=(set(map(tuple,crossings(geometry[k],geometry[j]).tolist()))-source_hits) if possible_crossing(box,k,j) else set()
+                    hits=(set(map(tuple,crossings(geometry[k],geometry[j],stable_order=False).tolist()))-source_hits) if possible_crossing(box,k,j) else set()
                     layer_before_cache[key]=hits
                 elif k not in changed and j not in changed and key in layer_before_cache:
                     hits=layer_before_cache[key]
@@ -429,7 +445,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                     cached=layer_after_cache.get(key)
                     if cached is not None and cached[0]==version:hits=cached[1]
                     else:
-                        hits=(set(map(tuple,crossings(geometry[k],geometry[j]).tolist()))-source_hits) if possible_crossing(box,k,j) else set()
+                        hits=(set(map(tuple,crossings(geometry[k],geometry[j],stable_order=False).tolist()))-source_hits) if possible_crossing(box,k,j) else set()
                         layer_after_cache[key]=(version,hits)
                 raw_layers[k,j]=hits
                 if not hits:continue

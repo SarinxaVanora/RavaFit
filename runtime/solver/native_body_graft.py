@@ -148,6 +148,7 @@ def _parse(path: str | Path) -> dict[str, Any]:
         raise ValueError(f'Bone path count mismatch in {path}: {len(joint_names)} != {model_data["BoneCount"]}')
     return {
         'path': str(path), 'data': data, 'mdl_version': mdl_version, 'model_data': model_data,
+        'path_block': path_block,
         'model_data_offset': model_data_offset, 'lods': lods, 'infos': infos, 'declarations': declarations,
         'attributes': attribute_names, 'mesh_parts': mesh_parts,
         'mesh_parts_start': mesh_parts_start, 'mesh_parts_end': mesh_parts_end,
@@ -350,6 +351,33 @@ def _mesh_material_key(model: dict[str, Any], mesh_index: int) -> str:
     return value.rsplit('/', 1)[-1].casefold()
 
 
+def _same_rendered_surface(output, om, native, nm) -> bool:
+    """Prove importer vertex welding/splitting, not just a similar vertex count."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    from collections import Counter
+    a = _position_array(output, om)
+    b = _position_array(native, nm)
+    if not len(a) or not len(b) or not np.isfinite(a).all() or not np.isfinite(b).all():
+        return False
+    canonical, native_ids = np.unique(b, axis=0, return_inverse=True)
+    distance, output_ids = cKDTree(canonical).query(a)
+    if distance.max(initial=0) > 1e-7:
+        return False
+
+    def triangles(model, mesh, ids):
+        faces = np.frombuffer(_index_block(model, mesh), dtype='<u2')
+        if len(faces) % 3 or faces.max(initial=0) >= len(ids):
+            raise ValueError('Invalid triangle indices while certifying body round trip.')
+        faces = np.sort(ids[faces.reshape(-1, 3)], axis=1)
+        # Exporter may omit collapsed triangles that render nothing.
+        faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])]
+        return Counter(map(tuple, faces.tolist()))
+
+    source = triangles(native, nm, native_ids)
+    return bool(source) and source == triangles(output, om, output_ids)
+
+
 def _body_topology_candidate(
     output: dict[str, Any],
     output_mesh: int,
@@ -364,7 +392,7 @@ def _body_topology_candidate(
     authoritative RBODY/native MDL data, so index-layout equality must not be a
     prerequisite for finding it.
 
-    Vertex count remains the hard geometry guard. Penumbra/SharpGLTF may also
+    A changed storage count requires exact material and rendered-face proof. Penumbra/SharpGLTF may also
     consolidate MeshParts during import (for example seven native parts becoming
     three reconstructed primitives), so MeshPart count is not an identity guard.
     When topology or part layout differs, exact native-body material identity is the
@@ -380,7 +408,14 @@ def _body_topology_candidate(
     ni = native['infos'][0][native_mesh]
 
     if int(oi['vcount']) != int(ni['vcount']):
-        return False
+        material = _mesh_material_key(output, output_mesh)
+        if not material or material != _mesh_material_key(native, native_mesh):
+            return False
+        try:
+            return _same_rendered_surface(output, output_mesh, native, native_mesh)
+        except (KeyError, ValueError, TypeError, IndexError, struct.error):
+            # Incomplete or malformed evidence never authorizes a mismatch.
+            return False
 
     output_layout = _mesh_part_layout(output, output_mesh)
     native_layout = _mesh_part_layout(native, native_mesh)
@@ -831,6 +866,83 @@ def _apply_reported_foot_pose(native, report, mesh_ids):
             raise ValueError("Native posed foot streams differ from clearance-verified streams")
 
 
+def _read_shapes(model, *, native_lod0_only=False):
+    """Read named LOD0 morph shape parts and their mesh-local replacement indices."""
+    data=model['data']; hdr=model['model_data']; start=model['bone_set_end']
+    parts_start=start+16*int(hdr['ShapeCount'])
+    values_start=parts_start+12*int(hdr['ShapePartCount'])
+    end=values_start+4*int(hdr['ShapeDataCount'])
+    if end>model['lods'][0]['voff']:
+        raise ValueError('MDL shape table exceeds runtime metadata.')
+    mesh_by_offset={int(i['idxoff']):j for j,i in enumerate(model['infos'][0])}
+    names={}
+    for i in range(int(hdr['ShapeCount'])):
+        nameoff, a,b,c, n0,n1,n2=struct.unpack_from('<I6H',data,start+16*i)
+        if (n1 or n2) and not native_lod0_only: raise NotImplementedError('Native body graft cannot rebuild populated non-LOD0 shapes.')
+        if nameoff>=len(model['path_block']): raise ValueError('Shape name outside MDL path table.')
+        name=model['path_block'][nameoff:].split(b'\0',1)[0]
+        if not name or name in names: raise ValueError('Invalid or duplicate MDL shape name.')
+        if a+n0>int(hdr['ShapePartCount']): raise ValueError('Shape parts outside MDL table.')
+        rows={}
+        for j in range(a,a+n0):
+            offset,count,first=struct.unpack_from('<3I',data,parts_start+12*j)
+            if offset not in mesh_by_offset or first+count>int(hdr['ShapeDataCount']):
+                raise ValueError('Invalid MDL shape mesh or value range.')
+            mesh=mesh_by_offset[offset]; info=model['infos'][0][mesh]
+            vals=list(struct.iter_unpack('<HH',data[values_start+4*first:values_start+4*(first+count)]))
+            if any(index>=int(info['icount']) or vertex>=int(info['vcount']) for index,vertex in vals):
+                raise ValueError('MDL shape references invalid mesh-local indices.')
+            rows.setdefault(mesh,[]).extend(vals)
+        names[name]=(nameoff,rows)
+    return names,end
+
+
+def _rebuild_shape_table(output, mapping_by_output, native_models, new_idxoff,
+                         exporter_dropped_by_output, suppression_by_native, topology_modes):
+    """Keep garment morphs, restore native body morph indices after any importer reindexing."""
+    imported,end=_read_shapes(output)
+    # Shape names are already recorded by the GLB importer. Keep its named
+    # options, but use authoritative native replacement indices for body meshes.
+    native_shapes={key:_read_shapes(model,native_lod0_only=True)[0] for key,model in native_models.items()}
+    header=bytearray(); parts=bytearray(); values=bytearray()
+    for name,(nameoff,old_rows) in imported.items():
+        first_part=len(parts)//12
+        for mesh in range(len(output['infos'][0])):
+            row=mapping_by_output.get(mesh)
+            if row is None:
+                entries=old_rows.get(mesh,[])
+            else:
+                nm=int(row['native_mesh'])
+                native_row=native_shapes[row['native_mdl']].get(name)
+                # A body shape can be deleted by the importer if all its
+                # values were unused; don't invent a replacement for an
+                # unrelated name. Native references are used when present.
+                entries=[] if native_row is None else native_row[1].get(nm,[])
+                if mesh in old_rows and native_row is None:
+                    raise ValueError('Imported body morph has no corresponding native shape name.')
+                dropped={int(x['mesh_triangle']) for x in exporter_dropped_by_output.get(mesh,[])}
+                suppressed=suppression_by_native.get((row['slot'],nm),set())
+                from bisect import bisect_left
+                dropped_order=sorted(dropped)
+                filtered=[]
+                for index,vertex in entries:
+                    triangle=index//3
+                    if triangle in dropped: continue
+                    new_index=index-3*bisect_left(dropped_order,triangle)
+                    if new_index//3 in suppressed: continue
+                    filtered.append((new_index,vertex))
+                entries=filtered
+            if not entries: continue
+            parts.extend(struct.pack('<3I',new_idxoff[mesh],len(entries),len(values)//4))
+            values.extend(b''.join(struct.pack('<HH',i,v) for i,v in entries))
+        count=len(parts)//12-first_part
+        if first_part>65535 or count>65535: raise ValueError('Native shape part range overflow.')
+        header.extend(struct.pack('<I6H',nameoff,first_part,0,0,count,0,0))
+    if len(parts)//12>32767 or len(values)//4>65535:
+        raise ValueError('Native shape table exceeds MDL limits.')
+    return bytes(header+parts+values),end,len(parts)//12,len(values)//4
+
+
 def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversion_report: str | Path, target_body_mdls: dict[str, str], source_model_mdl: str | Path | None = None) -> dict[str, Any]:
     imported_mdl = Path(imported_mdl).resolve()
     output_mdl = Path(output_mdl).resolve()
@@ -903,7 +1015,8 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
         if nm < 0 or nm >= len(native['infos'][0]):
             raise ValueError(f'Native target mesh {nm} is outside {row["native_mdl"]}.')
         oi = output['infos'][0][om]; ni = native['infos'][0][nm]
-        if int(oi['vcount']) != int(ni['vcount']):
+        changed_storage = int(oi['vcount']) != int(ni['vcount'])
+        if changed_storage and not _body_topology_candidate(output, om, native, nm):
             raise ValueError(
                 f'Native body graft topology mismatch for output mesh {om} <- {row["slot"]} native mesh {nm}: '
                 f'vertices {oi["vcount"]}/{ni["vcount"]}.'
@@ -1047,7 +1160,8 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
         bone_set_requirements[output_bone_set] = native_bones
         pair_details.append({
             **row,
-            'vertices': int(oi['vcount']), 'indices': int(oi['icount']),
+            'vertices': int(ni['vcount']), 'reconstructed_vertices': int(oi['vcount']), 'indices': int(oi['icount']),
+            'certified_vertex_storage_rebuild': changed_storage,
             'reconstructed_parts': int(oi['part_count']), 'native_parts': int(ni['part_count']),
             'native_strides': list(ni['stride']), 'reconstructed_strides': list(oi['stride']),
             'native_attribute_masks': [int(p['attribute_mask']) for p in native_parts],
@@ -1196,6 +1310,11 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     # rebuilt vertex/index buffers and restore authoritative body index counts.
     for mesh_index, info in enumerate(output['infos'][0]):
         struct_offset = int(info['struct_off'])
+        row = mapping_by_output.get(mesh_index)
+        if row is not None:
+            ni = native_models[row['native_mdl']]['infos'][0][row['native_mesh']]
+            struct.pack_into('<i', prefix, struct_offset, int(ni['vcount']))
+            struct.pack_into('<B', prefix, struct_offset + 35, int(ni['stream_count']))
         struct.pack_into('<i', prefix, struct_offset + 4, int(new_icount[mesh_index]))
         struct.pack_into('<i', prefix, struct_offset + 16, int(new_idxoff[mesh_index]))
         struct.pack_into('<3i', prefix, struct_offset + 20, *new_vdo[mesh_index])
@@ -1244,12 +1363,19 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     bone_set_start=int(output['bone_set_start']);bone_set_end=int(output['bone_set_end'])
     bone_set_delta=len(new_bone_set_table)-(bone_set_end-bone_set_start)
 
+    new_shape_table,shape_end,shape_part_count,shape_value_count=_rebuild_shape_table(
+        output,mapping_by_output,native_models,new_idxoff,exporter_dropped_by_output,
+        suppression_by_native,topology_modes)
+    shape_start=int(output['bone_set_end'])
+    shape_delta=len(new_shape_table)-(shape_end-shape_start)
+    struct.pack_into('<h',prefix,output['model_data_offset']+14,shape_part_count)
+    struct.pack_into('<H',prefix,output['model_data_offset']+16,shape_value_count)
     new_vertex_size = len(new_vertex_buffer)
     new_index_size = len(new_index_buffer)
 
     old_mesh_part_bytes = int(output['mesh_parts_end']) - int(output['mesh_parts_start'])
     mesh_part_delta = len(new_mesh_part_table) - old_mesh_part_bytes
-    new_vertex_offset = int(lod0['voff']) + mesh_part_delta + bone_set_delta
+    new_vertex_offset = int(lod0['voff']) + mesh_part_delta + bone_set_delta + shape_delta
     new_index_offset = new_vertex_offset + new_vertex_size
     if new_vertex_offset < 0 or new_index_offset < new_vertex_offset:
         raise ValueError('Native body graft generated invalid vertex/index buffer offsets.')
@@ -1283,6 +1409,7 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
     mesh_parts_start = int(output['mesh_parts_start'])
     mesh_parts_end = int(output['mesh_parts_end'])
     # Bone tables occur after MeshParts; splice the later table first so both original offsets stay valid.
+    prefix = prefix[:shape_start]+new_shape_table+prefix[shape_end:]
     prefix = prefix[:bone_set_start]+new_bone_set_table+prefix[bone_set_end:]
     prefix = prefix[:mesh_parts_start] + new_mesh_part_table + prefix[mesh_parts_end:]
     if len(prefix) != new_vertex_offset:
@@ -1296,6 +1423,7 @@ def graft_native_body(imported_mdl: str | Path, output_mdl: str | Path, conversi
 
     # Final audit: native body data must match and non-body data must still be untouched.
     final = _parse(output_mdl)
+    _read_shapes(final)  # audit rebuilt mesh-local indices and metadata ranges
     body_checks = {}
     for om, row in mapping_by_output.items():
         native = native_models[row['native_mdl']]; nm = row['native_mesh']

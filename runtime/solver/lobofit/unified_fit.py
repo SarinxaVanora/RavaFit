@@ -260,7 +260,7 @@ def objective(z,emit,motion=None):
         verts=np.arange(offset[m],offset[m+1])
         others=np.r_[np.arange(face_offsets[m]),np.arange(face_offsets[m+1],len(F))]
         if not len(others):continue
-        cp,nn,sg,dist,fi=closest_surface(V[verts],V[F[others]])
+        cp,nn,sg,dist,fi=closest_surface(V[verts],V[F[others]],max_distance=.004)
         valid=(dist<.004)&(dist>.000025)
         # Source-authored contacts are continuous and generic. Soft signed
         # offset terms avoid rigidly fusing nearby but distinct fabric.
@@ -291,7 +291,7 @@ def objective(z,emit,motion=None):
             oth=np.r_[np.arange(face_offsets[m]),np.arange(face_offsets[m+1],len(F))]
             if not len(oth):continue
             # Query actual target garment triangles, not body labels.
-            cp,nn,ts,td,fi=closest_surface(current[vv],current[F[oth]])
+            cp,nn,ts,td,fi=closest_surface(current[vv],current[F[oth]],max_distance=.008)
             # Near-target contacts only: avoid pulling separated layers in
             # or creating constraints on unrelated anatomical regions.
             near=(td<.008)
@@ -456,16 +456,18 @@ def objective(z,emit,motion=None):
      def loss(x):
       c=x.reshape(N,3)
       delta=B@c
-      d=qbase+np.einsum('ij,ij->i',delta[ids],nn)-tg
+      proj=np.einsum('ij,ij->i',delta[ids],nn)
+      d=qbase+proj-tg
       # Huber attachment matching, stronger physical outside constraint
-      h=np.sqrt(1+d*d)-1;g=d/np.sqrt(1+d*d)
-      neg=np.minimum(qbase+np.einsum('ij,ij->i',delta[ids],nn)-np.minimum(tg,.22),0)
+      sqrt_d=np.sqrt(1+d*d);h=sqrt_d-1;g=d/sqrt_d
+      neg=np.minimum(qbase+proj-np.minimum(tg,.22),0)
       r=base_gap+np.einsum('ij,ij->i',PR@delta,norm)-goal
       rn=np.minimum(r,0)
       l=lbase+np.einsum('ij,ij->i',PLR@delta,ln)-lgoal;lnn=np.minimum(l,0)
-      facet_gap=fbase+np.einsum('ij,ij->i',PF@delta,fnormal)-fgoal
+      facet_projection=np.einsum('ij,ij->i',PF@delta,fnormal)
+      facet_gap=fbase+facet_projection-fgoal
       facet_neg=np.minimum(facet_gap,0)
-      fa_gap=FB+np.einsum('ij,ij->i',FA@delta,FN)
+      fa_gap=FB+facet_projection[active]
       fa_neg=np.minimum(fa_gap-FD/facet_rho,0.)
       fa_val=.5*facet_rho*(fa_neg@fa_neg)
       fw=2.5+outer*2
@@ -877,6 +879,38 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
     return {k:result[n] for k,n in names.items()},report
 
 def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_meshes,source_materials,posed_terminal=False,root_spec=None,root_native=None):
+    """Share exact verified transaction geometry before rebuilding peer anatomy."""
+    from pathlib import Path
+    import hashlib,sys
+    from filelock import FileLock
+    from .batch_geometry_once import input_fingerprint,read_input_index
+    from .authored_driver import _native_output
+    peers=spec.get('_authored_batch_specs',[])
+    raw=input_fingerprint(src_body,tgt_body,[root_spec or spec,*peers],posed_terminal) if peers else None
+    if raw is None:
+        return _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expected,body_meshes,source_materials,posed_terminal,root_spec,root_native)
+    # Version the input lookup together with the actual runtime source; a
+    # previous runtime's transaction index can never authorize reuse.
+    here=Path(__file__).resolve()
+    code=hashlib.sha256()
+    for module in sorted(here.parents[1].rglob('*.py')):
+        if module.name.startswith('test_') or any(x in ('tests','__pycache__') for x in module.parts):continue
+        code.update(str(module.relative_to(here.parents[1])).encode());code.update(module.read_bytes())
+    signature=hashlib.sha256((raw+'|'+code.hexdigest()).encode()).hexdigest()
+    root=str(Path((root_spec or spec)['source_glb']).resolve())
+    transaction=Path(root).parent.parent
+    index=transaction/('.ravafit-authored-input-'+signature+'.json')
+    shapes={(root,n):original.data(n)['V'].shape for n in expected}
+    with FileLock(str(index)+'.lock',timeout=1800):
+        hit=read_input_index(index,signature,shapes)
+        if hit is not None:
+            fitted,report=hit
+            print('[LoBoFit] Reusing verified shared geometry without rebuilding peer anatomy.',file=sys.stderr,flush=True)
+            return _native_output(spec,original,proxy,{n:fitted[root,n] for n in sorted(expected)},report)
+        return _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expected,body_meshes,source_materials,posed_terminal,root_spec,root_native,input_signature=signature)
+
+
+def _production_fit_uncached(export,spec,original,proxy,src_body,tgt_body,expected,body_meshes,source_materials,posed_terminal=False,root_spec=None,root_native=None,*,input_signature=None):
     from pathlib import Path
     from .authored_driver import source_model_authority,_native_output
     from .production import detect_foot_pose
@@ -916,15 +950,17 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
     # the unified solver code so this cannot alias the former driver.
     transaction=Path(root).parent.parent
     cache=transaction/(".ravafit-authored-"+key+".npz")
-    signature=input_fingerprint(src_body,tgt_body,list(specs.values()),posed_terminal) or key
+    signature=input_signature or input_fingerprint(src_body,tgt_body,list(specs.values()),posed_terminal) or key
     index=transaction/(".ravafit-authored-input-"+signature+".json")
     shapes={k:d['V'].shape for k,d in domains.items()}
     def compute():
-        from .native_pose_objective import NativePoseObjective
-        try:motion=NativePoseObjective(domains,motion_records,pose,pose_owners,emit)
-        except (ValueError,KeyError,IndexError,np.linalg.LinAlgError) as exc:
-            emit(f'Native pose objective unavailable: {exc}');motion=None
-        return fit_domains(src_body,tgt_body,domains,pose,pose_owners,emit,np.vstack(list(ns.values())) if ns else None,np.vstack(list(nt.values())) if nt else None,motion,native_source_entries,motion_records)
+        from thread_budget import geometry_rows
+        with geometry_rows():
+            from .native_pose_objective import NativePoseObjective
+            try:motion=NativePoseObjective(domains,motion_records,pose,pose_owners,emit)
+            except (ValueError,KeyError,IndexError,np.linalg.LinAlgError) as exc:
+                emit(f'Native pose objective unavailable: {exc}');motion=None
+            return fit_domains(src_body,tgt_body,domains,pose,pose_owners,emit,np.vstack(list(ns.values())) if ns else None,np.vstack(list(nt.values())) if nt else None,motion,native_source_entries,motion_records)
     fitted,report=once(cache,key,shapes,compute,emit)
     write_input_index(index,signature,cache)
     if not index.is_file():raise RuntimeError("Verified shared outfit cache index was not written")

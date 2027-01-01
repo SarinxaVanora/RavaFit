@@ -7,6 +7,7 @@ Accept a candidate only against sampled articulated target poses, not merely
 an improvement to a weight-distance score.
 """
 import numpy as np
+from numba import njit
 from scipy.spatial.transform import Rotation
 from surface_distance import closest_surface,crossed_faces
 from .production_spec import excluded_anatomical_material
@@ -306,7 +307,32 @@ def compound_pose_pairs(source_glb,source_names,target_glb,target_names,*,extend
     return R
 
 
+@njit(cache=True,nogil=True)
+def _blend_nonzero_native(w,mat):
+    """Same ascending joint accumulation as dense einsum, omitting exact zeros."""
+    out=np.zeros((len(w),mat.shape[1],mat.shape[2]),dtype=np.float64)
+    for i in range(len(w)):
+        for j in range(w.shape[1]):
+            a=w[i,j]
+            if a==0.:continue
+            for x in range(mat.shape[1]):
+                for y in range(mat.shape[2]):
+                    out[i,x,y]+=a*mat[j,x,y]
+    return out
+
+
+def blend_native_matrices(w,mat):
+    # Native donor weights and transform matrices are float64. Preserve
+    # NumPy's original behaviour for other dtypes or non-finite matrices;
+    # zero times NaN/Inf is not safe to omit.
+    w=np.asarray(w);mat=np.asarray(mat)
+    if (w.dtype==np.float64 and mat.dtype==np.float64 and w.ndim==2 and
+        mat.ndim==3 and w.shape[1]==mat.shape[0] and np.isfinite(mat).all()):
+        return _blend_nonzero_native(w,mat)
+    return np.einsum('vj,jni->vni',w,mat)
+
+
 def posed_native(v,w,probe):
     if probe[0]!='compound':return posed(v,w,*probe[1:])
     h=np.c_[v,np.ones(len(v))];mat=probe[1]
-    return np.einsum('vni,vi->vn',np.einsum('vj,jni->vni',w,mat),h)[:,:3]
+    return np.einsum('vni,vi->vn',blend_native_matrices(w,mat),h)[:,:3]

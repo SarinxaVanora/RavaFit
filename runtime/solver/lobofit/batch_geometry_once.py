@@ -61,7 +61,7 @@ def input_fingerprint(source,target,rows,posed_terminal):
             for k,v in value.items():
                 paths(v,input_path or k in ('source_glb','source_rest_glb','target_rig_glb',
                     'target_body_glbs','source_body_glbs','target_body_glb','source_body_glb',
-                    'target_skeleton','source_skeleton','rbody','skeleton'))
+                    'target_skeleton','source_skeleton','rbody','skeleton','canonical_glb','actor_glb','target_body_mdls','source_body_mdls'))
         elif isinstance(value,(list,tuple)):
             for v in value:paths(v,input_path)
         elif isinstance(value,str) and input_path:

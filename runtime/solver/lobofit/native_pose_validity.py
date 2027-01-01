@@ -33,7 +33,7 @@ def _prepare(parts,names,rig):
     box={k:(t.min((0,1)),t.max((0,1)))for k,t in rest.items()}
     for a,b in pairs:
         lo,hi=box[a];jl,jh=box[b]
-        before[a,b]=set() if np.any(hi<jl)or np.any(jh<lo) else set(map(tuple,crossings(rest[a],rest[b])))
+        before[a,b]=set() if np.any(hi<jl)or np.any(jh<lo) else set(map(tuple,crossings(rest[a],rest[b],stable_order=False)))
     return V,W,groups,rest,pairs,before,total
 
 
@@ -47,7 +47,7 @@ def _severity(data,probe):
         x,y=posed[a],posed[b]
         lo,hi=box[a];jl,jh=box[b]
         if np.any(hi<jl)or np.any(jh<lo):continue
-        hit=set(map(tuple,crossings(x,y)))-before[a,b]
+        hit=set(map(tuple,crossings(x,y,stable_order=False)))-before[a,b]
         if not hit:continue
         i,j=np.asarray(sorted(hit),int).T
         area=float(_area(x[np.unique(i)]).sum()+_area(y[np.unique(j)]).sum())
@@ -70,7 +70,16 @@ def select(poses,source_skin,target_skin,source_rig,target_rig,source_names,targ
     if A is None or B is None:return poses,{'status':'missing_native_body','valid':len(poses),'excluded':[]}
     out=[];excluded=[]
     if not poses:return poses,{'status':'no_independent_body_valid_pose','valid':0,'excluded':[]}
-    workers=min(2,get_num_threads(),len(poses)) if pose_workers is None else min(max(1,pose_workers),get_num_threads(),len(poses))
+    # Native probes are independent, and the transaction's other fit workers
+    # wait on the shared geometry/finalization lock. Use at most four CPU
+    # workers, one Numba thread each, while retaining ordered results.
+    import os
+    automatic=4 if get_num_threads()>1 and (os.cpu_count() or 1)>=8 else 1
+    if pose_workers is None:
+        try: automatic=max(1,min(automatic,int(os.environ.get('RAVAFIT_POSE_WORKERS',automatic))))
+        except ValueError: pass
+        workers=min(automatic,len(poses))
+    else:workers=min(max(1,pose_workers),len(poses),get_num_threads())
     def inspect(row):
         i,(a,b)=row
         if workers>1:set_num_threads(1)

@@ -12,6 +12,8 @@ $required = @(
     ".ravafit-runtime.json",
     "solver\server.py",
     "solver\rpc_stdio.py",
+    "solver\thread_budget.py",
+    "solver\native_body_graft.py",
     "solver\production_b14.py",
     "solver\lobofit\production.py",
     "solver\lobofit\production_spec.py",

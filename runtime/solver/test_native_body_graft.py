@@ -14,7 +14,7 @@ def _declaration() -> bytes:
     return bytes(block)
 
 
-def _write_mdl(path: Path, meshes: list[dict], materials: list[str], *, joints=None, bone_sets=None) -> None:
+def _write_mdl(path: Path, meshes: list[dict], materials: list[str], *, joints=None, bone_sets=None, shapes=None) -> None:
     mesh_count = len(meshes)
     material_count = len(materials)
     mesh_part_specs = []
@@ -42,18 +42,29 @@ def _write_mdl(path: Path, meshes: list[dict], materials: list[str], *, joints=N
     joints = ["j_kosi"] if joints is None else joints
     bone_sets = [[0]] if bone_sets is None else bone_sets
     bone_table, bone_words = graft._pack_bone_sets(bone_sets)
-    strings = [*joints, *materials]
+    shapes = shapes or {}
+    strings = [*joints, *materials, *shapes]
+    shape_header=bytearray(); shape_parts=bytearray(); shape_values=bytearray()
+    for name,rows in shapes.items():
+        nameoff=sum(len(x.encode())+1 for x in strings[:strings.index(name)])
+        first=len(shape_parts)//12
+        for mesh,vals in rows.items():
+            mesh_index_offset=sum(int(m['icount']) for m in meshes[:mesh])
+            shape_parts.extend(struct.pack('<3I',mesh_index_offset,len(vals),len(shape_values)//4))
+            shape_values.extend(b''.join(struct.pack('<HH',*v) for v in vals))
+        shape_header.extend(struct.pack('<I6H',nameoff,first,0,0,len(rows),0,0))
+    shape_table=bytes(shape_header+shape_parts+shape_values)
     path_block = b"".join(value.encode() + b"\0" for value in strings)
     model_values = [
-        mesh_count, 0, total_parts, material_count, len(joints), len(bone_sets), 0, 0,
-        0, 1, 0, 0, 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0,
+        mesh_count, 0, total_parts, material_count, len(joints), len(bone_sets), len(shapes), len(shape_parts)//12,
+        len(shape_values)//4, 1, 0, 0, 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0,
         bone_words, 0, 0, 0, 0, 0,
     ]
     model_data = struct.pack(graft.MODEL_DATA_FMT, *model_values)
     metadata_size = (
         68 + 136 * mesh_count + 8 + len(path_block) + 4 + len(model_data)
         + 3 * 60 + mesh_count * 36 + total_parts * 16
-        + material_count * 4 + len(joints)*4 + len(bone_table)
+        + material_count * 4 + len(joints)*4 + len(bone_table) + len(shape_table)
     )
 
     vertex_buffer = bytearray()
@@ -111,6 +122,7 @@ def _write_mdl(path: Path, meshes: list[dict], materials: list[str], *, joints=N
     data.extend(b"\0" * (material_count * 4))
     data.extend(b"\0" * (len(joints)*4))
     data.extend(bone_table)
+    data.extend(shape_table)
     assert len(data) == metadata_size
     data.extend(vertex_buffer)
     data.extend(index_buffer)
@@ -267,3 +279,47 @@ def test_native_body_graft_expands_compacted_bone_table_preserves_garment(tmp_pa
         assert meta["meta_off"]+4*relative==meta["data_off"]
         assert count==meta["count"]
     assert struct.unpack_from("<I",actual["data"],8)[0]==actual["lods"][0]["voff"]-68-2*136
+
+
+def test_native_body_graft_proves_welded_surface_and_restores_vertex_count(tmp_path):
+    import pytest
+    # Duplicate native vertex 3 is coincident with vertex 0, but remains in
+    # native storage. Only the exact same rendered triangles may be admitted.
+    native={'vcount':4,'icount':6,'mat':0,
+            'positions':[(0,0,0),(1,0,0),(0,1,0),(0,0,0)],'indices':[0,1,2,3,2,1]}
+    body={'vcount':3,'icount':6,'mat':0,
+          'positions':native['positions'][:3],'indices':[0,1,2,0,2,1]}
+    garment={'vcount':3,'icount':3,'mat':1,'positions':[(0,0,1),(1,0,1),(0,1,1)],'indices':[0,1,2]}
+    source=tmp_path/'native.mdl'; imported=tmp_path/'imported.mdl'; out=tmp_path/'out.mdl'; report=tmp_path/'report.json'
+    _write_mdl(source,[native],['/body.mtrl'])
+    _write_mdl(imported,[body,garment],['/body.mtrl','/garment.mtrl'])
+    report.write_text(json.dumps({'transplant':{'inserted':[{'slot':'Chest','name':'mesh 0','target_xiv_mesh_index':0}]}}))
+    r=graft.graft_native_body(imported,out,report,{'Chest':str(source)})
+    assert r['body_meshes'][0]['certified_vertex_storage_rebuild']
+    final=graft._parse(out); expected=graft._parse(source); original=graft._parse(imported)
+    assert final['infos'][0][0]['vcount']==4
+    assert graft._stream_block(final,0,0)==graft._stream_block(expected,0,0)
+    assert graft._stream_block(final,1,0)==graft._stream_block(original,1,0)
+    assert graft._index_block(final,0)==graft._index_block(expected,0)
+    # Same material/count mismatch is not enough to identify a body.
+    bad=dict(body,positions=[(0,0,0),(1,0,0),(0,1.01,0)])
+    _write_mdl(imported,[bad,garment],['/body.mtrl','/garment.mtrl'])
+    with pytest.raises(ValueError,match='could not locate reconstructed counterpart'):
+        graft.graft_native_body(imported,out,report,{'Chest':str(source)})
+
+
+def test_native_body_graft_restores_native_morph_indices_after_welding(tmp_path):
+    native={'vcount':5,'icount':6,'mat':0,
+            'positions':[(0,0,0),(1,0,0),(0,1,0),(0,0,0),(.2,.1,0)],'indices':[0,1,2,3,2,1]}
+    body={'vcount':4,'icount':6,'mat':0,
+          'positions':native['positions'][:3]+[native['positions'][4]],'indices':[0,1,2,0,2,1]}
+    garment={'vcount':4,'icount':3,'mat':1,'positions':[(0,0,1),(1,0,1),(0,1,1),(.2,.1,1)],'indices':[0,1,2]}
+    source=tmp_path/'native.mdl'; imported=tmp_path/'imported.mdl'; out=tmp_path/'out.mdl'; report=tmp_path/'report.json'
+    _write_mdl(source,[native],['/body.mtrl'],shapes={'shp_option':{0:[(0,4),(3,4)]}})
+    _write_mdl(imported,[body,garment],['/body.mtrl','/garment.mtrl'],shapes={'shp_option':{0:[(0,3),(3,3)],1:[(1,3)]}})
+    report.write_text(json.dumps({'transplant':{'inserted':[{'slot':'Chest','name':'mesh 0','target_xiv_mesh_index':0}]}}))
+    r=graft.graft_native_body(imported,out,report,{'Chest':str(source)})
+    assert r['ok']
+    final=graft._parse(out)
+    shapes,_=graft._read_shapes(final)
+    assert shapes[b'shp_option'][1]=={0:[(0,4),(3,4)],1:[(1,3)]}

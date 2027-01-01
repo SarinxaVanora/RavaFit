@@ -118,3 +118,17 @@ def test_original_crossing_face_does_not_exempt_new_visible_occlusion(monkeypatc
     assert r['status']=='accepted' and r['visible_skin_improvement']>0
     assert r['remaining_visible_skin_samples']==0
     np.testing.assert_array_equal(q[key],source)
+
+
+def test_sparse_native_compound_pose_is_exact_dense_einsum():
+    from lobofit.motion_skin import posed_native,blend_native_matrices
+    rng=np.random.default_rng(271)
+    v=rng.normal(size=(1132,3)).astype('f4')
+    w=np.zeros((len(v),172),dtype='f8')
+    for i in range(len(w)):
+        cols=rng.choice(w.shape[1],1+i%8,replace=False)
+        w[i,cols]=rng.random(len(cols));w[i]/=w[i].sum()
+    mat=rng.normal(size=(172,4,4))
+    expected=np.einsum('vj,jni->vni',w,mat)
+    assert np.array_equal(blend_native_matrices(w,mat),expected)
+    assert np.array_equal(posed_native(v,w,('compound',mat)),np.einsum('vni,vi->vn',expected,np.c_[v,np.ones(len(v))])[:,:3])

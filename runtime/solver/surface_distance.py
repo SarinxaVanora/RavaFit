@@ -19,7 +19,6 @@ def _build_index(packed):
     triangles = np.frombuffer(packed, dtype=np.float64).reshape(-1, 3, 3)
     tree = cKDTree(triangles.mean(axis=1), leafsize=8)
     nodes = np.empty((tree.size, 4), dtype=np.int64)
-    bounds = np.empty((tree.size, 2, 3), dtype=np.float64)
     depth = 0
 
     def visit(node, i):
@@ -27,19 +26,17 @@ def _build_index(packed):
         depth = max(depth, node.level)
         nodes[i] = (-1, -1, node.start_idx, node.end_idx)
         if node.split_dim < 0:
-            corners = triangles[node.indices].reshape(-1, 3)
-            bounds[i, 0] = corners.min(axis=0)
-            bounds[i, 1] = corners.max(axis=0)
             return i + 1
         left = i + 1
         right = visit(node.lesser, left)
         end = visit(node.greater, right)
         nodes[i, :2] = left, right
-        bounds[i, 0] = np.minimum(bounds[left, 0], bounds[right, 0])
-        bounds[i, 1] = np.maximum(bounds[left, 1], bounds[right, 1])
         return end
 
     visit(tree.tree, 0)
+    # Same centroid partition and exact complete-triangle bounds, but avoid
+    # thousands of Python/NumPy calls per rapidly changing posed surface.
+    bounds = _refit_bounds(triangles, nodes, tree.indices)
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     length = np.linalg.norm(normals, axis=1)
     if not length.any():
@@ -177,9 +174,10 @@ def _point_on_triangle(p, tri, normal):
     best = np.inf
     x = y = z = 0.
     for j in range(3):
-        a, b = tri[j], tri[(j + 1) % 3]
-        u, v, w = b[0] - a[0], b[1] - a[1], b[2] - a[2]
-        dx, dy, dz = p[0] - a[0], p[1] - a[1], p[2] - a[2]
+        k = (j + 1) % 3
+        ax, ay, az = tri[j,0], tri[j,1], tri[j,2]
+        u, v, w = tri[k,0]-ax, tri[k,1]-ay, tri[k,2]-az
+        dx, dy, dz = p[0]-ax, p[1]-ay, p[2]-az
         side = (v * dz - w * dy) * normal[0] + (w * dx - u * dz) * normal[1] + (u * dy - v * dx) * normal[2]
         if side >= 0.:
             continue
@@ -187,7 +185,7 @@ def _point_on_triangle(p, tri, normal):
         d = (dx - t*u)**2 + (dy - t*v)**2 + (dz - t*w)**2
         if d < best:
             best = d
-            x, y, z = a[0] + t*u, a[1] + t*v, a[2] + t*w
+            x, y, z = ax + t*u, ay + t*v, az + t*w
     if best < np.inf:
         return best, x, y, z
     h = (p[0]-tri[0, 0])*normal[0] + (p[1]-tri[0, 1])*normal[1] + (p[2]-tri[0, 2])*normal[2]
@@ -195,13 +193,13 @@ def _point_on_triangle(p, tri, normal):
 
 
 @njit(cache=True, nogil=True)
-def _query(points, triangles, normals, nodes, bounds, indices, depth):
+def _query(points, triangles, normals, nodes, bounds, indices, depth, maximum2=np.inf):
     cp = np.empty_like(points)
     faces = np.empty(len(points), dtype=np.int64)
     stack = np.empty(depth, dtype=np.int64)
     for i in range(len(points)):
         p = points[i]
-        best = np.inf
+        best = maximum2
         winner = -1
         stack[0] = 0
         count = 1
@@ -229,7 +227,7 @@ def _query(points, triangles, normals, nodes, bounds, indices, depth):
                 if n[0] == n[1] == n[2] == 0.:
                     continue
                 d, x, y, z = _point_on_triangle(p, triangles[face], n)
-                if d < best or (d == best and face < winner):
+                if d < best or (d == best and (winner < 0 or face < winner)):
                     best, winner = d, face
                     cp[i, 0], cp[i, 1], cp[i, 2] = x, y, z
         faces[i] = winner
@@ -237,48 +235,50 @@ def _query(points, triangles, normals, nodes, bounds, indices, depth):
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _query_parallel(points, triangles, normals, nodes, bounds, indices, depth):
+def _query_parallel(points, triangles, normals, nodes, bounds, indices, depth, maximum2=np.inf):
     cp = np.empty_like(points)
     faces = np.empty(len(points), dtype=np.int64)
-    for i in prange(len(points)):
-        stack = np.empty(depth, dtype=np.int64)
-        p = points[i]
-        best = np.inf
-        winner = -1
-        stack[0] = 0
-        count = 1
-        while count:
-            count -= 1
-            node = stack[count]
-            if _box_distance(p, bounds[node]) > best:
-                continue
-            left, right, start, stop = nodes[node]
-            if left >= 0:
-                dl = _box_distance(p, bounds[left])
-                dr = _box_distance(p, bounds[right])
-                if dl < dr:
-                    left, right, dl, dr = right, left, dr, dl
-                if dl <= best:
-                    stack[count] = left
-                    count += 1
-                if dr <= best:
-                    stack[count] = right
-                    count += 1
-                continue
-            for j in range(start, stop):
-                face = indices[j]
-                n = normals[face]
-                if n[0] == n[1] == n[2] == 0.:
+    for chunk in prange(16):
+        stack=np.empty(depth,dtype=np.int64)
+        for i in range(len(points)*chunk//16,len(points)*(chunk+1)//16):
+            p = points[i]
+            best = maximum2
+            winner = -1
+            stack[0] = 0
+            count = 1
+            while count:
+                count -= 1
+                node = stack[count]
+                if _box_distance(p, bounds[node]) > best:
                     continue
-                d, x, y, z = _point_on_triangle(p, triangles[face], n)
-                if d < best or (d == best and face < winner):
-                    best, winner = d, face
-                    cp[i, 0], cp[i, 1], cp[i, 2] = x, y, z
-        faces[i] = winner
+                left, right, start, stop = nodes[node]
+                if left >= 0:
+                    dl = _box_distance(p, bounds[left])
+                    dr = _box_distance(p, bounds[right])
+                    if dl < dr:
+                        left, right, dl, dr = right, left, dr, dl
+                    if dl <= best:
+                        stack[count] = left
+                        count += 1
+                    if dr <= best:
+                        stack[count] = right
+                        count += 1
+                    continue
+                for j in range(start, stop):
+                    face = indices[j]
+                    n = normals[face]
+                    if n[0] == n[1] == n[2] == 0.:
+                        continue
+                    d, x, y, z = _point_on_triangle(p, triangles[face], n)
+                    if d < best or (d == best and (winner < 0 or face < winner)):
+                        best, winner = d, face
+                        cp[i, 0], cp[i, 1], cp[i, 2] = x, y, z
+            faces[i] = winner
     return cp, faces
 
 
-def closest_surface(points, triangles):
+
+def closest_surface(points, triangles, *, max_distance=None):
     """Return closest point, face normal, signed projection, distance and original face id."""
     points = np.ascontiguousarray(points, dtype=np.float64)
     triangles = np.asarray(triangles, dtype=np.float64)
@@ -289,28 +289,69 @@ def closest_surface(points, triangles):
         raise ValueError("Non-finite surface query.")
     index = _refit_index(triangles.tobytes())
     query = _query_parallel if len(points)>=1024 and get_num_threads()>1 else _query
-    cp, faces = query(points, *index)
-    if (faces < 0).any():
-        raise ValueError("Could not find a finite surface witness.")
-    normals = index[1][faces]
-    delta = points - cp
-    signed = np.einsum("ij,ij->i", delta, normals)
-    return cp, normals, signed, np.linalg.norm(delta, axis=1), faces
+    if max_distance is None:
+        cp, faces = query(points, *index)
+        if (faces < 0).any():
+            raise ValueError("Could not find a finite surface witness.")
+        normals = index[1][faces]
+        delta = points - cp
+        signed = np.einsum("ij,ij->i", delta, normals)
+        return cp, normals, signed, np.linalg.norm(delta, axis=1), faces
+    if not np.isfinite(max_distance) or max_distance < 0:
+        raise ValueError("Invalid bounded surface query radius.")
+    # Conservative rounding margin beyond the caller's strict cutoff.
+    # Every face that can pass that cutoff is still searched; far-away
+    # queries need not locate an irrelevant nearest face.
+    cp, faces = query(points, *index, (float(max_distance)+1e-9)**2)
+    valid=faces>=0
+    cp[~valid]=points[~valid]
+    normals=np.zeros_like(points)
+    normals[valid]=index[1][faces[valid]]
+    delta=points-cp
+    signed=np.einsum("ij,ij->i",delta,normals)
+    dist=np.linalg.norm(delta,axis=1)
+    dist[~valid]=np.inf
+    return cp,normals,signed,dist,faces
 
 
-@njit
-def _cuts(a, b, n):
-    # Proper, transverse edge/triangle crossings only. A sewn edge or
-    # coplanar contact does not establish a crossing.
-    for i in range(3):
-        u, v = a[i], a[(i + 1) % 3]
-        d = (u[0]-b[0,0])*n[0] + (u[1]-b[0,1])*n[1] + (u[2]-b[0,2])*n[2]
-        e = (v[0]-b[0,0])*n[0] + (v[1]-b[0,1])*n[1] + (v[2]-b[0,2])*n[2]
-        if min(d, e) >= -1e-10 or max(d, e) <= 1e-10:
+@njit(inline="always")
+def _point_triangle_distance_squared_xyz(px, py, pz, tri, normal):
+    # Scalar equivalent of _point_on_triangle for the intersection predicate.
+    # No temporary arrays, no tolerance changes, no relaxed arithmetic.
+    best = np.inf
+    for j in range(3):
+        k = (j + 1) % 3
+        ax, ay, az = tri[j, 0], tri[j, 1], tri[j, 2]
+        u, v, w = tri[k, 0] - ax, tri[k, 1] - ay, tri[k, 2] - az
+        dx, dy, dz = px - ax, py - ay, pz - az
+        side = (v * dz - w * dy) * normal[0] + (w * dx - u * dz) * normal[1] + (u * dy - v * dx) * normal[2]
+        if side >= 0.:
             continue
-        t = d / (d - e)
-        p = u + t * (v - u)
-        if _point_on_triangle(p, b, n)[0] < 1e-20:
+        t = min(1., max(0., (dx*u + dy*v + dz*w) / (u*u + v*v + w*w)))
+        d = (dx-t*u)**2 + (dy-t*v)**2 + (dz-t*w)**2
+        if d < best:
+            best = d
+    if best < np.inf:
+        return best
+    h = (px-tri[0,0])*normal[0] + (py-tri[0,1])*normal[1] + (pz-tri[0,2])*normal[2]
+    return h*h
+
+
+@njit(inline="always")
+def _cuts(a, b, n):
+    # Same proper transverse edge test, but avoid three heap allocations
+    # for every candidate crossing edge. Exact same arithmetic order.
+    for i in range(3):
+        j = (i + 1) % 3
+        ux,uy,uz = a[i,0],a[i,1],a[i,2]
+        vx,vy,vz = a[j,0],a[j,1],a[j,2]
+        d = (ux-b[0,0])*n[0] + (uy-b[0,1])*n[1] + (uz-b[0,2])*n[2]
+        e = (vx-b[0,0])*n[0] + (vy-b[0,1])*n[1] + (vz-b[0,2])*n[2]
+        if min(d,e) >= -1e-10 or max(d,e) <= 1e-10:
+            continue
+        t=d/(d-e)
+        x,y,z = ux+t*(vx-ux),uy+t*(vy-uy),uz+t*(vz-uz)
+        if _point_triangle_distance_squared_xyz(x,y,z,b,n) < 1e-20:
             return True
     return False
 
@@ -373,7 +414,7 @@ def _intersections(a, normals_a, b, normals_b, nodes, bounds, indices, depth, fi
                     if first:return result
     return result
 
-def crossings(a, b, *, first=False):
+def crossings(a, b, *, first=False, stable_order=True):
     """Return face pairs with transverse intersections, ignoring mere touches."""
     a, b = (np.asarray(t, dtype=np.float64) for t in (a, b))
     if not len(a) or not len(b) or (a.max((0, 1)) < b.min((0, 1))).any() or (b.max((0, 1)) < a.min((0, 1))).any():
@@ -382,7 +423,8 @@ def crossings(a, b, *, first=False):
     length=np.linalg.norm(na,axis=1)
     if not length.any():raise ValueError("Surface contains no usable triangles.")
     na/=np.where(length>0,length,1)[:,None]
-    pairs = _intersections(a, na, *_index(b.tobytes()), first)
+    index = _index(b.tobytes()) if stable_order or first else _refit_index(b.tobytes())
+    pairs = _intersections(a, na, *index, first)
     return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 
 
@@ -446,29 +488,31 @@ def _crossed_faces(a, normals_a, b, normals_b, nodes, bounds, indices, depth,bmi
 def _crossed_faces_parallel(a, normals_a, b, normals_b, nodes, bounds, indices, depth,bmin,bmax):
     """Same transverse intersection predicate, stop once each face is witnessed."""
     result = np.zeros(len(a),dtype=np.uint8)
-    for i in prange(len(a)):
+    for chunk in prange(16):
         stack=np.empty(depth,dtype=np.int64)
-        # Scalar AABB tests avoid allocating tiny temporary arrays at every
-        # tree node. The per-triangle box check is an exact rejection, not
-        # an approximation or a different intersection predicate.
-        lx=min(a[i,0,0],a[i,1,0],a[i,2,0]);hx=max(a[i,0,0],a[i,1,0],a[i,2,0])
-        ly=min(a[i,0,1],a[i,1,1],a[i,2,1]);hy=max(a[i,0,1],a[i,1,1],a[i,2,1])
-        lz=min(a[i,0,2],a[i,1,2],a[i,2,2]);hz=max(a[i,0,2],a[i,1,2],a[i,2,2])
-        stack[0]=0;count=1;found=False
-        while count and not found:
-            count-=1;node=stack[count]
-            if (lx>bounds[node,1,0] or ly>bounds[node,1,1] or lz>bounds[node,1,2] or
-                hx<bounds[node,0,0] or hy<bounds[node,0,1] or hz<bounds[node,0,2]):continue
-            left,right,start,stop=nodes[node]
-            if left>=0:
-                stack[count]=left;stack[count+1]=right;count+=2;continue
-            for k in range(start,stop):
-                j=indices[k]
-                if (lx>bmax[j,0] or ly>bmax[j,1] or lz>bmax[j,2] or
-                    hx<bmin[j,0] or hy<bmin[j,1] or hz<bmin[j,2]):continue
-                if _cuts(a[i],b[j],normals_b[j]) or _cuts(b[j],a[i],normals_a[i]):
-                    result[i]=1;found=True;break
+        for i in range(len(a)*chunk//16,len(a)*(chunk+1)//16):
+            # Scalar AABB tests avoid allocating tiny temporary arrays at every
+            # tree node. The per-triangle box check is an exact rejection, not
+            # an approximation or a different intersection predicate.
+            lx=min(a[i,0,0],a[i,1,0],a[i,2,0]);hx=max(a[i,0,0],a[i,1,0],a[i,2,0])
+            ly=min(a[i,0,1],a[i,1,1],a[i,2,1]);hy=max(a[i,0,1],a[i,1,1],a[i,2,1])
+            lz=min(a[i,0,2],a[i,1,2],a[i,2,2]);hz=max(a[i,0,2],a[i,1,2],a[i,2,2])
+            stack[0]=0;count=1;found=False
+            while count and not found:
+                count-=1;node=stack[count]
+                if (lx>bounds[node,1,0] or ly>bounds[node,1,1] or lz>bounds[node,1,2] or
+                    hx<bounds[node,0,0] or hy<bounds[node,0,1] or hz<bounds[node,0,2]):continue
+                left,right,start,stop=nodes[node]
+                if left>=0:
+                    stack[count]=left;stack[count+1]=right;count+=2;continue
+                for k in range(start,stop):
+                    j=indices[k]
+                    if (lx>bmax[j,0] or ly>bmax[j,1] or lz>bmax[j,2] or
+                        hx<bmin[j,0] or hy<bmin[j,1] or hz<bmin[j,2]):continue
+                    if _cuts(a[i],b[j],normals_b[j]) or _cuts(b[j],a[i],normals_a[i]):
+                        result[i]=1;found=True;break
     return np.flatnonzero(result)
+
 
 
 def crossed_faces(a,b):

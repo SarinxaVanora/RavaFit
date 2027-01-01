@@ -54,8 +54,9 @@ def grid(points,h,return_evaluator=False):
             for j,z in enumerate(ix,1):ok&=(z<N)&(nodes[np.minimum(z,N-1)]==nodes+j*step)
             ids=np.flatnonzero(ok);rr=np.arange(count,count+len(ids));count+=len(ids)
             for j,val in enumerate([1,-1] if order==1 else [1,-2,1]):
-                rows.extend(rr);cols.extend(ids if j==0 else ix[j-1][ids]);vals.extend([val]*len(ids))
-        return sparse.csr_matrix((vals,(rows,cols)),shape=(count,N))
+                rows.append(rr);cols.append(ids if j==0 else ix[j-1][ids]);vals.append(np.full(len(ids),val,dtype=int))
+        if not rows:return sparse.csr_matrix((count,N))
+        return sparse.csr_matrix((np.concatenate(vals),(np.concatenate(rows),np.concatenate(cols))),shape=(count,N))
     D,D2=differences(1),differences(2)
     # Inactive coefficients have zero displacement. Include grid boundaries
     # in the global derivative bound, not merely adjacent active pairs.
@@ -134,11 +135,13 @@ def register(source, target, mapped, anchors, anchor_targets, query, emit=print,
         return np.vstack(pts),np.vstack(delta),np.concatenate(weights),np.asarray(metrics)
     def score(metrics,ac):
         return float(np.mean(metrics**2)+.35*np.mean(np.sum((ac-ap)**2,axis=1))*1e6)
-    _,_,_,before=observations(cur);anchor_before=float(np.median(np.linalg.norm(a-ap,axis=1))*1000)
+    cached_observations=observations(cur);before=cached_observations[3];anchor_before=float(np.median(np.linalg.norm(a-ap,axis=1))*1000)
     last=score(before,a);history=[last]
     # If native body correspondence already agrees, leave it completely alone.
     for it in range(steps):
-        p,d,w,_=observations(cur);n=len(p)
+        # The accepted line-search candidate is already evaluated on this exact
+        # body array. Reuse its full correspondences, not a stale approximation.
+        p,d,w,_=cached_observations;n=len(p)
         # Fixed area weights mean each native region contributes equally.
         # Control pairs retain structural position, especially in ambiguous
         # folds/junctions where surface distance alone permits sliding.
@@ -158,13 +161,13 @@ def register(source, target, mapped, anchors, anchor_targets, query, emit=print,
         for _ in range(7):
             z=P+disp*scale;ast=z[n:n+len(a)];body=z[n+len(a):n+len(a)+nbody]
             new=[body[offsets[i]:offsets[i+1]] for i in range(len(cur))]
-            _,_,_,m=observations(new);value=score(m,ast)
+            candidate_observations=observations(new);m=candidate_observations[3];value=score(m,ast)
             if value<last*(1-1e-5):
-                cur,a,g=new,ast,z[-len(g):];last=value;history.append(last);acc=True
+                cur,a,g=new,ast,z[-len(g):];cached_observations=candidate_observations;last=value;history.append(last);acc=True
                 emit(f'iteration {it+1}: body rms {np.mean(m):.3f} mm, objective {value:.3f}, Lipschitz <= {lip*scale:.4f}')
                 break
             scale*=.5
         if not acc:break
-    _,_,_,after=observations(cur)
+    after=cached_observations[3]
     report=dict(before_rms_mm=before.tolist(),after_rms_mm=after.tolist(),objective=history,anchor_median_before_mm=anchor_before,anchor_median_after_mm=float(np.median(np.linalg.norm(a-ap,axis=1))*1000),field_cell_mm=h*1000)
     return g,cur,a,report
