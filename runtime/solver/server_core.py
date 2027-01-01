@@ -671,6 +671,8 @@ def _prepare_race_proxy(payload):
 
 
 def _convert(payload):
+    from thread_budget import use_default
+    use_default()
     production = _load_production_module()
     spec_path = Path(payload["spec"]).resolve()
     if not spec_path.exists():

@@ -17,7 +17,16 @@ def prepare_pool():
     desired = min(cpus, 4, _integer("RAVAFIT_GEOMETRY_THREADS", 4))
     maximum = max(initial, desired) if initial > 1 and cpus >= 8 else initial
     os.environ["NUMBA_NUM_THREADS"] = str(maximum)
+    os.environ["RAVAFIT_DEFAULT_NUMBA_THREADS"] = str(min(initial, maximum))
     return min(initial, maximum)
+
+
+def use_default():
+    """Apply worker mask on actual numerical work, not dependency-free RPC."""
+    value=os.environ.get("RAVAFIT_DEFAULT_NUMBA_THREADS")
+    if value is not None:
+        from numba import config,set_num_threads
+        set_num_threads(min(config.NUMBA_NUM_THREADS,_integer("RAVAFIT_DEFAULT_NUMBA_THREADS",1)))
 
 
 @contextmanager

@@ -15,13 +15,11 @@ if _solver_tools not in sys.path:
 # The host also sets this before launch. Direct CPU/Linux invocations use
 # the same conservative limit to avoid oversubscribing independent fits.
 from thread_budget import prepare_pool
-_default_numba_threads=prepare_pool()
+prepare_pool()
 if __name__ == "__main__":
     from rpc_stdio import reserve
     reserve()
 import server_core as _server
-from numba import set_num_threads
-set_num_threads(_default_numba_threads)
 if __name__ == "__main__":
     if "--health-json" in sys.argv[1:]:
         raise SystemExit(_server._health_cli())
