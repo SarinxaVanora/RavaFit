@@ -119,3 +119,24 @@ def test_preview_requires_explicit_opt_in_and_valid_measurement():
     with pytest.raises(FitClearanceError):audit_fit_clearance('g',row,True)
     assert not clearance_preview_allowed(aggregate_clearance([severe]),True)
     assert not clearance_preview_allowed({'status':'failed','reason':'physical contact measurement unavailable'},True)
+
+
+def test_export_margin_is_area_based_and_strict_qa_still_reports_failure():
+    from lobofit.native_clearance_gate import clearance_decision,export_clearance_decision,export_aggregate_clearance
+    # Deep contact is not strict-quality-qualified, but a bounded affected
+    # area is usable with a visible warning. Count does not change this.
+    evidence=_physical_contact(.049,19,27,area=.1,extent=1.7,count=200)
+    assert clearance_decision(evidence)['status']=='failed'
+    decision=export_clearance_decision(evidence)
+    assert decision['status']=='tolerated_warning'
+    assert decision['strict_decision']['status']=='failed'
+    assert export_aggregate_clearance([evidence])['status']=='tolerated_warning'
+    row={'body_crossing_faces':200,'inward_vertices':200,'source_self_crossing_faces':0,'output_self_crossing_faces':0,'native_qualification':evidence}
+    assert audit_fit_clearance('g',row,use_export_margin=True).startswith('FIT QUALITY WARNING:')
+    assert export_clearance_decision(_physical_contact(.10,19,27,area=.1,extent=1.7))['status']=='tolerated_warning'
+    assert export_clearance_decision(_physical_contact(.101,19,27,area=.1,extent=1.7))['status']=='failed'
+    assert export_aggregate_clearance([_physical_contact(.12,19,27),_physical_contact(.001,1,2,area=10)])['status']=='failed'
+    # Bad or absent measurements remain hard errors, no margin exemption.
+    evidence['contact_margin']['exterior_contact_area_m2']=float('nan')
+    assert export_clearance_decision(evidence)['status']=='failed'
+    assert export_aggregate_clearance([evidence])['status']=='failed'

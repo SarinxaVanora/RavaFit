@@ -245,3 +245,44 @@ def clearance_preview_allowed(decision, requested):
                 "substantial source-hidden geometry returned outside",
                 "cumulative exterior surface contact", "cumulative shallow exterior surface contact",
                 "cumulative source-hidden geometry returned outside"})
+
+# End-user export tolerance, separate from the strict regression/quality
+# benchmark above. Count measured physical surface area, not triangles.
+EXPORT_MARGIN_FRACTION=.10
+
+def export_clearance_decision(evidence):
+    strict=clearance_decision(evidence)
+    if strict["status"]!="failed" or not clearance_preview_allowed(strict,True):
+        return strict
+    m=_valid_measurement(evidence,True)
+    if m is None or m[2] is None:
+        return strict
+    area,_,data=m
+    # Sum the two independently measured affected surface areas (a
+    # conservative bound where they overlap). Both must remain measurable.
+    affected=(data["exterior_contact_area_m2"]+data["hidden_return_area_m2"])/area
+    if affected<=EXPORT_MARGIN_FRACTION+1e-9:
+        return dict(strict,status="tolerated_warning",
+                    reason="measured clearance defects within 10% export margin",
+                    strict_decision=strict,affected_fraction=affected,
+                    export_margin_fraction=EXPORT_MARGIN_FRACTION)
+    return dict(strict,affected_fraction=affected,export_margin_fraction=EXPORT_MARGIN_FRACTION)
+
+
+def export_aggregate_clearance(evidences):
+    evidences=list(evidences)
+    strict=aggregate_clearance(evidences)
+    if strict["status"]!="failed" or not clearance_preview_allowed(strict,True):
+        return strict
+    # A missing measurement or a domain outside its budget must not be
+    # diluted by adding many clean domains.
+    decisions=[export_clearance_decision(e) for e in evidences if e is not None]
+    if len(decisions)!=len(evidences) or not decisions or any(d["status"]=="failed" for d in decisions):
+        return strict
+    affected=(strict["exterior_contact_area_m2"]+strict["hidden_return_area_m2"])/strict["garment_area_m2"]
+    if affected<=EXPORT_MARGIN_FRACTION+1e-9:
+        return dict(strict,status="tolerated_warning",
+                    reason="whole outfit measured clearance defects within 10% export margin",
+                    strict_decision=strict,affected_fraction=affected,
+                    export_margin_fraction=EXPORT_MARGIN_FRACTION)
+    return dict(strict,affected_fraction=affected,export_margin_fraction=EXPORT_MARGIN_FRACTION)

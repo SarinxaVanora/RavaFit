@@ -355,18 +355,24 @@ def reconcile(batch,export):
             if p not in retained and not report.get("source_contains_body",True) and not report.get("fit_only",True):
                 rows[p]=(*row[:-1],peer)
     if any(row[-1] is None for row in rows.values()):return False
-    from .native_clearance_gate import aggregate_clearance,clearance_preview_allowed
+    from .native_clearance_gate import export_aggregate_clearance,clearance_preview_allowed
     evidence=[]
     for row in rows.values():
         geom=row[4].get("solve",{}).get("geometry_review",{})
         native=geom.get("serialized_body",{}).get("meshes",{})
         for name,r in geom.get("meshes",{}).items():
             evidence.append(native.get(name,{}).get("native_qualification") or r.get("native_qualification") or r.get("source_qualification"))
-    combined=aggregate_clearance(evidence)
+    combined=export_aggregate_clearance(evidence)
     if combined["status"]=="failed":
         if not clearance_preview_allowed(combined,all(row.get("allow_clearance_preview") is True for row in batch.values())):
             raise ValueError("RavaFit cumulative outfit clearance exceeds the quality margin")
         warning="PREVIEW ONLY: whole-outfit clearance failed: "+combined.get("reason","")
+        for row in rows.values():
+            row[4]["quality_qualified"]=False
+            row[4].setdefault("warnings",[]).append(warning)
+        print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
+    if combined["status"]=="tolerated_warning":
+        warning=f"FIT QUALITY WARNING: whole outfit has {combined['affected_fraction']*100:.2f}% affected surface within the 10% export margin; inspect in game."
         for row in rows.values():
             row[4]["quality_qualified"]=False
             row[4].setdefault("warnings",[]).append(warning)
