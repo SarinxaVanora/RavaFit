@@ -19,8 +19,7 @@ concurrency:
 
 jobs:
   build-distribution:
-    # Build test candidate on PR; stable manifest remains held until explicitly authorized.
-    if: ${{ github.event_name == 'pull_request' }}
+    # Build candidate on PR; publish only from master after installed-package checks.
     name: Build and hydrate distribution
     runs-on: windows-latest
     timeout-minutes: 120
