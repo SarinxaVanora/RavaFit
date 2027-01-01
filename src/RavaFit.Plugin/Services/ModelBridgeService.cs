@@ -122,6 +122,31 @@ internal sealed class ModelBridgeService : IDisposable
             + "Install the matching reference skeleton or enable its Penumbra collection.");
     }
 
+    // Resolve the canonical counterpart of the exact selected actor skeleton.
+    public IReadOnlyList<string> ResolveSharedPayloadSkeletonPaths(ModelExportRequest canonicalRequest,
+        string actorRace, string payloadRace, IReadOnlyList<string> actorPaths)
+    {
+        if (actorPaths.Count == 0) throw new InvalidOperationException("The actual actor rig is unavailable.");
+        var actorBase = actorPaths[0];
+        string choice;
+        if (actorBase.StartsWith(SkeletonLibrary.VanillaPathPrefix, StringComparison.OrdinalIgnoreCase))
+            choice = SkeletonLibrary.Vanilla;
+        else if (Path.IsPathRooted(actorBase))
+        {
+            using var input = File.OpenRead(actorBase);
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+            var matches = _rigs.Variants.Where(variant => variant.RaceHashes.TryGetValue(actorRace, out var known)
+                && string.Equals(known, hash, StringComparison.OrdinalIgnoreCase)
+                && variant.RaceHashes.ContainsKey(payloadRace)).ToArray();
+            var counterparts = matches.Select(variant => variant.RaceHashes[payloadRace]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (counterparts.Length != 1)
+                throw new InvalidOperationException($"The selected c{actorRace} rig has no unambiguous same-family canonical c{payloadRace} counterpart.");
+            choice = matches[0].Id;
+        }
+        else choice = SkeletonLibrary.Resolved;
+        return _bridge.ResolveSkeletonPaths(canonicalRequest with { SkeletonChoiceId = choice, SkeletonPathsOverride = null });
+    }
+
     public IReadOnlyList<string> ResolveSkeletonPaths(ModelExportRequest request) => _bridge.ResolveSkeletonPaths(request);
 
     public Task<IReadOnlyList<string>> FindMissingBonesAsync(ModelExportRequest request, CancellationToken cancellationToken = default)

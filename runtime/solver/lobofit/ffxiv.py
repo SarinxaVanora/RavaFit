@@ -20,14 +20,10 @@ def _body(spec, side, points):
     surfaces = []
     for row in spec['slots']:
         selection = row[side]
-        if selection.get('glb'):
-            from .production_spec import reference
-            surface = reference(row, side)
-        else:
-            library = get_cached_rbody(selection['rbody'])
-            code = selection.get('payload_race_code', row.get(side + '_race_code', spec.get(side + '_race_code')))
-            surface = library.reference(selection['body'], row['slot'], selection['variant'],
-                                        code, surface_mode=row.get(side + '_support_surface', 'body'), strip_target_clothing=side=='target')
+        # All fitting references use one validated body authority, including
+        # shared payload bind alignment and neutral source/target selection.
+        from .production_spec import reference
+        surface = reference(row, side)
         # The fitting-only material contract also applies to pre-built specs.
         from .production_spec import anatomical_support_materials
         materials = anatomical_support_materials(

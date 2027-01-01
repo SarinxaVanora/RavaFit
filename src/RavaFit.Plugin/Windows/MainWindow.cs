@@ -3346,7 +3346,19 @@ internal sealed partial class MainWindow : Window, IDisposable
            && CharacterRaceCatalog.BodySupports(variant, target.Code)
            && (!CharacterRaceCatalog.RequiresSmallclothesTarget(sourceGender, target, slot) || variant.IsSmallclothesSupport);
 
-    private static string GetRaceSwapOutputOptionName(BodyVariantInfo target, CharacterRaceIdentity identity)
+    private bool _allowClearancePreview;
+    private string GetOutputOptionName(BodyVariantInfo target)
+        => GetBaseOutputOptionName(target) + (_allowClearancePreview ? " (Preview)" : string.Empty);
+
+    private void DrawClearancePreviewToggle()
+    {
+        using (ImRaii.Disabled(_plugin.Conversion.Busy))
+            ImGui.Checkbox("Export imperfect fits for testing", ref _allowClearancePreview);
+        if (_allowClearancePreview)
+            RavaFitUiChrome.DrawMutedWrappedText("Preview only: measured clipping may be exported with warnings into separate options. Invalid meshes, weights and seams are still rejected.");
+    }
+
+    private string GetRaceSwapOutputOptionName(BodyVariantInfo target, CharacterRaceIdentity identity)
         => $"{GetOutputOptionName(target)} - {identity.DisplayName}";
 
     private void SetAccessorySelection(AccessoryOutfitRowState row, OutfitModelChoice choice, bool swap)
@@ -3633,7 +3645,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         return true;
     }
 
-    private static string GetOutputOptionName(BodyVariantInfo target)
+    private static string GetBaseOutputOptionName(BodyVariantInfo target)
         => string.Join(" ", new[] { target.BodyName.Trim(), target.VariantName.Trim() }.Where(value => !string.IsNullOrWhiteSpace(value))).Trim();
 
     private static string? GetModelRaceCode(string gamePath)
@@ -3839,6 +3851,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(7f);
 
+        DrawClearancePreviewToggle();
         var ready = CanRaceSwap(out var reason);
         var progress = _plugin.Conversion.Progress;
         if (_plugin.Conversion.Busy || progress.Stage is not ConversionStage.Idle)
@@ -3962,6 +3975,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(7f);
 
+        DrawClearancePreviewToggle();
         var ready = CanConvert(out var reason);
         var progress = _plugin.Conversion.Progress;
         if (_plugin.Conversion.Busy || progress.Stage is not ConversionStage.Idle)
@@ -4426,9 +4440,10 @@ internal sealed partial class MainWindow : Window, IDisposable
                 SupportContext: _swapRows.Values.Select(context => new FitSupportSelection(context.Slot, context.Source, context.Target)).ToArray()));
         }
 
+        var allowPreview = _allowClearancePreview;
         _ = RunUiTask(async () =>
         {
-            var results = await _plugin.Conversion.RunRaceSwapOutfitConversionAsync(requests).ConfigureAwait(false);
+            var results = await _plugin.Conversion.RunRaceSwapOutfitConversionAsync(requests, allowClearancePreview: allowPreview).ConfigureAwait(false);
             _uiActions.Enqueue(() =>
             {
                 ReloadSwapRowsAfterWrite(selectedMod);
@@ -4526,9 +4541,10 @@ internal sealed partial class MainWindow : Window, IDisposable
                 SupportContext: _outfitRows.Values.Select(context => new FitSupportSelection(context.Slot, _convertUseVanilla ? null : context.Source, context.Target)).ToArray()));
         }
 
+        var allowPreview = _allowClearancePreview;
         _ = RunUiTask(async () =>
         {
-            var results = await _plugin.Conversion.RunOutfitConversionAsync(requests).ConfigureAwait(false);
+            var results = await _plugin.Conversion.RunOutfitConversionAsync(requests, allowClearancePreview: allowPreview).ConfigureAwait(false);
             _uiActions.Enqueue(() =>
             {
                 ReloadOutfitRowsAfterWrite(selectedMod);

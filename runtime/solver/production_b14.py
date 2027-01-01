@@ -407,7 +407,9 @@ def _pair_cache_key(spec: dict[str, Any], names: list[str]) -> tuple[Any, ...]:
     if any(str(row.get("source_mode") or top_source_mode).casefold() in ("vanilla","rbody") for row in spec["slots"]):
         source_glb=spec.get("source_glb")
         source_outfit_stamp=_rbody_stamp(str(Path(source_glb).resolve())) if source_glb else None
-    return tuple(names),tuple(rows),retarget_stamp,source_outfit_stamp
+    alignment_stamp=tuple((row["slot"],side,tuple(_rbody_stamp(pair[k])for k in ("canonical_glb","actor_glb")))
+        for row in spec["slots"]for side in ("source","target") if (pair:=(row.get(side)or {}).get("rest_alignment")))
+    return tuple(names),tuple(rows),retarget_stamp,source_outfit_stamp,alignment_stamp
 
 
 def _strict_macro_body_surface(ref: dict[str,Any]) -> tuple[dict[str,Any],dict[str,Any]]:
@@ -591,14 +593,7 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
         target_path=str(Path(row["target"]["rbody"]).resolve())
         tgt_lib=get_cached_rbody(target_path)
         target_race=row.get("target_race_code",row.get("race_code"));target_support_surface=str(row.get("target_support_surface") or "body")
-        tgt_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode=target_support_surface,strip_target_clothing=True)
-        # Cross-sex leg smallclothes provide support shape, not a signed collision solid.
-        if bool(row.get("cross_sex_smallclothes_bridge")) and str(row.get("slot") or "").casefold()=="legs" and target_support_surface.casefold()=="smallclothes":
-            target_body_collision_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode="body",strip_target_clothing=True)
-            tgt_ref["_cross_sex_collision_V"]=np.asarray(target_body_collision_ref["V"],dtype=np.float64).copy()
-            tgt_ref["_cross_sex_collision_F"]=np.asarray(target_body_collision_ref["F"],dtype=np.int64).copy()
-            tgt_ref["_cross_sex_collision_W"]=np.asarray(target_body_collision_ref["W"],dtype=np.float64).copy()
-            tgt_ref["_cross_sex_collision_mode"]="body_only_with_smallclothes_support"
+        tgt_ref=tgt_lib.reference(row["target"]["body"],row["slot"],row["target"]["variant"],race_code=target_race,rig_joint_names=names,surface_mode=target_support_surface,strip_target_clothing=True, **({"rest_alignment":row["target"]["rest_alignment"]} if row["target"].get("rest_alignment") else {}))
         tgt_meta=tgt_lib.payload_meta(tgt_ref["payload_id"]);tgt_assignments=tgt_lib.mesh_material_assignments(tgt_ref["payload_id"],tgt_ref.get("model_view"))
         for assignment in tgt_assignments.values():assignment["normalised_material"]=_normalise_material(assignment["material"])
         tgt_mats={assignment["normalised_material"] for assignment in tgt_assignments.values()}
@@ -637,7 +632,7 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
                 raise ValueError(f"{row['slot']} conversion is missing its RBODY source reference.")
             source_path=str(Path(source["rbody"]).resolve());src_lib=get_cached_rbody(source_path)
             source_race=row.get("source_race_code",row.get("race_code"));source_support_surface=str(row.get("source_support_surface") or "body")
-            src_ref=src_lib.reference(source["body"],row["slot"],source["variant"],race_code=source_race,rig_joint_names=names,surface_mode=source_support_surface)
+            src_ref=src_lib.reference(source["body"],row["slot"],source["variant"],race_code=source_race,rig_joint_names=names,surface_mode=source_support_surface,strip_target_clothing=str(spec.get("source_race_code")or source_race)not in {"1101","1201"}, **({"rest_alignment":source["rest_alignment"]} if source.get("rest_alignment") else {}))
             if retarget_context is not None:
                 src_ref=_retarget_reference(src_ref,retarget_context)
             source_payload=src_ref["payload_id"]
@@ -651,15 +646,6 @@ def _load_pairs(spec: dict[str, Any], names: list[str], source_glb: GLB | None =
                                     "reason":"selected RBODY supplies complete source anatomy; embedded outfit body is output visibility evidence only"}
             embedded_source_mats=set(actual_outfit_body_materials)
 
-        if bool(row.get("cross_sex_smallclothes_bridge")) and str(row.get("slot") or "").casefold()=="legs":
-            src_ref["_cross_sex_smallclothes_bridge"]=True
-            tgt_ref["_cross_sex_smallclothes_bridge"]=True
-            literal_source_payload=str(src_ref.get("payload_id") or "source")
-            src_ref=build_dense_source_proxy(src_ref,tgt_ref,k=48)
-            src_ref["payload_id"]=f"dense-cross-sex:{literal_source_payload}->{tgt_ref.get('payload_id','target')}"
-            src_ref["_cross_sex_smallclothes_bridge"]=True
-            if isinstance(src_ref.get("_dense_proxy_stats"),dict):
-                src_ref["_dense_proxy_stats"]["mode"]="dense_cross_sex_target_topology"
         pairs.append((src_ref,tgt_ref))
         source_surface_mats={_normalise_material(x) for x in src_meta.get("body_surface_materials",[]) if x}
         if source_mode=="vanilla":

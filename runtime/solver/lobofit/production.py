@@ -131,8 +131,8 @@ def _clearance_margin_summary(evidence):
             f"{m['exterior_depth_p95_mm']:.2f} mm p95 / {m['exterior_depth_max_mm']:.2f} mm maximum sampled penetration")
 
 
-def audit_fit_clearance(name,row):
-    from .native_clearance_gate import clearance_decision
+def audit_fit_clearance(name,row,allow_preview=False):
+    from .native_clearance_gate import clearance_decision,clearance_preview_allowed
     evidence=row.get("native_qualification") or row.get("source_qualification")
     faces=evidence["new_crossing_faces"] if evidence else row["body_crossing_faces"]
     inside=evidence["new_inward_vertices"] if evidence else row["inward_vertices"]
@@ -140,6 +140,11 @@ def audit_fit_clearance(name,row):
         "status":"failed" if faces or inside else "clear","reason":"physical contact measurement unavailable"}
     status=decision["status"];row["clearance_status"]=status;row["clearance_decision"]=decision
     if status=="failed":
+        if clearance_preview_allowed(decision,allow_preview):
+            row["preview_export"]=True
+            return (f"PREVIEW ONLY: {name} clearance failed ({decision['reason']}); "
+                    f"{faces} crossing faces, {inside} inward vertices; "
+                    f"{_clearance_margin_summary(evidence)}. Inspect before use.")
         raise FitClearanceError(f"LoBoFit body clearance failed on {name}: {faces} new crossing faces and {inside} new inward vertices; {decision['reason']}")
     if status=="minor_warning":
         return (f"Minor source-relative clearance contacts on {name}: {faces} crossing faces, {inside} inward vertices; "
@@ -156,6 +161,8 @@ def convert(spec,export):
 
 
 def _convert(spec,export):
+    from .native_clearance_gate import clearance_preview_allowed
+    allow_preview=spec.get("allow_clearance_preview") is True
     src_path = Path(spec["source_glb"]).resolve()
     out = Path(spec["output_glb"]).resolve()
     if src_path == out:
@@ -241,7 +248,7 @@ def _convert(spec,export):
         for peer in spec.get("_authored_batch_specs",[]):
             if peer.get("model_slot")!="Feet":continue
             g,bm=source_model_authority(export,peer)
-            shared_pose,_=detect_foot_pose(dict(shape_spec,model_slot="Feet"),g,bm)
+            shared_pose,_=detect_foot_pose(dict(shape_spec,model_slot="Feet",target_body_glbs=peer.get("target_body_glbs")or {}),g,bm)
             if shared_pose is not None:break
     if shared_pose is not None:shape_spec["_authored_foot_pose"]=shared_pose
     _,src_body,tgt_body=_inputs(shape_spec)
@@ -263,7 +270,7 @@ def _convert(spec,export):
                 set(target_mesh_materials["Feet"]))
             export_targets["Feet"]=posed_glb
         fit_spec["output_geometry"]=str(d/"geometry.npz")
-        from .authored_driver import production_fit
+        from .unified_fit import production_fit
         from .native_contact_runtime import prepared_anatomy,source_anatomy
         from .native_clearance_gate import witnesses as clearance_witnesses, retained_peer_skin
         retained_anatomy=source_anatomy(original,body_meshes)
@@ -288,19 +295,9 @@ def _convert(spec,export):
         out.with_suffix(".authored-shape.json").write_text(
             json.dumps(shape_report,indent=2,allow_nan=False),encoding="utf-8")
         body=tgt_body.vertices[tgt_body.faces]
-        from .seams import reconcile_local
-        positions,seam_report=reconcile_local(original,positions,body)
+        seam_report={"mode":"shared_source_coordinate_field"}
         review=inspect_final_geometry(original,positions,body)
         residual_report={}
-        if any(row["body_crossing_faces"] for row in review["meshes"].values()):
-            from .residual_contact import repair as repair_residual, motion_evidence
-            other=[export.GLB(Path(p)) for p in spec.get("_motion_batch_sources",[]) if Path(p).is_file()]
-            motion_guard=motion_evidence(original,sorted(body_meshes),[export.GLB(p) for p in export_targets.values()])
-            if motion_guard is not None:
-                positions,residual_report=repair_residual(original,positions,body,src_body.vertices[src_body.faces],other,motion_guard)
-            if residual_report:
-                print(f"[LoBoFit] Source-shape recovery resolved sparse residual contacts in {len(residual_report)} garment mesh(es).",file=sys.stderr,flush=True)
-                review=inspect_final_geometry(original,positions,body)
         warnings=list(target_clothing_warnings)
         def finish_fit_review(coords_by_name, geometry):
             for name,coords in coords_by_name.items():
@@ -340,13 +337,17 @@ def _convert(spec,export):
         review=finish_fit_review(positions,review)
         try:
             for name,row in review["meshes"].items():
-                warning=audit_fit_clearance(name,row)
+                warning=audit_fit_clearance(name,row,allow_preview)
                 if warning:
                     warnings.append(warning)
                     print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
             review["aggregate_clearance"]=aggregate_clearance([r.get("native_qualification") or r.get("source_qualification") for r in review["meshes"].values()])
             if review["aggregate_clearance"]["status"]=="failed":
-                raise FitClearanceError("LoBoFit cumulative garment clearance exceeds the quality margin: "+review["aggregate_clearance"].get("reason",""))
+                if clearance_preview_allowed(review["aggregate_clearance"],allow_preview):
+                    review["preview_export"]=True
+                    warnings.append("PREVIEW ONLY: cumulative garment clearance failed: "+review["aggregate_clearance"].get("reason",""))
+                else:
+                    raise FitClearanceError("LoBoFit cumulative garment clearance exceeds the quality margin: "+review["aggregate_clearance"].get("reason",""))
         except FitClearanceError as error:
             if transplant and retained_anatomy is not None:
                 # The complete selected body is fitting support, not the
@@ -372,7 +373,7 @@ def _convert(spec,export):
                 nr["inward_vertices"]=int(np.count_nonzero(closest_surface(coords[ids],posed_native_triangles)[2]<-1e-5))
                 if retained_anatomy is not None:
                     nr["native_qualification"]=clearance_witnesses(original.data(name),coords,retained_anatomy,posed_native_triangles)
-                    try:warning=audit_fit_clearance(name,nr)
+                    try:warning=audit_fit_clearance(name,nr,allow_preview)
                     except FitClearanceError as error:
                         if not transplant:raise
                         nr["pre_export_clearance_deferred"]=str(error);warning=None
@@ -574,7 +575,17 @@ def _convert(spec,export):
                     print(f"[LoBoFit] WARNING: {msg}",file=sys.stderr,flush=True)
             export_review["aggregate_clearance"]=aggregate_clearance([r.get("native_qualification") for r in export_review["meshes"].values()])
             aggregate_failed=export_review["aggregate_clearance"]["status"]=="failed"
-            if failed or aggregate_failed:
+            preview_serialized=(failed or aggregate_failed) and clearance_preview_allowed(export_review["aggregate_clearance"],allow_preview) and all(
+                clearance_preview_allowed(r.get("clearance_decision",{}),allow_preview) for r in failed.values())
+            if preview_serialized:
+                export_review["preview_export"]=True
+                for name,row in failed.items():
+                    row["preview_export"]=True
+                    warning=f"PREVIEW ONLY: serialized native clearance failed in {name}: {row['clearance_decision']['reason']}; {_clearance_margin_summary(row['native_qualification'])}."
+                    warnings.append(warning)
+                    print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
+                warnings.append("PREVIEW ONLY: cumulative serialized clearance failed: "+export_review["aggregate_clearance"].get("reason",""))
+            if (failed or aggregate_failed) and not preview_serialized:
                 # Do not publish a failed fit, but retain its exact geometry
                 # and witnesses for diagnosis rather than losing a long solve.
                 witnesses=[]
@@ -610,6 +621,7 @@ def _convert(spec,export):
         skin_audit=export._validate_xiv_weighted_bone_budget(checked)
         result={"ok":True,"solver":BACKEND,"geometry_only":False,"source_glb":str(src_path),"output_glb":str(out),
                 "target_body_glbs":{k:str(v) for k,v in targets.items()},"model_slot":model_slot,"fit_only":fit_only,"warnings":warnings,
+                "clearance_preview_requested":allow_preview,"quality_qualified":not any(w.startswith("PREVIEW ONLY:") for w in warnings),
                 "accessory_container_slot":accessory_slot,"source_contains_body":source_contains_body,
                 "source_body_meshes":sorted(body_meshes),"transplant_target_body":transplant,"payloads":payloads,
                 "source_body_materials":sorted(source_materials),"source_body_materials_by_slot":{k:sorted(v) for k,v in source_by_slot.items()},

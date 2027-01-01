@@ -19,8 +19,8 @@ concurrency:
 
 jobs:
   build-distribution:
-    # Temporary owner-requested release hold pending visual fit review.
-    if: ${{ false }}
+    # Build test candidate on PR; stable manifest remains held until explicitly authorized.
+    if: ${{ github.event_name == 'pull_request' }}
     name: Build and hydrate distribution
     runs-on: windows-latest
     timeout-minutes: 120
@@ -216,6 +216,19 @@ jobs:
           if (-not (Test-Path -LiteralPath "DevAssets/Runtime/solver/lobofit/reference/LICENSE")) {
               throw "Warm refresh omitted the vendored license."
           }
+
+      - name: Upload test candidate packages
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ravafit-1.2.26-test-packages
+          path: |
+            distribution/latest.zip
+            distribution/pluginmaster.json
+            distribution/ravafit-assets.json
+            distribution/assets/RavaFit.Runtime.win-x64.1.2.26.zip
+            distribution/assets/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Commit hydrated distribution
         if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'

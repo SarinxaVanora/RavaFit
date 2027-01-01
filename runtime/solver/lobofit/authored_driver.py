@@ -52,9 +52,18 @@ def shared_body_spec(spec):
             for side in ("source","target"):
                 if previous.get(side+"_support_surface","body")!=row.get(side+"_support_surface","body"):
                     raise ValueError(f"Conflicting anatomical surface mode for {slot}")
+    from .shared_payload_alignment import alignments_equivalent
+    shared_rigs={side:{} for side in ("source","target")}
+    for model in models:
+        for side in shared_rigs:
+            for race,pair in (model.get("shared_payload_rigs")or {}).get(side,{}).items():
+                old=shared_rigs[side].get(race)
+                if old is not None and not alignments_equivalent(old,pair):
+                    raise ValueError(f"Conflicting shared {side} bind frames for c{race}")
+                shared_rigs[side].setdefault(race,pair)
     selected=[rows[k]for k in SLOTS if k in rows]
     canonical=models[0]
-    out=dict(spec,slots=selected,model_slot=selected[0]["slot"],
+    out=dict(spec,shared_payload_rigs=shared_rigs,slots=selected,model_slot=selected[0]["slot"],
              _authored_output_model_slot=spec.get("model_slot"))
     # Use the same actual reference rig for each output worker. Keep the
     # worker's own source_glb untouched for native vertex/weight export.

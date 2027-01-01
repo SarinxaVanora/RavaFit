@@ -58,7 +58,8 @@ public sealed record BodyVariantInfo(
     IReadOnlyCollection<string>? Sexes = null,
     string? SupportSurface = null,
     IReadOnlyCollection<string>? PiercingRaceCodes = null,
-    IReadOnlyDictionary<string, IReadOnlyList<string>>? RigBonesByPayloadRace = null)
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? RigBonesByPayloadRace = null,
+    IReadOnlyDictionary<string, bool>? NeutralFittingByPayloadRace = null)
 {
     /// <summary>Catalogue display labels only: retain the original authored names for matching and output.
     /// A redundant family suffix may be removed, but authored sizes, abbreviations and custom names are preserved.</summary>

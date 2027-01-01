@@ -101,3 +101,21 @@ def test_contact_surface_area_is_not_whole_adjacent_face_mass():
     m=evidence['contact_margin']
     assert m['exterior_contact_fraction']<.10
     assert m['exterior_depth_max_mm']==pytest.approx(1.,abs=.01)
+
+
+def test_preview_requires_explicit_opt_in_and_valid_measurement():
+    from lobofit.native_clearance_gate import clearance_decision,clearance_preview_allowed,aggregate_clearance
+    severe=_physical_contact(.04,8,15)
+    measured=clearance_decision(severe)
+    assert measured['status']=='failed'
+    assert not clearance_preview_allowed(measured,False)
+    assert not clearance_preview_allowed(measured,1)
+    assert clearance_preview_allowed(measured,True)
+    row={'body_crossing_faces':1,'inward_vertices':1,'source_self_crossing_faces':0,'output_self_crossing_faces':0,'native_qualification':severe}
+    with pytest.raises(FitClearanceError):audit_fit_clearance('g',row)
+    assert audit_fit_clearance('g',row,True).startswith('PREVIEW ONLY:')
+    assert row['clearance_status']=='failed' and row['preview_export'] is True
+    severe['contact_margin']['exterior_contact_area_m2']=float('nan')
+    with pytest.raises(FitClearanceError):audit_fit_clearance('g',row,True)
+    assert not clearance_preview_allowed(aggregate_clearance([severe]),True)
+    assert not clearance_preview_allowed({'status':'failed','reason':'physical contact measurement unavailable'},True)
