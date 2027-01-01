@@ -16,7 +16,7 @@ def ray(s,ori,d):
     r=s.cast_rays(o3d.core.Tensor(np.c_[ori,d].astype('f4')))
     t=r['t_hit'].numpy().astype(float);n=r['primitive_normals'].numpy()
     return t,np.einsum('ij,ij->i',d,n)
-def deform(source,target,segments,controls,query,steps=5,emit=print):
+def deform(source,target,segments,controls,query,steps=12,emit=print):
     R=source.copy();T=target;ctl=controls.copy();Q=query.copy()
     ts=scene(T);P=T.mean(1);area=np.linalg.norm(np.cross(T[:,1]-T[:,0],T[:,2]-T[:,0]),axis=1)/2
     A,B=segments.transpose(1,0,2);E=B-A;a=P[:,None,:]-A[None,:,:];w=np.sum(a*E[None,:,:],axis=2)/np.sum(E*E,axis=1)[None,:]
@@ -80,4 +80,9 @@ def deform(source,target,segments,controls,query,steps=5,emit=print):
                 emit(str(history[-1]));accepted=True;break
             scale*=.5
         if not accepted:break
+        # Convergence is measured on the entire native body, never a race,
+        # item or body name. Keep the verified minimum registration, then
+        # spend additional steps only when gross body volume still differs.
+        if it>=4 and ars<=.01*area.sum() and np.sqrt(last/max(area.sum(),1e-12))<=.0015:
+            break
     return R,ctl,Q,history

@@ -56,9 +56,29 @@ def build(source_refs,target_refs,source_points,target_points,progress=None):
     required=[f"j_{s}_{lr}" for lr in ("l","r") for s in ("te","naka_a","hito_a","ko_a")]
     if any(n not in source_points or n not in target_points for n in required):return None
     sn,sp,si,sa=_rig(source_points);tn,tp,ti,ta=_rig(target_points)
-    # Actual common native bone names and retention of all weighted mass.
-    names=sorted(set(N)&set(M)&set(sn)&set(tn));W=W[:,[N.index(n)for n in names]];Z=Z[:,[M.index(n)for n in names]]
-    if min(np.quantile(W.sum(1),.01),np.quantile(Z.sum(1),.01))<.9:return None
+    # Preserve all actual weighted mass across compatible selected rigs.
+    # A detailed native source control may not exist on the target rig;
+    # project only to its verified shared anatomical ancestor (same family),
+    # never drop its weight or confuse a neighbouring limb/digit. This
+    # is the same retirement authority used by the native proxy export.
+    from .rig import semantic_from_rig
+    names=sorted(set(N)&set(M)&set(sn)&set(tn));common={n:i for i,n in enumerate(names)}
+    def common_weights(weights,origin,points):
+        out=np.zeros((len(weights),len(names)),dtype=weights.dtype)
+        for i,n in enumerate(origin):
+            if weights[:,i].max(initial=0)<=1e-10:continue
+            cursor=n;seen=set()
+            while cursor not in common:
+                if cursor in seen or cursor not in points.parents:return None
+                seen.add(cursor);cursor=points.parents[cursor]
+            if cursor!=n:
+                try:
+                    if semantic_from_rig(n,points.parents)!=semantic_from_rig(cursor,points.parents):return None
+                except ValueError:return None
+            out[:,common[cursor]]+=weights[:,i]
+        return out
+    W=common_weights(W,N,source_points);Z=common_weights(Z,M,target_points)
+    if W is None or Z is None or min(np.quantile(W.sum(1),.01),np.quantile(Z.sum(1),.01))<.9:return None
     W/=np.maximum(W.sum(1,keepdims=True),1e-12);Z/=np.maximum(Z.sum(1,keepdims=True),1e-12)
     def norm(x):return x/max(np.linalg.norm(x),1e-12)
     def frame(pos,di,pa,n):
@@ -130,10 +150,12 @@ def build(source_refs,target_refs,source_points,target_points,progress=None):
         w=np.clip((ww*distal_weight[ix]).sum(1),0,1);w=w*w*(3-2*w)
         cut=np.clip((.050-d[:,0])/.025,0,1);w*=cut*cut*(3-2*cut)
         return w
-    def apply(v,current):
+    def apply(v,current,*,return_contact=False):
         w=region_support(v)
+        count=len(v)
+        ev=dict(anchor=np.zeros((count,3),dtype="f4"),normal=np.zeros((count,3),dtype="f4"),confidence=np.zeros(count,dtype="f4")) if return_contact else None
         ids=np.flatnonzero(w>1e-7)
-        if not len(ids):return current,0
+        if not len(ids):return (current,0,ev) if return_contact else (current,0)
         v=v[ids];source_point,_,sd,ds,fi=closest_surface(v,S)
         sb=bary_at(source_point,S[fi]);source_w=np.einsum('ni,nij->nj',sb,W[F[fi]])
         mapped=fit(source_point);target_point,_,_,dt,ti0=closest_surface(mapped,T)
@@ -146,6 +168,14 @@ def build(source_refs,target_refs,source_points,target_points,progress=None):
         influence=influence*influence*(3-2*influence)
         base=fit(v);goal=base+influence[:,None]*(projected-base)
         x=current.copy();x[ids]=current[ids]+w[ids,None]*(goal-current[ids])
+        if return_contact:
+            # Same actual source skin/target skin coordinate and donor
+            # overlap used to construct the local material transfer.
+            # Region support alone is not a correspondence certificate.
+            ev['anchor'][ids]=projected.astype('f4')
+            ev['normal'][ids]=normals.astype('f4')
+            ev['confidence'][ids]=(w[ids]*influence*(sd>=-.00005)).astype('f4')
+            return x.astype(np.float32),int(len(ids)),ev
         return x.astype(np.float32),int(len(ids))
     emit("Certified native distal skin registration: %d source and %d target vertices"%(len(P),len(Q)))
     return apply,S,T,region_support
