@@ -32,6 +32,12 @@ for name in ("numpy", "scipy", "trimesh", "torch", "numba", "llvmlite", "open3d"
 import numpy as np
 import scipy.sparse as sp
 from scipy.spatial import cKDTree
+from scipy.signal import find_peaks, peak_widths
+from scipy.ndimage import gaussian_filter1d
+from scipy.interpolate import PchipInterpolator
+from scipy.optimize import minimize
+from scipy.sparse.linalg import spsolve
+from scipy.sparse.csgraph import dijkstra, connected_components
 import torch
 import trimesh
 from numba import njit
@@ -42,6 +48,16 @@ vertices = np.asarray(
 )
 cKDTree(vertices).query(vertices[:1], k=1)
 sp.csr_matrix(np.eye(2)).dot(np.ones(2))
+# Exercise lazily loaded dependencies used in the actual shared fit.
+peaks, _ = find_peaks([0., 1., 0., 2., 0.])
+assert peaks.tolist() == [1, 3]
+assert len(peak_widths([0., 1., 0., 2., 0.], peaks)[0]) == 2
+assert np.isfinite(gaussian_filter1d(np.arange(5., dtype=float), 1.)).all()
+assert np.isfinite(PchipInterpolator([0., 1., 2.], [0., 1., 2.])(.5))
+assert minimize(lambda x: float(np.dot(x, x)), [1.]).success
+assert np.allclose(spsolve(sp.eye(2, format="csc"), np.ones(2)), np.ones(2))
+assert connected_components(sp.eye(2, format="csr"))[0] == 2
+assert np.isfinite(dijkstra(sp.csr_matrix([[0., 1.], [1., 0.]]))).all()
 trimesh.Trimesh(
     vertices=vertices,
     faces=np.asarray([[0, 1, 2]], dtype=np.int64),
@@ -72,7 +88,15 @@ if not np.allclose(hit["points"].numpy(), [[.2, .2, 0.]], atol=1e-6):
 # The real multi-model route is lazy and was previously omitted from the
 # package probe. Exercise its exact inter-process lock and cache implementation.
 sys.path.insert(0, str(root / "solver"))
+sys.path.insert(0, str(root / "rbody"))
 from lobofit.batch_geometry_once import once
+# These imports are intentionally lazy in production and must resolve
+# from the packaged runtime, not just a source checkout.
+for name in ("fitting_reference_policy", "lobofit.unified_fit",
+             "lobofit.anatomical_surface_features", "lobofit.volumetric_registration",
+             "lobofit.reverse_envelope_field", "lobofit.native_pose_objective",
+             "lobofit.source_retained_visibility", "lobofit.shared_payload_alignment"):
+    importlib.import_module(name)
 key = ("neutral-smoke-model", "mesh")
 expected = {key: vertices.shape}
 calls = []

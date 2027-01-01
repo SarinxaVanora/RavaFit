@@ -381,29 +381,11 @@ try {
     $prunedBytes += (Try-PruneValidatedFilesByExtension $Packages @('.lib','.a','.exp','.pdb','.pyi','.pyx','.pxd','.h','.hpp','.c','.cc','.cpp','.cu','.cuh') $PythonExe $ServerPath 'linker/debug/header/Cython/type-development files')
     $prunedBytes += (Remove-FileIfPresent (Join-Path $Packages 'torch\bin\protoc.exe'))
 
-    # These trees are optional; every removal is checked against the production self-test.
-    foreach ($candidate in @(
-        @{ Path = (Join-Path $Packages 'torch\onnx'); Label = 'torch/onnx' },
-        @{ Path = (Join-Path $Packages 'functorch'); Label = 'functorch' },
-        @{ Path = (Join-Path $Packages 'jinja2'); Label = 'jinja2' },
-        @{ Path = (Join-Path $Packages 'fsspec'); Label = 'fsspec' },
-        @{ Path = (Join-Path $Packages 'setuptools'); Label = 'setuptools' },
-        @{ Path = (Join-Path $Packages 'scipy\optimize'); Label = 'scipy/optimize' },
-        @{ Path = (Join-Path $Packages 'scipy\stats'); Label = 'scipy/stats' },
-        @{ Path = (Join-Path $Packages 'scipy\interpolate'); Label = 'scipy/interpolate' },
-        @{ Path = (Join-Path $Packages 'scipy\io'); Label = 'scipy/io' },
-        @{ Path = (Join-Path $Packages 'scipy\signal'); Label = 'scipy/signal' },
-        @{ Path = (Join-Path $Packages 'scipy\integrate'); Label = 'scipy/integrate' },
-        @{ Path = (Join-Path $Packages 'scipy\fft'); Label = 'scipy/fft' },
-        @{ Path = (Join-Path $Packages 'scipy\ndimage'); Label = 'scipy/ndimage' },
-        @{ Path = (Join-Path $Packages 'scipy\odr'); Label = 'scipy/odr' },
-        @{ Path = (Join-Path $Packages 'scipy\cluster'); Label = 'scipy/cluster' },
-        @{ Path = (Join-Path $Packages 'scipy\fftpack'); Label = 'scipy/fftpack' },
-        @{ Path = (Join-Path $Packages 'scipy\differentiate'); Label = 'scipy/differentiate' },
-        @{ Path = (Join-Path $Packages 'scipy\datasets'); Label = 'scipy/datasets' }
-    )) {
-        $prunedBytes += (Try-PruneValidatedTree ([string]$candidate.Path) $PythonExe $ServerPath ([string]$candidate.Label))
-    }
+    # Keep all installed runtime dependency modules, including lazy SciPy
+    # subpackages. A startup health probe cannot exercise every conversion
+    # route. Only the non-runtime test/development payloads above are pruned.
+    # In particular anatomical feature detection uses scipy.signal and
+    # regional registration uses scipy.ndimage after startup.
 
     Assert-PrivatePython $PythonExe 'after dependency pruning'
     Invoke-PrivatePythonProbe $PythonExe 'post-prune package/optimiser provenance' @('-I','-u',$RuntimeProbe) | Out-Null
