@@ -128,7 +128,7 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
 
     # Rebuild code directories in the staging runtime. Removed solver files
     # must not be retained from the previously installed archive.
-    foreach ($oldCode in @($solverTarget, $b14Target)) {
+    foreach ($oldCode in @($solverTarget, $rbodyTarget, $b14Target)) {
         if (Test-Path -LiteralPath $oldCode) { Remove-Item -LiteralPath $oldCode -Recurse -Force }
     }
     New-Item -ItemType Directory -Force -Path $solverTarget, $rbodyTarget, $b14Target | Out-Null
@@ -164,21 +164,17 @@ function Copy-RavaFitRuntimeCode([string]$Target) {
     $license = Join-Path $solverSource 'lobofit\reference\LICENSE'
     Copy-Item -LiteralPath $license -Force -Destination (Join-Path $solverTarget 'lobofit\reference\LICENSE')
 
-    foreach ($name in @(
-        'rbody_v3_loader.py',
-        'rbody_b14_adapter.py',
-        'prepare_b14_rbody_cache.py',
-        'body_rig_audit.py',
-        'rbody_v3_core.py',
-        'target_anatomy_view.py'
-    )) {
-        $source = Join-Path $RepoRoot "runtime\rbody\$name"
-
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw "Required RBODY runtime source is missing: $source"
-        }
-
-        Copy-Item -LiteralPath $source -Force -Destination (Join-Path $rbodyTarget $name)
+    # Like solver modules, RBODY modules are one runtime package. Copy
+    # its complete production Python source tree on both cold and warm builds.
+    $rbodySource = Join-Path $RepoRoot 'runtime\rbody'
+    $rbodyFiles = @(Get-ChildItem -LiteralPath $rbodySource -Recurse -Force -File -Filter '*.py' |
+        Where-Object { $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]' -and $_.Name -notlike 'test_*.py' })
+    if ($rbodyFiles.Count -eq 0) { throw "RBODY runtime source directory contains no Python modules: $rbodySource" }
+    foreach ($source in $rbodyFiles) {
+        $relative = $source.FullName.Substring($rbodySource.Length).TrimStart('\', '/')
+        $destination = Join-Path $rbodyTarget $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath $source.FullName -Destination $destination -Force
     }
 
     foreach ($name in @(

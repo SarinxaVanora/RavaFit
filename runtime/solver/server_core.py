@@ -687,7 +687,18 @@ def _convert(payload):
     return finalize(spec_path,spec,convert(spec, production),production)
 
 
+def _prepare_shared_payload(payload):
+    from lobofit.shared_payload_alignment import prepare_shared_payload
+    return prepare_shared_payload(payload["raw_mdl"],payload["canonical_glb"],payload["actor_glb"],
+                                  payload["output_mdl"],payload["payload_race"],payload["actor_race"])
+
+def _verify_shared_payload(payload):
+    from lobofit.shared_payload_alignment import verify_shared_payload
+    return verify_shared_payload(payload["native_mdl"],payload["aligned_glb"],payload["expected_actor_glb"])
+
 METHODS = {
+    "prepare_shared_payload": _prepare_shared_payload,
+    "verify_shared_payload": _verify_shared_payload,
     "health": lambda payload: _health(),
     "catalogue": _catalogue,
     "import_body": _import_body,

@@ -10,6 +10,7 @@ import re
 import numpy as np
 from scipy.spatial import cKDTree
 from rbody_v3_loader import get_cached_rbody
+from fitting_reference_policy import allows_fitting_reference
 
 SLOTS = ("Chest", "Hands", "Legs", "Feet")
 ADJACENT = {"Chest": ("Hands", "Legs"), "Hands": ("Chest",),
@@ -38,10 +39,19 @@ def reference(row, side):
                     UV=np.vstack([x["UV"] for x in refs]), W=np.vstack([x["W"] for x in refs]),
                     F=np.vstack([x["F"]+r["vertex_offset"] for x,r in zip(refs,records)]),
                     joint_names=joints,mesh_records=records)
-    return get_cached_rbody(sel["rbody"]).reference(
-        sel["body"], row["slot"], sel["variant"],
-        sel.get("payload_race_code", row.get(side+"_race_code")),
-        surface_mode=row.get(side+"_support_surface", "body"), strip_target_clothing=side=="target")
+    library=get_cached_rbody(sel["rbody"])
+    actor_race=row.get(side+"_race_code")
+    payload_race=sel.get("payload_race_code",actor_race)
+    entry=library.entry(sel["body"],row["slot"],sel["variant"])
+    if not allows_fitting_reference(library,sel["body"],row["slot"],entry,payload_race,actor_race=actor_race):
+        raise ValueError(f"{row['slot']}: select a neutral native fitting reference with verified anatomical backing")
+    ref=library.reference(sel["body"],row["slot"],sel["variant"],payload_race,
+        surface_mode=row.get(side+"_support_surface","body"),strip_target_clothing=side=="target" or str(actor_race)not in {"1101","1201"},
+        **({"rest_alignment":sel["rest_alignment"]} if sel.get("rest_alignment") else {}))
+    report=ref.get("target_clothing")or {}
+    if side=="target" and str(actor_race)not in {"1101","1201"} and str(report.get("status","")).startswith("retained_"):
+        raise ValueError(f"{row['slot']}: chosen target lacks certified underlying anatomy")
+    return ref
 
 
 def backing_materials(surface, *, shell_only=False):
@@ -242,18 +252,27 @@ def _temporary_candidates(spec, rows, primary, slot, side):
         entries = family_body["slots"].get(slot,[])
         if exact_variant is not None:
             entries = [e for e in entries if e["id"]==exact_variant or e["display_name"]==exact_variant]
-        payload_race = "1101" if slot=="Feet" and race=="1201" and not any(
-            any(x["race_code"]==race for x in e["race_payloads"]) for e in entries
-        ) else race
         for e in entries:
-            if not any(x["race_code"]==payload_race for x in e["race_payloads"]):
-                continue
-            if male_cross and slot=="Legs" and e.get("support_surface")!="smallclothes":
+            available={x["race_code"] for x in e.get("race_payloads",[])}
+            requested=family.get("payload_race_code") if exact_variant is not None else None
+            if requested is not None:
+                if requested not in available:continue
+                payload_race=requested
+            elif race in available:payload_race=race
+            elif slot=="Feet" and race=="1201" and "1101" in available:payload_race="1101"
+            elif race not in {"1101","1201"}:
+                payload_race="0101" if int(race[:2])%2 else "0201"
+                if payload_race not in available:continue
+            else:continue
+            if not allows_fitting_reference(family_lib,family["body"],slot,e,payload_race,actor_race=race,cross_sex=male_cross):
                 continue
             sel = {"rbody":family["rbody"],"body":family["body"],"variant":e["id"]}
             if payload_race!=race:
                 sel["payload_race_code"]=payload_race
-            mode="smallclothes" if fallback and male_cross and slot=="Legs" else "body"
+                pair=(spec.get("shared_payload_rigs")or {}).get(side,{}).get(payload_race)
+                if not pair:continue
+                sel["rest_alignment"]=pair
+            mode="smallclothes" if fallback and str(race)=="1101" and male_cross and slot=="Legs" else "body"
             yield sel,e,mode
 
     entries=list(entries_for(seed))
@@ -310,7 +329,16 @@ def complete_slots(spec):
     refs = {side:{} for side in ("source","target")}
     for side in refs:
         for row in rows:
-            row[side+"_race_code"] = row.get(side+"_race_code",out.get(side+"_race_code"))
+            listed=row.get(side+"_race_code",out.get(side+"_race_code"))
+            actor=out.get(side+"_race_code")or listed
+            selection=row[side]
+            payload_race=selection.get("payload_race_code",listed)
+            row[side+"_race_code"]=actor
+            if selection.get("rbody") and payload_race!=actor:
+                selection["payload_race_code"]=payload_race
+                pair=(out.get("shared_payload_rigs")or {}).get(side,{}).get(payload_race)
+                if not pair:raise ValueError(f"{row['slot']} shared {side} payload c{payload_race} requires verified actor c{actor} bind alignment")
+                selection["rest_alignment"]=pair
             r = reference(row,side)
             row[side]["support_materials"] = anatomical_support_materials(
                 r, row.get(side+"_support_surface","body"), row[side].get("support_materials"))
@@ -344,7 +372,10 @@ def complete_slots(spec):
             candidates=[]
             for sel,e,mode in entries:
                 trial=dict(row,**{side:sel,side+"_support_surface":mode})
-                r=reference(trial,side)
+                try:r=reference(trial,side)
+                except ValueError:
+                    if sel.get("rest_alignment"):continue
+                    raise
                 mats=anatomical_support_materials(r,mode)
                 pts=_points(r,mats)
                 boundary=_boundary(r,mats)
@@ -354,12 +385,19 @@ def complete_slots(spec):
                 area=float(np.prod(np.ptp(pts,axis=0)))
                 rank=(round(seam,4),-len(tokens & seed_tokens),area,e["id"])
                 candidates.append((rank,sel,r,mats,mode))
+            if not candidates:
+                unavailable.append(side)
+                break
             _,sel,r,mats,mode=min(candidates,key=lambda x:x[0])
             sel["support_materials"]=mats
             row[side]=sel
             if mode=="smallclothes":
                 row[side+"_support_surface"]="smallclothes"
             refs[side][slot]=(r,mats)
+        if unavailable:
+            for side in refs:refs[side].pop(slot,None)
+            omitted.append({"slot":slot,"unavailable":unavailable})
+            continue
         rows.append(row)
     if omitted:
         out["omitted_temporary_support"] = omitted

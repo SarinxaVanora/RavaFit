@@ -117,6 +117,73 @@ class FootPose:
             if np.linalg.matrix_rank(A[:3])!=3 or np.linalg.det(A[:3])<=0:continue
             self.toe_frames[sign]=(A,o,lo,hi)
 
+    def certify_native_terminal_region(self, target_path, anatomical_materials):
+        """Certify the new target rest-pose field before any garment fitting.
+
+        A continuous map may have a positive Jacobian yet introduce a
+        transverse intersection on a coarsely tessellated native skin. If
+        that happens at the already identified distal toe region, expand its
+        common affine support over the actual witness, bounded by local
+        native geometry. Hair never supplies an anatomical fit witness.
+        Native GLB and MDL export still perform their independent checks.
+        """
+        from multi_primitive_glb import ProductionGLB
+        from final_geometry_review import _nonadjacent
+        from .production_spec import excluded_anatomical_material
+        if not self.target_frames or not self.toe_frames or not target_path:
+            return {"status":"not_required"}
+        glb=ProductionGLB(target_path)
+        material_set={str(m).replace(chr(92),"/").casefold() for m in anatomical_materials}
+        meshes=[]
+        for name in glb.mesh_names():
+            d=glb.data(name);material=str(d.get("material","")).replace(chr(92),"/").casefold()
+            if excluded_anatomical_material(material) or material not in material_set:continue
+            v,F=d["V"],d["F"]
+            meshes.append((v,F,set(map(tuple,_nonadjacent(v,F).tolist()))))
+        if not meshes:return {"status":"native_skin_unavailable"}
+        vertices=np.vstack([v for v,_,_ in meshes]);old_frames=dict(self.toe_frames);original=self.transform(vertices)
+        edge_lengths=np.concatenate([np.linalg.norm(v[F[:,1]]-v[F[:,0]],axis=1) for v,F,_ in meshes])
+        median_edge=float(np.median(edge_lengths[edge_lengths>1e-7]))
+        def crossing_witness():
+            hits=[];count=0
+            for v,F,old in meshes:
+                current=self.transform(v).astype('f4');pairs=set(map(tuple,_nonadjacent(current,F).tolist()))-old
+                count+=len(pairs)
+                if pairs:hits.append(v[F[np.unique(np.asarray(sorted(pairs)).ravel())]].reshape(-1,3))
+            return count,(np.vstack(hits) if hits else np.empty((0,3)))
+        initial,hits=crossing_witness()
+        if not initial:return {"status":"native_skin_valid","introduced_pairs":0}
+        # Expand the pre-existing terminal affine region only if an actual
+        # skin witness demands it; source pose itself is never changed.
+        try:
+            for _ in range(3):
+                frames=dict(self.toe_frames);self.toe_frames={}
+                for sign,(A0,o0,lo0,hi0) in sorted(old_frames.items()):
+                    witness=hits[hits[:,0]*sign>0];pts=vertices[vertices[:,0]*sign>0]
+                    if not len(witness):
+                        self.toe_frames[sign]=frames.get(sign,(A0,o0,lo0,hi0));continue
+                    span=hi0-lo0
+                    end=min(frames.get(sign,(A0,o0,lo0,hi0))[3],float(witness[:,2].min())-.12*span)
+                    start=end-span
+                    # Refuse a non-terminal defect. This is a toe-input
+                    # interpolation certificate, not an arbitrary body fix.
+                    if start<lo0-span*1.5 or len(pts[pts[:,2]>=start])<16:
+                        raise ValueError("Native foot defect is outside the certified terminal region")
+                    region=pts[pts[:,2]>=start];origin=region.mean(0)
+                    basis=np.c_[region-origin,np.ones(len(region))]
+                    A=np.linalg.lstsq(basis,self.transform(region),rcond=None)[0]
+                    if np.linalg.det(A[:3])<=0:raise ValueError("Native terminal affine map would fold")
+                    self.toe_frames[sign]=(A,origin,start,end)
+                self.jacobian(vertices)
+                deviation=float(np.linalg.norm(self.transform(vertices)-original,axis=1).max(initial=0))
+                if deviation>median_edge+1e-6:raise ValueError("Native terminal field would exceed one native edge of deformation")
+                count,hits=crossing_witness()
+                if not count:return {"status":"native_skin_valid_expanded_terminal_region","prior_new_pairs":initial,"introduced_pairs":0,"maximum_input_difference_mm":deviation*1000}
+            raise ValueError("Native terminal region still introduces self-crossings")
+        except (ValueError,np.linalg.LinAlgError):
+            self.toe_frames=old_frames
+            raise
+
     def jacobian(self, positions, side="target"):
         v=np.asarray(positions,dtype=float)
         eps=1e-4
@@ -302,7 +369,10 @@ def detect(spec, original, body_meshes):
     # Positive differential everywhere on both catalogue skins.  The
     # native mesh is checked again before export and at the byte-level graft.
     pose.jacobian(source["V"],side="source");pose.jacobian(target["V"])
-    evidence=dict(source_vertices=len(neutral),uv_weight_match_fraction=float(valid.mean()),
+    target_path=(spec.get("target_body_glbs") or {}).get("Feet") or spec.get("_native_foot_pose_target_glb")
+    from .production_spec import anatomical_support_materials
+    native_certification=pose.certify_native_terminal_region(target_path,anatomical_support_materials(target,"body"))
+    evidence=dict(native_terminal_certificate=native_certification,source_vertices=len(neutral),uv_weight_match_fraction=float(valid.mean()),
                   max_pose_mm=float(magnitude.max()*1000),heldout_p95_mm=float(np.percentile(held,95)*1000),
                   heldout_max_mm=float(max(held)*1000),target_frame_mode="normalized_native" if frames else "same_chart")
     return pose,evidence

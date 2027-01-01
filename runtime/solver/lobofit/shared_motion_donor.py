@@ -105,7 +105,8 @@ def qualify(domains,current,source_skin,target_skin,retained_source,retained_tar
         # or absent combined proposal still leaves that baseline untouched.
         proposal={k:proposal.get(k,current.get(k,d['WT']))for k,d in domains.items()}
         proposal={k:w for k,w in proposal.items()if not np.array_equal(w,domains[k]['WT'])}
-    if not proposal and geometry_sink is None:return {},report
+    # Audit the original weights even when no proposed correction exists.
+    # The production caller must leave geometry_sink unset.
     if progress:progress(f'Whole anatomical motion field: {sum(int(np.any(w!=domains[k]["WT"],axis=1).sum())for k,w in proposal.items())} native weight rows in {len(proposal)} domains.')
     valid,validity=select(poses,retained_source,retained_target,source_rig,target_rig,
                           source_names,target_names,progress=progress)

@@ -86,7 +86,10 @@ public static class CharacterRaceCatalog
     }
 
     public static bool BodySupports(BodyVariantInfo variant, string targetRaceCode)
-        => ResolveBodyPayloadRace(variant, targetRaceCode) is not null;
+        => ResolveBodyPayloadRace(variant, targetRaceCode) is { } payloadRace
+           && (FromCode(targetRaceCode)?.Race == "Lalafell"
+               || (variant.NeutralFittingByPayloadRace is null ? !variant.IsSmallclothesSupport
+                   : variant.NeutralFittingByPayloadRace.TryGetValue(payloadRace, out var allowed) && allowed));
 
     // Ordinary Convert keeps the existing game model/armature. Only the
     // game's compatible shared payloads are valid there, never an arbitrary
@@ -94,22 +97,21 @@ public static class CharacterRaceCatalog
     public static bool StandardBodySupports(BodyVariantInfo variant, string? modelRaceCode)
         => FromCode(modelRaceCode) is { } model
            && variant.SupportsGender(model.Gender)
-           && ResolveBodyPayloadRace(variant, model.Code) is not null;
+           && BodySupports(variant, model.Code);
 
 
     public static bool RequiresSmallclothesTarget(string? sourceGender, CharacterRaceIdentity target, string slot)
         => string.Equals(sourceGender, "Female", StringComparison.OrdinalIgnoreCase)
-           && target.IsMale
+           && target.IsMale && target.Race == "Lalafell"
            && string.Equals(slot, BodySlots.Legs, StringComparison.OrdinalIgnoreCase);
 
     public static bool RequiresSmallclothesSource(CharacterRaceIdentity source, string? targetGender, string slot)
-        => source.IsMale
+        => source.IsMale && source.Race == "Lalafell"
            && string.Equals(targetGender, "Female", StringComparison.OrdinalIgnoreCase)
            && string.Equals(slot, BodySlots.Legs, StringComparison.OrdinalIgnoreCase);
 
     public static bool RequiresCrossSexSmallclothesBridge(CharacterRaceIdentity source, CharacterRaceIdentity target, string slot)
-        => !string.Equals(source.Gender, target.Gender, StringComparison.OrdinalIgnoreCase)
-           && string.Equals(slot, BodySlots.Legs, StringComparison.OrdinalIgnoreCase);
+        => false; // Native anatomy is the shared fitting authority; no sex-specific dense smallclothes proxy.
 
     public static bool RequiresSkeletonProportionRetarget(string? sourceRaceCode, string? targetRaceCode)
         => FromCode(sourceRaceCode) is not null

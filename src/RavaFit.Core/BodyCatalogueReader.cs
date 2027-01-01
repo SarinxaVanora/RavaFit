@@ -50,6 +50,7 @@ public static class BodyCatalogueReader
                     string? canonicalRaceCode = null;
                     var piercingRaceCodes = new List<string>();
                     var rigBones = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+                    var neutralFit = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     if (TryGetProperty(variant, "race_payloads", out var racePayloads) && racePayloads.ValueKind == JsonValueKind.Array)
                     {
                         foreach (var racePayload in racePayloads.EnumerateArray())
@@ -66,9 +67,12 @@ public static class BodyCatalogueReader
                             if (!string.IsNullOrWhiteSpace(raceCode) && !string.IsNullOrWhiteSpace(racePayloadId)
                                 && rigBonesByPayload.TryGetValue(racePayloadId, out var bones))
                                 rigBones[raceCode] = bones;
+                            if (!string.IsNullOrWhiteSpace(raceCode) && !string.IsNullOrWhiteSpace(racePayloadId)
+                                && payloadIndex?.RootElement is { } index && TryGetProperty(index, racePayloadId, out var meta))
+                                neutralFit[raceCode] = IsNeutralAnatomyVariant(variant, meta);
                         }
                     }
-                    variants.Add(new BodyVariantInfo(bodyCollection, bodyId, bodyName, CanonicalSlot(slot.Name), variantId, variantName, Path.GetFullPath(path), payloadId, raceCodes, targetOptionProfileId, canonicalRaceCode, sexes, supportSurface, piercingRaceCodes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), rigBones));
+                    variants.Add(new BodyVariantInfo(bodyCollection, bodyId, bodyName, CanonicalSlot(slot.Name), variantId, variantName, Path.GetFullPath(path), payloadId, raceCodes, targetOptionProfileId, canonicalRaceCode, sexes, supportSurface, piercingRaceCodes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), rigBones, neutralFit));
                 }
             }
         }
@@ -76,6 +80,48 @@ public static class BodyCatalogueReader
         return new BodyLibraryInfo(collection, Path.GetFullPath(path), version, variants);
     }
 
+
+    // Catalogue metadata supplies mesh/material/attribute evidence. Runtime
+    // independently proves any clothing removal on actual native triangles.
+    private static bool IsNeutralAnatomyVariant(JsonElement variant, JsonElement payload)
+    {
+        var text = (GetString(variant, "display_name") ?? "") + " " + (GetString(variant, "id") ?? "");
+        var tokens = System.Text.RegularExpressions.Regex.Split(text.ToLowerInvariant(), @"[^a-z0-9]+").ToHashSet();
+        if (GetString(variant, "support_surface") == "smallclothes") return false;
+        if (!TryGetProperty(payload, "mesh_records", out var records) || records.ValueKind != JsonValueKind.Array)
+            return false;
+        var materials = TryGetProperty(payload, "materials", out var materialNodes) && materialNodes.ValueKind == JsonValueKind.Array
+            ? materialNodes.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString() : null).ToArray()
+            : Array.Empty<string?>();
+        var rows = records.EnumerateArray().ToArray();
+        var hasView = TryGetProperty(variant, "model_view", out var view) && view.ValueKind == JsonValueKind.Object;
+        var excluded = new HashSet<int>();
+        if (hasView && TryGetProperty(view, "exclude_meshes", out var exclusion) && exclusion.ValueKind == JsonValueKind.Array)
+            foreach (var node in exclusion.EnumerateArray()) if (node.TryGetInt32(out var m)) excluded.Add(m);
+        bool skin = false, clothes = false;
+        for (var i = 0; i < rows.Length; i++)
+        {
+            var record = rows[i]; var meshIndex = TryGetProperty(record, "mesh_index", out var mesh) && mesh.TryGetInt32(out var ordinal) ? ordinal : i;
+            if (excluded.Contains(meshIndex)) continue;
+            if (TryGetProperty(record, "index_count", out var count) && count.TryGetInt32(out var triangles) && triangles <= 0) continue;
+            var material = ResolveMeshMaterial(record, i, materials, rows.Length);
+            if (material is null) continue;
+            var basename = material.Replace('\\', '/').Split('/').Last().ToLowerInvariant();
+            skin |= System.Text.RegularExpressions.Regex.IsMatch(basename, @"^mt_c[0-9]{4}b[0-9]{4}_.+\.mtrl$")
+                    && !basename.EndsWith("_h.mtrl") && !new[]{"pube","nail","hair","pierc"}.Any(basename.Contains);
+            clothes |= System.Text.RegularExpressions.Regex.IsMatch(basename, @"^mt_c[0-9]{4}e0000_.+\.mtrl$");
+        }
+        if (!skin) return false;
+        if (clothes && tokens.Overlaps(new[]{"sfw","underwear","briefs","boxers","smallclothes"})) return false;
+        var joints = GetStringArray(payload, "joint_names");
+        var anatomyState = joints.Any(x => System.Text.RegularExpressions.Regex.IsMatch(x.ToLowerInvariant(), @"(penis|kokan|chinko|chinchin|dick|shaft|cock|genital)"));
+        var state = tokens.Overlaps(new[]{"erect","erection","hard","aroused","boner"});
+        // An authored non-neutral variant state must not be offered, even if
+        // its underlying skin is complete. State words are corroborated by skin
+        // and either named genital controls or direct genital naming.
+        if (state && (tokens.Overlaps(new[]{"erect","erection","aroused","boner"}) || anatomyState || tokens.Overlaps(new[]{"penis","cock","dick","shaft","genital","nsfw"}))) return false;
+        return true;
+    }
 
     private static JsonDocument? ReadOptionalJson(ZipArchive archive, string name)
     {

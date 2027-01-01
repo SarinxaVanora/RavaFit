@@ -263,18 +263,18 @@ public sealed class BodyCatalogueTests
         var maleHighlander = CharacterRaceCatalog.FromCode("0301")!;
         var femaleHighlander = CharacterRaceCatalog.FromCode("0401")!;
 
-        Assert.True(CharacterRaceCatalog.RequiresSmallclothesTarget("Female", maleHighlander, BodySlots.Legs));
+        Assert.False(CharacterRaceCatalog.RequiresSmallclothesTarget("Female", maleHighlander, BodySlots.Legs));
         Assert.False(CharacterRaceCatalog.RequiresSmallclothesTarget("Male", maleHighlander, BodySlots.Legs));
         Assert.False(CharacterRaceCatalog.RequiresSmallclothesTarget("Female", maleHighlander, BodySlots.Chest));
         Assert.False(CharacterRaceCatalog.RequiresSmallclothesTarget("Male", femaleHighlander, BodySlots.Legs));
 
-        Assert.True(CharacterRaceCatalog.RequiresSmallclothesSource(maleHighlander, "Female", BodySlots.Legs));
+        Assert.False(CharacterRaceCatalog.RequiresSmallclothesSource(maleHighlander, "Female", BodySlots.Legs));
         Assert.False(CharacterRaceCatalog.RequiresSmallclothesSource(maleHighlander, "Male", BodySlots.Legs));
         Assert.False(CharacterRaceCatalog.RequiresSmallclothesSource(maleHighlander, "Female", BodySlots.Chest));
         Assert.False(CharacterRaceCatalog.RequiresSmallclothesSource(femaleHighlander, "Male", BodySlots.Legs));
 
-        Assert.True(CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(femaleHighlander, maleHighlander, BodySlots.Legs));
-        Assert.True(CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(maleHighlander, femaleHighlander, BodySlots.Legs));
+        Assert.False(CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(femaleHighlander, maleHighlander, BodySlots.Legs));
+        Assert.False(CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(maleHighlander, femaleHighlander, BodySlots.Legs));
         Assert.False(CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(maleHighlander, maleHighlander, BodySlots.Legs));
         Assert.False(CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(femaleHighlander, maleHighlander, BodySlots.Chest));
     }

@@ -274,7 +274,7 @@ def _qualify_batch_weights(rows,sources,fitted,changed,progress=None):
                 _,parts,_=mesh_domains(rows[k[0]][3],k[1])
                 caps[k]=min(4*sum(j is not None for j in part.joints_accessors)for part in parts)
             shared,shared_report=qualify(domains,current,S,T,retained_source,retained_target,
-                src,dst,sn,tn,poses,lambda k:caps[k],progress=progress,combined=True,geometry_sink=changed.update)
+                src,dst,sn,tn,poses,lambda k:caps[k],progress=progress,combined=True)
             if shared:final.update(shared)
         except (ValueError,KeyError,IndexError,np.linalg.LinAlgError) as ex:
             shared_report={"status":"unavailable","reason":str(ex)}
@@ -290,7 +290,7 @@ def _qualify_batch_weights(rows,sources,fitted,changed,progress=None):
         if caps and retained_source and retained_target:
             try:
                 shared,shared_report=qualify(domains,current,S,T,retained_source,retained_target,
-                    src,dst,sn,tn,poses,lambda k:caps[k],progress=progress,geometry_sink=changed.update)
+                    src,dst,sn,tn,poses,lambda k:caps[k],progress=progress)
                 final.update(shared)
             except (ValueError,KeyError,IndexError,np.linalg.LinAlgError) as ex:
                 shared_report={"status":"unavailable","reason":str(ex)}
@@ -355,7 +355,7 @@ def reconcile(batch,export):
             if p not in retained and not report.get("source_contains_body",True) and not report.get("fit_only",True):
                 rows[p]=(*row[:-1],peer)
     if any(row[-1] is None for row in rows.values()):return False
-    from .native_clearance_gate import aggregate_clearance
+    from .native_clearance_gate import aggregate_clearance,clearance_preview_allowed
     evidence=[]
     for row in rows.values():
         geom=row[4].get("solve",{}).get("geometry_review",{})
@@ -363,18 +363,20 @@ def reconcile(batch,export):
         for name,r in geom.get("meshes",{}).items():
             evidence.append(native.get(name,{}).get("native_qualification") or r.get("native_qualification") or r.get("source_qualification"))
     combined=aggregate_clearance(evidence)
-    if combined["status"]=="failed":raise ValueError("RavaFit cumulative outfit clearance exceeds the quality margin")
+    if combined["status"]=="failed":
+        if not clearance_preview_allowed(combined,all(row.get("allow_clearance_preview") is True for row in batch.values())):
+            raise ValueError("RavaFit cumulative outfit clearance exceeds the quality margin")
+        warning="PREVIEW ONLY: whole-outfit clearance failed: "+combined.get("reason","")
+        for row in rows.values():
+            row[4]["quality_qualified"]=False
+            row[4].setdefault("warnings",[]).append(warning)
+        print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
     all_pairs=cross_domain_edges(sources)
     pairs=[pair for pair in all_pairs if pair[0][0]!=pair[2][0]]
     groups=seam_groups(pairs,sources)
     changed={};chosen_radius=None
     if pairs and not all(np.linalg.norm(fitted[a]["V"][i]-fitted[b]["V"][j])<=1e-7 for a,i,b,j in pairs):
-        body=np.vstack([row[-1] for row in rows.values()])
-        changed,chosen_radius=_choose_join(sources,fitted,pairs,groups,
-            {p:row[-1] for p,row in rows.items()},body,
-            lambda proposed:_narrow_join_motion_safe(rows,fitted,proposed,batch,export))
-        if changed is None:
-            raise ValueError("Cannot preserve the source cross-model garment seam without creating new intersections")
+        raise ValueError("Unified fit did not preserve a certified source seam; no post-fit geometry change is permitted")
     seam_changed=set(changed)
     # All geometry fitting and source-relative layer clearance already ran
     # once in the shared authored driver, before native export. Do not fit
@@ -400,6 +402,8 @@ def reconcile(batch,export):
         motion_report={"status":"native_baseline_preserved","reason":str(ex)}
         for row in rows.values():row[4].setdefault("warnings",[]).append(warning)
         print(f"[LoBoFit] WARNING: {warning}",file=sys.stderr,flush=True)
+    if changed:
+        raise ValueError("Motion qualification attempted to change locked fitted geometry")
     if not changed and not weight_changes:
         for _,rep,_,_,report,_ in rows.values():
             report["solve"]["whole_outfit_motion"]=motion_report
@@ -423,6 +427,8 @@ def reconcile(batch,export):
             export._patch_positions_and_detach_body(out,stage,pos,skin,set())
             checked=export.GLB(stage)
             for n,v in pos.items():
+                if not np.array_equal(v,dst.data(n)["V"].astype(np.float32)):
+                    raise ValueError("Motion qualification changed fitted geometry")
                 if not np.array_equal(checked.data(n)["V"].astype(np.float32),v):raise ValueError("Cross-model seam export changed position storage")
                 if (p,n) not in weight_changes and not np.array_equal(checked.data(n)["W"],dst.data(n)["W"]):raise ValueError("Cross-model seam export changed authored skinning")
                 if (p,n) in weight_changes and (not np.isfinite(checked.data(n)["W"]).all()or not np.allclose(checked.data(n)["W"],weight_changes[p,n],atol=(1./255)+1e-6)):

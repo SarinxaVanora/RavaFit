@@ -72,7 +72,7 @@ function Sync-RavaFitRuntimeCode([string]$Target) {
 
     # Refresh the complete runtime code tree, not just changed files: a retired
     # module must never survive a warm-cache refresh.
-    foreach ($oldCode in @($solverTarget, $b14Target)) {
+    foreach ($oldCode in @($solverTarget, $rbodyTarget, $b14Target)) {
         if (Test-Path -LiteralPath $oldCode) { Remove-Item -LiteralPath $oldCode -Recurse -Force }
     }
     New-Item -ItemType Directory -Force -Path $solverTarget, $rbodyTarget, $b14Target | Out-Null
@@ -87,15 +87,17 @@ function Sync-RavaFitRuntimeCode([string]$Target) {
         }
     Copy-Item -LiteralPath (Join-Path $solverSource 'lobofit\reference\LICENSE') -Destination (Join-Path $solverTarget 'lobofit\reference\LICENSE') -Force
 
-    foreach ($name in @(
-        'rbody_v3_loader.py',
-        'rbody_b14_adapter.py',
-        'prepare_b14_rbody_cache.py',
-        'body_rig_audit.py',
-        'rbody_v3_core.py',
-        'target_anatomy_view.py'
-    )) {
-        Copy-Item -LiteralPath (Join-Path $RepoRoot "runtime\rbody\$name") -Destination (Join-Path $rbodyTarget $name) -Force
+    # Like solver modules, RBODY modules are one runtime package. Copy
+    # its complete production Python source tree on both cold and warm builds.
+    $rbodySource = Join-Path $RepoRoot 'runtime\rbody'
+    $rbodyFiles = @(Get-ChildItem -LiteralPath $rbodySource -Recurse -Force -File -Filter '*.py' |
+        Where-Object { $_.FullName -notmatch '[\\/](?:__pycache__|tests?)[\\/]' -and $_.Name -notlike 'test_*.py' })
+    if ($rbodyFiles.Count -eq 0) { throw "RBODY runtime source directory contains no Python modules: $rbodySource" }
+    foreach ($source in $rbodyFiles) {
+        $relative = $source.FullName.Substring($rbodySource.Length).TrimStart('\', '/')
+        $destination = Join-Path $rbodyTarget $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath $source.FullName -Destination $destination -Force
     }
 
     foreach ($name in @(

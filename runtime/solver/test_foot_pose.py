@@ -24,7 +24,14 @@ def heeled_surface():
     v=np.array(v);u=np.clip((.15-v[:,1])/.09,0,1)
     d=np.zeros_like(v)
     d[:,1]=-.052*u*u;d[:,2]=-.046*u*u
-    body=dict(V=v,F=np.array(faces),UV=np.array(uv),W=np.array(weights),
+    # Provide the actual fixture normals now required by native anatomical
+    # material certification (not an invented production fallback).
+    F=np.array(faces)
+    nrm=np.zeros_like(v)
+    fn=np.cross(v[F[:,1]]-v[F[:,0]],v[F[:,2]]-v[F[:,0]])
+    for k in range(3):np.add.at(nrm,F[:,k],fn)
+    nrm/=np.maximum(np.linalg.norm(nrm,axis=1)[:,None],1e-12)
+    body=dict(V=v,F=F,N=nrm,UV=np.array(uv),W=np.array(weights),
               joint_names=["j_asi_d_l","j_asi_d_r"],material="/skin.mtrl")
     body["mesh_records"]=[dict(material="/skin.mtrl",face_offset=0,face_count=len(faces),
                                vertex_offset=0,vertex_count=len(v))]

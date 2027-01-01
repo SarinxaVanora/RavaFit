@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Dalamud.Plugin.Services;
 using RavaFit.Core.Models;
 using RavaFit.Core.Conversion;
@@ -28,8 +29,10 @@ internal sealed class ConversionService
     }
 
 
-    private sealed record TargetBodyArtifacts(Dictionary<string, string> Glbs, Dictionary<string, string> Mdls);
-    private sealed record TargetBodyArtifact(string Glb, string Mdl);
+    private sealed record SharedPayloadRig([property: JsonPropertyName("canonical_glb")] string CanonicalGlb,
+        [property: JsonPropertyName("actor_glb")] string ActorGlb);
+    private sealed record TargetBodyArtifacts(Dictionary<string, string> Glbs, Dictionary<string, string> Mdls, Dictionary<string, SharedPayloadRig> SharedRigs);
+    private sealed record TargetBodyArtifact(string Glb, string Mdl, string PayloadRace, SharedPayloadRig? Alignment);
     private sealed record VanillaSourceBodyArtifact(string Glb, string Mdl, string GamePath, string RaceCode);
     private sealed record PreparedOutfitFit(string SpecPath, string SolvedGlb, string FileName, string BuildDetail, Func<JsonElement, Task> BuildAsync);
 
@@ -283,7 +286,7 @@ internal sealed class ConversionService
         }
     }
 
-    public async Task<V4AppendResult> RunConversionAsync(ConversionRequest request, CancellationToken cancellationToken = default)
+    public async Task<V4AppendResult> RunConversionAsync(ConversionRequest request, CancellationToken cancellationToken = default, bool allowClearancePreview = false)
     {
         await _conversionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -358,6 +361,8 @@ internal sealed class ConversionService
                 ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths, cancellationToken).ConfigureAwait(false)
                 : null;
 
+            var sourceSharedRigs = await PrepareSourceSharedRigsAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths,
+                distinctRigs ? sourceRestGlb : sourceGlb, cancellationToken).ConfigureAwait(false);
             var spec = new
             {
                 game_path = model.GamePath,
@@ -368,7 +373,9 @@ internal sealed class ConversionService
                 source_race_code = modelRaceCode,
                 target_race_code = modelRaceCode,
                 source_body_glbs = vanillaSourceBodies?.ToDictionary(pair => pair.Key, pair => pair.Value.Glb, StringComparer.OrdinalIgnoreCase),
+                shared_payload_rigs = new { source = sourceSharedRigs, target = targetBodies.SharedRigs },
                 target_body_glbs = targetBodies.Glbs,
+                allow_clearance_preview = allowClearancePreview,
                 output_glb = solvedGlb,
                 source_body_mode = useVanillaSourceBody ? "vanilla" : "rbody",
                 support_context = BuildSupportContext(request.SupportContext, modelRaceCode, modelRaceCode),
@@ -379,11 +386,11 @@ internal sealed class ConversionService
                 {
                     slot = s.Slot,
                     source_mode = useVanillaSourceBody ? "vanilla" : "rbody",
-                    source_race_code = useVanillaSourceBody ? vanillaSourceBodies![s.Slot].RaceCode : ResolveBodyRaceCode(s.Source!, modelRaceCode),
-                    target_race_code = ResolveBodyRaceCode(s.Target, modelRaceCode),
+                    source_race_code = modelRaceCode,
+                    target_race_code = modelRaceCode,
                     target_support_surface = s.Target.IsSmallclothesSupport ? "smallclothes" : "body",
-                    source = useVanillaSourceBody || s.Source is null ? null : new { rbody = s.Source!.RBodyPath, body = s.Source!.BodyId, variant = s.Source!.VariantId },
-                    target = new { rbody = s.Target.RBodyPath, body = s.Target.BodyId, variant = s.Target.VariantId },
+                    source = useVanillaSourceBody || s.Source is null ? null : new { rbody = s.Source!.RBodyPath, body = s.Source!.BodyId, variant = s.Source!.VariantId, payload_race_code = ResolveBodyRaceCode(s.Source!, modelRaceCode) },
+                    target = new { rbody = s.Target.RBodyPath, body = s.Target.BodyId, variant = s.Target.VariantId, payload_race_code = ResolveBodyRaceCode(s.Target, modelRaceCode) },
                 }).ToArray(),
             };
             await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
@@ -453,7 +460,7 @@ internal sealed class ConversionService
     }
 
 
-    public async Task<IReadOnlyList<V4AppendResult>> RunOutfitConversionAsync(IReadOnlyList<ConversionRequest> requests, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<V4AppendResult>> RunOutfitConversionAsync(IReadOnlyList<ConversionRequest> requests, CancellationToken cancellationToken = default, bool allowClearancePreview = false)
     {
         await _conversionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var generatedFiles = new List<GeneratedModelFile>();
@@ -563,6 +570,8 @@ internal sealed class ConversionService
                     ? await PrepareVanillaSourceBodiesAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths, cancellationToken).ConfigureAwait(false)
                     : null;
 
+                var sourceSharedRigs = await PrepareSourceSharedRigsAsync(slots, work, modelRaceCode, estOverrides, sourceSkeletonPaths,
+                    distinctRigs ? sourceRestGlb : sourceGlb, cancellationToken).ConfigureAwait(false);
                 var spec = new
                 {
                     game_path = model.GamePath,
@@ -573,7 +582,9 @@ internal sealed class ConversionService
                     source_race_code = modelRaceCode,
                     target_race_code = modelRaceCode,
                     source_body_glbs = vanillaSourceBodies?.ToDictionary(pair => pair.Key, pair => pair.Value.Glb, StringComparer.OrdinalIgnoreCase),
+                    shared_payload_rigs = new { source = sourceSharedRigs, target = targetBodies.SharedRigs },
                     target_body_glbs = targetBodies.Glbs,
+                    allow_clearance_preview = allowClearancePreview,
                     output_glb = solvedGlb,
                     source_body_mode = useVanillaSourceBody ? "vanilla" : "rbody",
                     support_context = BuildSupportContext(itemRequest.SupportContext, modelRaceCode, modelRaceCode),
@@ -584,11 +595,11 @@ internal sealed class ConversionService
                     {
                         slot = slot.Slot,
                         source_mode = useVanillaSourceBody ? "vanilla" : "rbody",
-                        source_race_code = useVanillaSourceBody ? vanillaSourceBodies![slot.Slot].RaceCode : ResolveBodyRaceCode(slot.Source!, modelRaceCode),
-                        target_race_code = ResolveBodyRaceCode(slot.Target, modelRaceCode),
+                        source_race_code = modelRaceCode,
+                        target_race_code = modelRaceCode,
                         target_support_surface = slot.Target.IsSmallclothesSupport ? "smallclothes" : "body",
-                        source = useVanillaSourceBody || slot.Source is null ? null : new { rbody = slot.Source!.RBodyPath, body = slot.Source!.BodyId, variant = slot.Source!.VariantId },
-                        target = new { rbody = slot.Target.RBodyPath, body = slot.Target.BodyId, variant = slot.Target.VariantId },
+                        source = useVanillaSourceBody || slot.Source is null ? null : new { rbody = slot.Source!.RBodyPath, body = slot.Source!.BodyId, variant = slot.Source!.VariantId, payload_race_code = ResolveBodyRaceCode(slot.Source!, modelRaceCode) },
+                        target = new { rbody = slot.Target.RBodyPath, body = slot.Target.BodyId, variant = slot.Target.VariantId, payload_race_code = ResolveBodyRaceCode(slot.Target, modelRaceCode) },
                     }).ToArray(),
                 };
                 await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
@@ -681,7 +692,7 @@ internal sealed class ConversionService
         }
     }
 
-    public async Task<IReadOnlyList<V4AppendResult>> RunRaceSwapOutfitConversionAsync(IReadOnlyList<RaceSwapConversionRequest> requests, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<V4AppendResult>> RunRaceSwapOutfitConversionAsync(IReadOnlyList<RaceSwapConversionRequest> requests, CancellationToken cancellationToken = default, bool allowClearancePreview = false)
     {
         await _conversionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var generatedFiles = new List<GeneratedModelFile>();
@@ -845,6 +856,8 @@ internal sealed class ConversionService
                     _log.Information("RavaFit target-native proxy for {Model}: {Count} unavailable anatomical controls remapped.", model.FileName, targetProxyBoneMap.Count);
                 }
 
+                var sourceSharedRigs = await PrepareSourceSharedRigsAsync(slots, work, sourceRaceCode, sourceEstOverrides, sourceSkeletonPaths,
+                    distinctRigs ? sourceRestGlb : sourceGlb, cancellationToken).ConfigureAwait(false);
                 var spec = new
                 {
                     game_path = targetGamePath,
@@ -856,7 +869,9 @@ internal sealed class ConversionService
                     source_race_code = sourceRaceCode,
                     target_race_code = targetIdentity.Code,
                     support_context = BuildSupportContext(itemRequest.SupportContext, sourceRaceCode, targetIdentity.Code),
+                    shared_payload_rigs = new { source = sourceSharedRigs, target = targetBodies.SharedRigs },
                     target_body_glbs = targetBodies.Glbs,
+                    allow_clearance_preview = allowClearancePreview,
                     output_glb = solvedGlb,
                     source_contains_body = sourceContainsBody,
                     transplant_target_body = transplantTargetBody,
@@ -864,13 +879,12 @@ internal sealed class ConversionService
                     slots = slots.Select(slot => new
                     {
                         slot = slot.Slot,
-                        source_race_code = ResolveRaceSwapBodyRaceCode(slot.Source!, sourceRaceCode),
-                        target_race_code = ResolveRaceSwapBodyRaceCode(slot.Target, targetIdentity.Code),
+                        source_race_code = sourceRaceCode,
+                        target_race_code = targetIdentity.Code,
                         source_support_surface = slot.Source!.IsSmallclothesSupport ? "smallclothes" : "body",
                         target_support_surface = slot.Target.IsSmallclothesSupport ? "smallclothes" : "body",
-                        cross_sex_smallclothes_bridge = CharacterRaceCatalog.RequiresCrossSexSmallclothesBridge(CharacterRaceCatalog.FromCode(sourceRaceCode)!, targetIdentity, slot.Slot),
-                        source = new { rbody = slot.Source!.RBodyPath, body = slot.Source!.BodyId, variant = slot.Source!.VariantId },
-                        target = new { rbody = slot.Target.RBodyPath, body = slot.Target.BodyId, variant = slot.Target.VariantId },
+                        source = new { rbody = slot.Source!.RBodyPath, body = slot.Source!.BodyId, variant = slot.Source!.VariantId, payload_race_code = ResolveRaceSwapBodyRaceCode(slot.Source!, sourceRaceCode) },
+                        target = new { rbody = slot.Target.RBodyPath, body = slot.Target.BodyId, variant = slot.Target.VariantId, payload_race_code = ResolveRaceSwapBodyRaceCode(slot.Target, targetIdentity.Code) },
                     }).ToArray(),
                 };
                 await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
@@ -1073,6 +1087,92 @@ internal sealed class ConversionService
             throw new InvalidDataException($"Rebuilt target MDL contains unsupported bones: {string.Join(", ", remaining.Take(12))}.");
     }
 
+    private async Task<SharedPayloadRig?> AlignNativeSharedBodyAsync(string mdl, string glb, string payloadPath, string actorPath,
+        string payloadRace, string actorRace, IReadOnlyList<EstSkeletonOverride> est, IReadOnlyList<string> actorPaths, CancellationToken token)
+    {
+        if (payloadRace == actorRace) return null;
+        var canonical = Path.ChangeExtension(glb, ".canonical.glb");
+        var actorBind = Path.ChangeExtension(glb, ".actor-bind.glb");
+        var aligned = Path.ChangeExtension(mdl, ".aligned.mdl");
+        File.Move(glb, actorBind, true);
+        await ExportCanonicalSharedRigAsync(mdl, payloadPath, canonical, payloadRace, actorRace, actorPaths, token).ConfigureAwait(false);
+        using var preparation = await _solver.CallAsync("prepare_shared_payload", new
+        {
+            raw_mdl = mdl, canonical_glb = canonical, actor_glb = actorBind, output_mdl = aligned,
+            payload_race = payloadRace, actor_race = actorRace,
+        }, token).ConfigureAwait(false);
+        if (!preparation.RootElement.GetProperty("ok").GetBoolean()) throw new InvalidDataException("Shared native body alignment failed.");
+        File.Move(aligned, mdl, true);
+        if (preparation.RootElement.GetProperty("reexport_required").GetBoolean())
+            await _bridge.ExportAsync(new ModelExportRequest(actorPath, mdl, glb, est, actorPaths), token).ConfigureAwait(false);
+        else File.Copy(actorBind, glb, true);
+        using var verification = await _solver.CallAsync("verify_shared_payload",
+            new { native_mdl = mdl, aligned_glb = glb, expected_actor_glb = actorBind }, token).ConfigureAwait(false);
+        if (!verification.RootElement.GetProperty("ok").GetBoolean()) throw new InvalidDataException("Aligned native body and bridge export disagree.");
+        return new SharedPayloadRig(canonical, actorBind);
+    }
+
+    private async Task ExportCanonicalSharedRigAsync(string mdl, string modelPath, string canonicalGlb, string payloadRace,
+        string actorRace, IReadOnlyList<string> actorPaths, CancellationToken token)
+    {
+        var payloadPath = CharacterRaceCatalog.RewriteHumanRaceCode(modelPath, payloadRace);
+        var canonical = new ModelExportRequest(payloadPath, mdl, canonicalGlb, Array.Empty<EstSkeletonOverride>());
+        var paths = _bridge.ResolveSharedPayloadSkeletonPaths(canonical, actorRace, payloadRace, actorPaths);
+        await _bridge.ExportAsync(canonical with { SkeletonPathsOverride = paths }, token).ConfigureAwait(false);
+    }
+
+    private static string? SharedFallbackRace(string actorRace)
+        => actorRace == "1201" ? "1101" : CharacterRaceCatalog.FromCode(actorRace)?.MidlanderFallbackCode;
+
+    private async Task<SharedPayloadRig> PrepareSharedRigEvidenceAsync(BodyVariantInfo body, string actorRace, string payloadRace,
+        string work, string prefix, IReadOnlyList<string> actorPaths, string actorGlb, CancellationToken token)
+    {
+        var seedRace = ResolveBodyRaceCode(body, actorRace)
+            ?? throw new InvalidOperationException("Body has no compatible native payload.");
+        var mdl = Path.Combine(work, $"{prefix}-{payloadRace}.mdl");
+        using var extracted = await _solver.CallAsync("extract_payload", new
+        {
+            rbody = body.RBodyPath, body = body.BodyId, slot = body.Slot, variant = body.VariantId,
+            race_code = seedRace, destination = mdl
+        }, token).ConfigureAwait(false);
+        var modelPath = extracted.RootElement.GetProperty("target_path").GetString()
+            ?? throw new InvalidDataException("Body payload lacks a native model path.");
+        var canonical = Path.Combine(work, $"{prefix}-{payloadRace}.glb");
+        await ExportCanonicalSharedRigAsync(mdl, modelPath, canonical, payloadRace, actorRace, actorPaths, token).ConfigureAwait(false);
+        return new SharedPayloadRig(canonical, actorGlb);
+    }
+
+    private async Task<Dictionary<string, SharedPayloadRig>> PrepareSourceSharedRigsAsync(IReadOnlyList<SlotConversionSelection> slots,
+        string work, string actorRace, IReadOnlyList<EstSkeletonOverride> est, IReadOnlyList<string> actorPaths, string actorGlb, CancellationToken token)
+    {
+        var rigs = new Dictionary<string, SharedPayloadRig>(StringComparer.OrdinalIgnoreCase);
+        var sources = slots.Select(slot => slot.Source).OfType<BodyVariantInfo>().ToArray();
+        foreach (var body in sources)
+        {
+            var payload = ResolveBodyRaceCode(body, actorRace);
+            if (payload is null || payload == actorRace || rigs.ContainsKey(payload)) continue;
+            rigs[payload] = await PrepareSharedRigEvidenceAsync(body, actorRace, payload, work, "source-payload", actorPaths, actorGlb, token).ConfigureAwait(false);
+        }
+        var fallback = SharedFallbackRace(actorRace);
+        if (sources.Length > 0 && slots.Count < 4 && fallback is not null && fallback != actorRace && !rigs.ContainsKey(fallback))
+        {
+            try { rigs[fallback] = await PrepareSharedRigEvidenceAsync(sources[0], actorRace, fallback, work, "source-support", actorPaths, actorGlb, token).ConfigureAwait(false); }
+            catch (Exception e) when (e is not OperationCanceledException)
+            { _log.Debug("No verified source shared-body support for c{Race}: {Reason}", fallback, e.Message); }
+        }
+        return rigs;
+    }
+
+    private async Task AddOptionalTargetSharedRigAsync(Dictionary<string, SharedPayloadRig> rigs, IReadOnlyList<SlotConversionSelection> slots,
+        string work, string actorRace, IReadOnlyList<EstSkeletonOverride> est, IReadOnlyList<string> actorPaths, Dictionary<string, string> actorGlbs, CancellationToken token)
+    {
+        var fallback = SharedFallbackRace(actorRace);
+        if (slots.Count == 0 || slots.Count >= 4 || fallback is null || fallback == actorRace || rigs.ContainsKey(fallback)) return;
+        try { rigs[fallback] = await PrepareSharedRigEvidenceAsync(slots[0].Target, actorRace, fallback, work, "target-support", actorPaths, actorGlbs[slots[0].Slot], token).ConfigureAwait(false); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        { _log.Debug("No verified target shared-body support for c{Race}: {Reason}", fallback, e.Message); }
+    }
+
     private async Task<TargetBodyArtifacts> PrepareRaceSwapTargetBodiesAsync(IReadOnlyList<SlotConversionSelection> slots, string work, string targetRaceCode, IReadOnlyList<EstSkeletonOverride> targetEstOverrides, IReadOnlyList<string> targetSkeletonPaths, Dictionary<string, TargetBodyArtifact>? reuseCache, CancellationToken cancellationToken)
     {
         var duplicate = slots.GroupBy(x => x.Slot, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Count() > 1);
@@ -1081,6 +1181,7 @@ internal sealed class ConversionService
 
         var targetBodyGlbs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var targetBodyMdls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var sharedRigs = new Dictionary<string, SharedPayloadRig>(StringComparer.OrdinalIgnoreCase);
         foreach (var selection in slots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1094,6 +1195,7 @@ internal sealed class ConversionService
             {
                 targetBodyGlbs.Add(selection.Slot, cached.Glb);
                 targetBodyMdls.Add(selection.Slot, cached.Mdl);
+                if (cached.Alignment is not null) sharedRigs[cached.PayloadRace] = cached.Alignment;
                 continue;
             }
 
@@ -1116,11 +1218,15 @@ internal sealed class ConversionService
             await _bridge.ExportAsync(new ModelExportRequest(targetGamePath, targetBodyMdl, targetBodyGlb, targetEstOverrides, targetSkeletonPaths), cancellationToken).ConfigureAwait(false);
             if (!File.Exists(targetBodyGlb) || new FileInfo(targetBodyGlb).Length == 0)
                 throw new InvalidDataException($"Model bridge did not produce the {selection.Slot} target-body GLB.");
+            var alignment = await AlignNativeSharedBodyAsync(targetBodyMdl, targetBodyGlb, targetPathNode.GetString()!, targetGamePath,
+                effectiveRaceCode, targetRaceCode, targetEstOverrides, targetSkeletonPaths, cancellationToken).ConfigureAwait(false);
+            if (alignment is not null) sharedRigs[effectiveRaceCode] = alignment;
             targetBodyGlbs.Add(selection.Slot, targetBodyGlb);
             targetBodyMdls.Add(selection.Slot, targetBodyMdl);
-            if (reuseCache is not null) reuseCache[cacheKey] = new TargetBodyArtifact(targetBodyGlb, targetBodyMdl);
+            if (reuseCache is not null) reuseCache[cacheKey] = new TargetBodyArtifact(targetBodyGlb, targetBodyMdl, effectiveRaceCode, alignment);
         }
-        return new TargetBodyArtifacts(targetBodyGlbs, targetBodyMdls);
+        await AddOptionalTargetSharedRigAsync(sharedRigs, slots, work, targetRaceCode, targetEstOverrides, targetSkeletonPaths, targetBodyGlbs, cancellationToken).ConfigureAwait(false);
+        return new TargetBodyArtifacts(targetBodyGlbs, targetBodyMdls, sharedRigs);
     }
 
     private static string? ResolveRaceSwapBodyRaceCode(BodyVariantInfo variant, string targetRaceCode)
@@ -1146,7 +1252,10 @@ internal sealed class ConversionService
             await File.WriteAllBytesAsync(sourceBodyMdl, resource.Data, cancellationToken).ConfigureAwait(false);
 
             // Use complete XIV body support for fitting; outfit fragments only control replacement.
-            await _bridge.ExportAsync(new ModelExportRequest(gamePath, sourceBodyMdl, sourceBodyGlb, estOverrides, skeletonPaths), cancellationToken).ConfigureAwait(false);
+            var actorPath = CharacterRaceCatalog.RewriteHumanRaceCode(gamePath, modelRaceCode);
+            await _bridge.ExportAsync(new ModelExportRequest(actorPath, sourceBodyMdl, sourceBodyGlb, estOverrides, skeletonPaths), cancellationToken).ConfigureAwait(false);
+            await AlignNativeSharedBodyAsync(sourceBodyMdl, sourceBodyGlb, gamePath, actorPath, sourceRaceCode, modelRaceCode,
+                estOverrides, skeletonPaths, cancellationToken).ConfigureAwait(false);
             if (!File.Exists(sourceBodyGlb) || new FileInfo(sourceBodyGlb).Length == 0)
                 throw new InvalidDataException($"Model bridge did not produce the vanilla {slot} source-body GLB.");
 
@@ -1194,18 +1303,20 @@ internal sealed class ConversionService
 
         var targetBodyGlbs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var targetBodyMdls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var sharedRigs = new Dictionary<string, SharedPayloadRig>(StringComparer.OrdinalIgnoreCase);
         foreach (var selection in slots)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var safeSlot = selection.Slot.ToLowerInvariant();
-            var targetRaceCode = ResolveBodyRaceCode(selection.Target, modelRaceCode);
-            var cacheKey = BuildTargetBodyArtifactCacheKey(selection, targetRaceCode, estOverrides, skeletonPaths);
+            var targetRaceCode = ResolveBodyRaceCode(selection.Target, modelRaceCode) ?? throw new InvalidOperationException("Target body has no compatible payload.");
+            var cacheKey = BuildTargetBodyArtifactCacheKey(selection, $"standard:{modelRaceCode}:{targetRaceCode}", estOverrides, skeletonPaths);
             if (reuseCache is not null && reuseCache.TryGetValue(cacheKey, out var cached)
                 && File.Exists(cached.Mdl) && new FileInfo(cached.Mdl).Length > 0
                 && File.Exists(cached.Glb) && new FileInfo(cached.Glb).Length > 0)
             {
                 targetBodyGlbs.Add(selection.Slot, cached.Glb);
                 targetBodyMdls.Add(selection.Slot, cached.Mdl);
+                if (cached.Alignment is not null) sharedRigs[cached.PayloadRace] = cached.Alignment;
                 _log.Debug("RavaFit reused prepared {Slot} target body {Body}/{Variant} for this outfit transaction.", selection.Slot, selection.Target.BodyName, selection.Target.VariantName);
                 continue;
             }
@@ -1225,17 +1336,21 @@ internal sealed class ConversionService
             if (!targetRoot.TryGetProperty("target_path", out var targetPathNode) || targetPathNode.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(targetPathNode.GetString()))
                 throw new InvalidDataException($"RBODY {selection.Slot} target payload did not provide its original XIV model path.");
 
-            var targetGamePath = targetPathNode.GetString()!;
+            var targetGamePath = CharacterRaceCatalog.RewriteHumanRaceCode(targetPathNode.GetString()!, modelRaceCode);
             // Export every target region against the outfit armature so incompatible skeletons fail cleanly.
             await _bridge.ExportAsync(new ModelExportRequest(targetGamePath, targetBodyMdl, targetBodyGlb, estOverrides, skeletonPaths), cancellationToken).ConfigureAwait(false);
             if (!File.Exists(targetBodyGlb) || new FileInfo(targetBodyGlb).Length == 0)
                 throw new InvalidDataException($"Model bridge did not produce the {selection.Slot} target-body GLB.");
+            var alignment = await AlignNativeSharedBodyAsync(targetBodyMdl, targetBodyGlb, targetPathNode.GetString()!, targetGamePath,
+                targetRaceCode, modelRaceCode, estOverrides, skeletonPaths, cancellationToken).ConfigureAwait(false);
+            if (alignment is not null) sharedRigs[targetRaceCode] = alignment;
             targetBodyGlbs.Add(selection.Slot, targetBodyGlb);
             targetBodyMdls.Add(selection.Slot, targetBodyMdl);
-            if (reuseCache is not null) reuseCache[cacheKey] = new TargetBodyArtifact(targetBodyGlb, targetBodyMdl);
+            if (reuseCache is not null) reuseCache[cacheKey] = new TargetBodyArtifact(targetBodyGlb, targetBodyMdl, targetRaceCode, alignment);
         }
 
-        return new TargetBodyArtifacts(targetBodyGlbs, targetBodyMdls);
+        await AddOptionalTargetSharedRigAsync(sharedRigs, slots, work, modelRaceCode, estOverrides, skeletonPaths, targetBodyGlbs, cancellationToken).ConfigureAwait(false);
+        return new TargetBodyArtifacts(targetBodyGlbs, targetBodyMdls, sharedRigs);
     }
 
     private static string BuildTargetBodyArtifactCacheKey(SlotConversionSelection selection, string? targetRaceCode, IReadOnlyList<EstSkeletonOverride> estOverrides, IReadOnlyList<string> skeletonPaths)
@@ -1294,9 +1409,8 @@ internal sealed class ConversionService
         var identity = CharacterRaceCatalog.FromCode(race);
         var other = CharacterRaceCatalog.FromCode(otherRace);
         if (identity is null || !variant.SupportsGender(identity.Gender)) return false;
-        if (slot == BodySlots.Legs && identity.IsMale && other is not null && !other.IsMale && !variant.IsSmallclothesSupport) return false;
-        return variant.RaceCodes.Contains(race, StringComparer.OrdinalIgnoreCase)
-               || (slot == BodySlots.Feet && race == "1201" && variant.RaceCodes.Contains("1101", StringComparer.OrdinalIgnoreCase));
+        if (CharacterRaceCatalog.RequiresSmallclothesSource(identity, other?.Gender, slot) && !variant.IsSmallclothesSupport) return false;
+        return CharacterRaceCatalog.BodySupports(variant, race);
     }
 
     // These selections are only consulted when a partial body family lacks a
@@ -1307,9 +1421,9 @@ internal sealed class ConversionService
         return new
         {
             source = rows.Where(row => row.Source is not null && _bodies.IsEnabled(row.Source) && CompatibleTemporarySupport(row.Source, row.Slot, sourceRace, targetRace)).Select(row => new
-            { slot = row.Slot, rbody = row.Source!.RBodyPath, body = row.Source.BodyId, variant = row.Source.VariantId }).ToArray(),
+            { slot = row.Slot, rbody = row.Source!.RBodyPath, body = row.Source.BodyId, variant = row.Source.VariantId, payload_race_code = CharacterRaceCatalog.ResolveBodyPayloadRace(row.Source, sourceRace) }).ToArray(),
             target = rows.Where(row => row.Target is not null && _bodies.IsEnabled(row.Target) && CompatibleTemporarySupport(row.Target, row.Slot, targetRace, sourceRace)).Select(row => new
-            { slot = row.Slot, rbody = row.Target!.RBodyPath, body = row.Target.BodyId, variant = row.Target.VariantId }).ToArray(),
+            { slot = row.Slot, rbody = row.Target!.RBodyPath, body = row.Target.BodyId, variant = row.Target.VariantId, payload_race_code = CharacterRaceCatalog.ResolveBodyPayloadRace(row.Target, targetRace) }).ToArray(),
         };
     }
 
@@ -1343,9 +1457,9 @@ internal sealed class ConversionService
                 throw new InvalidOperationException($"{slot.Slot} requires a source body for race/gender swap.");
             _bodies.RequireEnabled(slot.Source);
             _bodies.RequireEnabled(slot.Target);
-            if (!slot.Source.SupportsGender(sourceIdentity.Gender) || ResolveRaceSwapBodyRaceCode(slot.Source, sourceRaceCode) is null)
+            if (!slot.Source.SupportsGender(sourceIdentity.Gender) || !CharacterRaceCatalog.BodySupports(slot.Source, sourceRaceCode))
                 throw new InvalidOperationException($"{slot.Source.BodyName} / {slot.Source.VariantName} is not a {sourceIdentity.Gender.ToLowerInvariant()} source body compatible with c{sourceRaceCode}.");
-            if (!slot.Target.SupportsGender(targetIdentity.Gender) || ResolveRaceSwapBodyRaceCode(slot.Target, targetIdentity.Code) is null)
+            if (!slot.Target.SupportsGender(targetIdentity.Gender) || !CharacterRaceCatalog.BodySupports(slot.Target, targetIdentity.Code))
                 throw new InvalidOperationException($"{slot.Target.BodyName} / {slot.Target.VariantName} is not a {targetIdentity.Gender.ToLowerInvariant()} target body compatible with {targetIdentity.DisplayName}.");
             if (CharacterRaceCatalog.RequiresSmallclothesTarget(sourceIdentity.Gender, targetIdentity, slot.Slot) && !slot.Target.IsSmallclothesSupport)
                 throw new InvalidOperationException($"Female-to-male gender ports require an authored SFW Smallclothes Legs target; {slot.Target.BodyName} / {slot.Target.VariantName} is not marked as one.");

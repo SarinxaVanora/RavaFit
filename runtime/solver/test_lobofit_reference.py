@@ -696,7 +696,8 @@ def test_assembly_extra_slots_are_measured_without_moving_the_guides(monkeypatch
         def reference(self, name, slot, *args, **kwargs):
             return dict(mesh_records=[dict(material=parts[slot], face_offset=0, face_count=1, vertex_offset=0, vertex_count=3)], V=np.zeros((3,3)), F=np.array([[0,1,2]]), N=np.zeros((3,3)), UV=np.zeros((3,2)), W=np.ones((3,1)))
 
-    monkeypatch.setattr(ffxiv, 'get_cached_rbody', lambda _: Library())
+    from lobofit import production_spec
+    monkeypatch.setattr(production_spec, 'reference', lambda row, side: Library().reference(None,row['slot']))
     monkeypatch.setattr(ffxiv, 'avatar', lambda points, surfaces, **kw: SimpleNamespace(parts=surfaces))
     rows = [dict(slot=slot, target=dict(rbody='test', body='model', variant='standard')) for slot in parts]
     spec = dict(slots=rows, assembly=dict(guides=1, guide_slots=['Chest']))

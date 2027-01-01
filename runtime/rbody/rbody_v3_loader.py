@@ -144,11 +144,14 @@ class RBodyV3:
         key=(str(body),str(slot),str(variant),str(race_code))
         if key not in self._target_views:self._target_views[key]=plan(self,body,slot,variant,race_code)
         return self._target_views[key]
-    def reference(self,body,slot,variant,race_code=None,rig_joint_names=None,surface_mode="body",strip_target_clothing=False):
+    def reference(self,body,slot,variant,race_code=None,rig_joint_names=None,surface_mode="body",strip_target_clothing=False,rest_alignment=None):
         pid=self.resolve_payload_id(body,slot,variant,race_code)
         entry=self.entry(body,slot,variant)
         view,clothing_report=self.target_model_view(body,slot,variant,race_code) if strip_target_clothing else (entry.get('model_view'),None)
         d=apply_model_view(self.parsed_payload(pid),view)
+        if rest_alignment:
+            from lobofit.shared_payload_alignment import transform_parsed
+            d=transform_parsed(d,rest_alignment)
         ref=body_surface_view(d,rig_joint_names=rig_joint_names,surface_mode=surface_mode)
         ref['payload_id']=pid;ref['body']=self.body(body)['display_name'];ref['slot']=slot;ref['variant']=entry['display_name'];ref['race_code']=race_code;ref['model_view']=view;ref['target_clothing']=clothing_report;ref['surface_mode']=str(surface_mode or 'body')
         return ref
