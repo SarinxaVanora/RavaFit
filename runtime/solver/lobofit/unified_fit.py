@@ -92,6 +92,16 @@ def objective(z,emit,motion=None):
 
     from .native_structural_assemblies import shared_structure_rows
     B=shared_structure_rows(B,np.asarray(z.get('structural_groups',np.full(len(V),-1)),dtype=int),z.get('structural_fixed'))
+    enable_continuation=bool(z.get('enable_material_continuation',False))
+    chart_authority=np.zeros(len(V))
+    if enable_continuation:
+        from .source_material_local_basis import extend as extend_material_basis
+        B,R,chart_authority=extend_material_basis(B,R,gridV,F,z.get('source_chart_authority',np.zeros(len(V))))
+        if z.get('lock_accepted_continuation',False):
+            B=sparse.diags(chart_authority)@B
+        N=B.shape[1]
+        emit(f'Independent source-connected chart coefficients: {N}; certified material vertices {np.count_nonzero(chart_authority>.01)}')
+    continuation_authority=np.asarray(z.get('continuation_authority',np.zeros(len(V))),dtype=float)
     source=closest_surface(V,S)
     ratio=np.ptp(T.reshape(-1,3),axis=0)[1]/np.ptp(S.reshape(-1,3),axis=0)[1]
     gap=source[2]*ratio
@@ -115,17 +125,27 @@ def objective(z,emit,motion=None):
     ri=hits['ray_ids'].numpy(); fi=hits['primitive_ids'].numpy().astype(int);uv=hits['primitive_uvs'].numpy();dist=hits['t_hit'].numpy()+.00008
     keep=(dist>.0001)&(dist<.04)
     ri,fi,uv,dist=[a[keep] for a in (ri,fi,uv,dist)]
+    from .coverage_chart_authority import source_visible_rays
+    visible=source_visible_rays(z.get('native_S',S),sp,sn,ri,dist,emit)
+    ri,fi,uv,dist=[a[visible] for a in (ri,fi,uv,dist)]
     bary=np.c_[1-uv.sum(1),uv]
     PR=sparse.csr_matrix((bary.ravel(),(np.repeat(np.arange(len(fi)),3),F[fi].ravel())),shape=(len(fi),len(V)))
     QF=np.sum(Q[F[fi]]*bary[:,:,None],axis=1)
-    norm=tn[ri];base_gap=np.einsum('ij,ij->i',QF-tp[ri],norm)*1000
-    goal=np.maximum(dist*ratio,.00015)*1000
+    from .coverage_chart_authority import ray_authority
+    ray_origin,norm,ray_reanchored,ray_goal=ray_authority(V,Q,F,fi,bary,sp,sn,tp,tn,ri,dist,
+        z.get('native_S',S),z.get('native_T',T),body_anchor,body_normal,body_weight,ratio,emit)
+    base_gap=np.einsum('ij,ij->i',QF-ray_origin,norm)*1000
+    goal=ray_goal*1000
     # Original ordered layer spacing enforced at corresponding source ray hits.
     sort=np.lexsort((dist,ri));a,b=sort[:-1],sort[1:]
     keep=(ri[a]==ri[b])&(dist[b]-dist[a]>.00025)
+    # Ordered source layer rays constrain common target charts only. A
+    # broad ray and a source-certified local ray may not share a plane.
+    same=(np.sum(norm[a]*norm[b],axis=1)>.65)&(np.linalg.norm(ray_origin[a]-ray_origin[b],axis=1)<.015)
+    keep&=(~(ray_reanchored[a]|ray_reanchored[b]))|same
     a,b=a[keep],b[keep]
     PLR=PR[b]-PR[a];ln=norm[a]
-    lbase=base_gap[b]-base_gap[a];lgoal=(dist[b]-dist[a])*ratio*1000*.8
+    lbase=np.einsum('ij,ij->i',QF[b]-QF[a],ln)*1000;lgoal=(dist[b]-dist[a])*ratio*1000*.8
     emit(f'Joint fit: {len(V)} vertices, {N} nodes, {len(ids)} contacts, {len(ri)} reverse coverage witnesses, {len(a)} source layer pairs')
     # Actual contact surfaces updated in one nonlinear objective. All terms share
     # source coordinates and are applied simultaneously, no vertex repair after.
@@ -199,7 +219,8 @@ def objective(z,emit,motion=None):
     # finite physical trust radius; unconstrained free fabric remains free.
     from .anatomical_chart_trust import build as build_chart,loss as chart_loss
     PT,tn_chart,w_chart,rt_chart,rn_chart=build_chart(V,F,PV,PQ,source_probe,seed_probe,
-        sample_face,sample_bary,z['registered_body_tri'],SN,TN)
+        sample_face,sample_bary,z['registered_body_tri'],SN,TN,
+        np.concatenate([z[k+'_local_contact_confidence'] for k in names]),body_normal)
     emit(f'Native anatomical chart trust: {PT.shape[0]} source-supported facet rows.')
     # Source-visible facet samples only. Include any true target-near
     # triangle even if it is loose in the source. The near-source target
@@ -222,6 +243,13 @@ def objective(z,emit,motion=None):
     sample_face=sample_face[keep];sample_bary=sample_bary[keep];PQ=PQ[keep]
     PF=sparse.csr_matrix((sample_bary.ravel(),(np.repeat(np.arange(len(sample_face)),3),F[sample_face].ravel())),shape=(len(sample_face),len(V)))
     fgoal=np.minimum(np.maximum(source_probe[2][keep]*ratio,.0002),.0006)*1000
+    # Deep native source-relative facet intersections are actual constraint
+    # failures, even if a reverse body-envelope witness is unavailable.
+    # Only clearly exterior, close original material participates in the
+    # augmented Lagrange active set; the ordinary facet term handles all
+    # less-certain or minor contacts with its existing physical margin.
+    native_certified=(source_probe[2][keep]>=-.00005)&(source_probe[3][keep]<.014)
+    facet_dual=np.zeros(len(PQ));facet_prev_norm=np.zeros((len(PQ),3));facet_rho=20.
     emit(f'Native facet clearance: {len(PQ)} source-certified triangle witnesses')
     # Source-near garment-to-garment relationships: exact closest host
     # triangle identity and barycentric attachment. Signed source spacing
@@ -373,7 +401,7 @@ def objective(z,emit,motion=None):
     PM=sparse.csr_matrix((0,len(V)));mn=np.empty((0,3));dual=np.empty(0);active_keys=[]
 
     from .body_volume_active import SourceExteriorVolume
-    volume=SourceExteriorVolume(V,F,SN,TN,face_offsets,Q=Q)
+    volume=SourceExteriorVolume(V,F,SN,TN,face_offsets,Q=Q,local_confidence=np.concatenate([z[k+'_local_contact_confidence'] for k in names]),body_anchor=body_anchor,body_normal=body_normal,emit=emit)
     # Equilibrate latent field coefficients to the local observation mass.
     # A dense distal garment should not starve a sparse exterior constraint
     # of optimizer progress simply because their numerical scales differ.
@@ -381,8 +409,14 @@ def objective(z,emit,motion=None):
     regdiag=2*R.diagonal()
     vrho=20.
     MP=sparse.csr_matrix((0,3*len(V)));mpbase=np.empty(0);mpdual=np.empty(0);mprho=12.
+    from .source_hinge_authority import SourceHingeAuthority
+    hinge=SourceHingeAuthority(V,F,face_offsets,ratio) if enable_continuation else None
     for outer in range(8):
      current=Q+B@C/1000
+     if hinge is not None:
+      hinge_count,hinge_max=hinge.update(current*1000)
+      hinge.linearize(Q*1000,B@C)
+      emit(f"Source material fold active set: {hinge_count} excessive hinges, maximum excess {hinge_max:.1f} deg")
      if motion is not None and outer in (3,6):
       MP,mpbase=motion.update(current,B@C);mpdual=np.zeros(len(mpbase))
      PVOL,vnorm,vbase,vdual,vkeys=volume.update(current,Q)
@@ -405,6 +439,17 @@ def objective(z,emit,motion=None):
      cfacet=PQ+PF@(B@C)/1000
      fpoint,fnormal,_,_,_=closest_surface(cfacet,TN)
      fbase=np.einsum('ij,ij->i',PQ-fpoint,fnormal)*1000
+     fstart=fbase+np.einsum('ij,ij->i',PF@(B@C),fnormal)-fgoal
+     # Retain only finite local witnesses whose actual target normal has
+     # not changed side; a stale multiplier must not pull cloth sideways.
+     agree=np.einsum('ij,ij->i',facet_prev_norm,fnormal)>.5
+     facet_dual[~agree]=0.
+     want=native_certified&((fstart<-3.)|(facet_dual>0))
+     ii=np.flatnonzero(want);order=ii[np.argsort(fstart[ii])];_,first=np.unique(sample_face[order],return_index=True);active=order[first]
+     retained=np.zeros(len(PQ),bool);retained[active]=True;facet_dual[~retained]=0.
+     FA=PF[active];FN=fnormal[active];FB=fbase[active]-fgoal[active];FD=facet_dual[active]
+     facet_prev_norm=fnormal.copy()
+     emit(f'Deep native source-certified facet active constraints: {len(active)}')
      tface=current[li]
      lnorm=np.cross(tface[:,1]-tface[:,0],tface[:,2]-tface[:,0]);lnorm/=np.maximum(np.linalg.norm(lnorm,axis=1)[:,None],1e-12)
      lq=np.einsum('ij,ij->i',layerBase,lnorm)-lg
@@ -420,6 +465,9 @@ def objective(z,emit,motion=None):
       l=lbase+np.einsum('ij,ij->i',PLR@delta,ln)-lgoal;lnn=np.minimum(l,0)
       facet_gap=fbase+np.einsum('ij,ij->i',PF@delta,fnormal)-fgoal
       facet_neg=np.minimum(facet_gap,0)
+      fa_gap=FB+np.einsum('ij,ij->i',FA@delta,FN)
+      fa_neg=np.minimum(fa_gap-FD/facet_rho,0.)
+      fa_val=.5*facet_rho*(fa_neg@fa_neg)
       fw=2.5+outer*2
       local_gap=lq+np.einsum('ij,ij->i',PL@delta,lnorm)
       # Source-contact spacing is a robust penalty with bounded influence.
@@ -458,7 +506,7 @@ def objective(z,emit,motion=None):
       anchor_grad=anchor_weight[anchor_ids,None]*anchor_delta
       er=Ebase+PE@delta
       eg=strength[:,None]*er
-      val=.2*h.sum()+(2+outer*3)*(neg@neg)+.9*(rn@rn)+1.4*(lnn@lnn)+(rc*c).sum()+(eg*er).sum()+(anchor_grad*anchor_delta).sum()+fw*(facet_neg@facet_neg)+local_val+zval+bval+mval+vval+mpval+chart_val
+      val=.2*h.sum()+(2+outer*3)*(neg@neg)+.9*(rn@rn)+1.4*(lnn@lnn)+(rc*c).sum()+(eg*er).sum()+(anchor_grad*anchor_delta).sum()+fw*(facet_neg@facet_neg)+local_val+zval+bval+mval+vval+mpval+chart_val+fa_val
       vg=np.zeros_like(delta)
       vg[ids]+=(.2*g+(4+outer*6)*neg)[:,None]*nn
       vg[anchor_ids]+=2*anchor_grad
@@ -468,11 +516,18 @@ def objective(z,emit,motion=None):
       vg+=PLR.T@((2.8*lnn)[:,None]*ln)
       vg+=2*(PE.T@eg)
       vg+=2*fw*(PF.T@(facet_neg[:,None]*fnormal))
+      vg+=FA.T@((facet_rho*fa_neg)[:,None]*FN)
       vg+=PL.T@(local_grad[:,None]*lnorm)
       vg+=PZ.T@(zgrad[:,None]*zn)
       vg+=PM.T@(mgrad[:,None]*mn)
       vg+=PVOL.T@((vrho*vneg)[:,None]*vnorm)
       vg+=(MP.T@(mprho*mpneg)).reshape(-1,3)
+      # Strong original chart placement is source-certified and only receives
+      # a local smooth fit displacement within the common physical objective.
+      if hinge is not None:
+       val+=4*np.sum(chart_authority[:,None]*delta*delta)+6*np.sum(continuation_authority[:,None]*delta*delta);vg+=(8*chart_authority+12*continuation_authority)[:,None]*delta
+       hinge_val,hinge_grad=hinge.linear_loss(delta)
+       val+=hinge_val;vg+=hinge_grad
       grad=B.T@vg+2*rc
       return val,grad.ravel()
      # Diagonal Gauss-Newton mass majorant from each residual's existing
@@ -484,9 +539,10 @@ def objective(z,emit,motion=None):
      def observe(A,w):
       if not A.shape[0]:return
       a=abs(A);mass[:]+=a.T@(np.asarray(w)*np.asarray(a.sum(axis=1)).ravel())
-     observe(PR,1.8);observe(PLR,2.8);observe(PE,2*strength);observe(PF,2*(2.5+outer*2));observe(PL,2.5*lw);observe(PZ,2*(4+2*outer)*zw);observe(PM,20.);observe(PVOL,vrho);observe(PT,2*w_chart)
+     observe(PR,1.8);observe(PLR,2.8);observe(PE,2*strength);observe(PF,2*(2.5+outer*2));observe(FA,facet_rho);observe(PL,2.5*lw);observe(PZ,2*(4+2*outer)*zw);observe(PM,20.);observe(PVOL,vrho);observe(PT,2*w_chart)
      if MP.shape[0]:
       mpa=abs(MP);mass+=np.asarray(mpa.T@(mprho*np.asarray(mpa.sum(axis=1)).ravel())).reshape(-1,3).sum(1)
+     if hinge is not None:mass+=hinge.mass(len(V))+8*chart_authority+12*continuation_authority
      invmass=1/np.sqrt(np.maximum(regdiag+Bsquare.T@mass,.05));scaled=invmass[:,None]
      base_C=C.copy()
      def scaled_loss(y):
@@ -494,6 +550,15 @@ def objective(z,emit,motion=None):
       return value,(grad.reshape(N,3)*scaled).ravel()
      res=minimize(scaled_loss,np.zeros(N*3),jac=True,method='L-BFGS-B',options={'maxiter':28,'ftol':1e-8,'maxcor':6})
      C=base_C+res.x.reshape(N,3)*scaled
+     if hinge is not None:
+      fold_residual=hinge.linear_dual(B@C,Q*1000+B@C)
+      emit(f"Source material fold residual RMS {fold_residual:.3f} mm")
+     if len(active):
+      gap=FB+np.einsum('ij,ij->i',FA@(B@C),FN)
+      facet_dual[active]=np.maximum(0.,FD-facet_rho*gap)
+      rr=np.maximum(-gap,0.);rms=float(np.sqrt(np.mean(rr*rr)));initial=float(np.sqrt(np.mean(np.maximum(-fstart[active],0.)**2)))
+      emit(f'Deep native facet residual RMS {initial:.3f} to {rms:.3f} mm; max {rr.max(initial=0):.3f} mm')
+      if rms>1 and rms>.7*initial:facet_rho=min(facet_rho*1.5,160.)
      mgap=mbase+np.einsum('ij,ij->i',PM@(B@C),mn)
      dual=np.maximum(0,dual-20*mgap)
      for key,value in zip(active_keys,dual):active_triangles[key]=float(value)
@@ -568,7 +633,7 @@ def smooth_body_map(p,q,V,emit):
     return (base(V)+Bv@C).astype('f4')
 
 
-def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,native_s=None,native_t=None,motion=None):
+def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,native_s=None,native_t=None,motion=None,native_source_entries=(),motion_records=None):
     from .authored_body_field import build
     from scipy.spatial import cKDTree
     from .native_distal_skin_field import build as distal
@@ -605,6 +670,7 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
     names={key:f'd{i:04d}' for i,key in enumerate(sorted(domains))}
     out={}
     support={}
+    local_anchors={};local_normals={}
     paired_tree=cKDTree(p)
     source_all=np.vstack([np.asarray(domains[k]['V'],dtype='f4') for k in names])
     # Full paired native body volumes supply the shared anatomical map.
@@ -673,11 +739,17 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
         z[n+'_body_anchor']=(tp+tn*np.maximum(sg*normal_ratio,.00012)[:,None]).astype('f4')
         z[n+'_body_confidence']=confidence.astype('f4')
         z[n+'_body_normal']=tn.astype('f4')
+        z[n+'_local_contact_confidence']=np.zeros(len(v),dtype='f4')
+        local_anchors[n]=np.zeros((len(v),3),dtype='f4')
+        local_normals[n]=np.zeros((len(v),3),dtype='f4')
 
     class Surface:
         def __init__(self,d):self.d=d
         def data(self,n):return self.d
+    from .native_source_weight_authority import merge as native_source_weights
     for i,(a,b) in enumerate(zip(source.native_support_surfaces,target.native_support_surfaces)):
+        if native_source_entries:
+            a,_=native_source_weights(a,native_source_entries,source.native_points,emit)
         try:reg=distal([(Surface(a),'surface')],[(Surface(b),'surface')],source.native_points,target.native_points,emit)
         except (ValueError,KeyError,np.linalg.LinAlgError) as ex:
             emit(f'Anatomical detail registration unavailable in region {i}: {ex}');continue
@@ -685,8 +757,19 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
         fn,_,_,w=reg
         z['control_q'],_=fn(z['control_p'],z['control_q'])
         for k,n in names.items():
-            out[k],_=fn(z[n+'_V'],out[k])
+            out[k],_,ev=fn(z[n+'_V'],out[k],return_contact=True)
             support[k]=np.maximum(support[k],w(z[n+'_V'])).astype('f4')
+            # Attach the actual local body-to-body correspondence to the
+            # same material coordinate that supplied the local position.
+            # Previously the coarse skin anchor stayed unchanged after
+            # native distal registration, causing contradictory or zero
+            # contact confidence at physically supported locations.
+            confidence=ev['confidence']
+            replace=confidence>z[n+'_local_contact_confidence']
+            local_anchors[n][replace]=ev['anchor'][replace]
+            local_normals[n][replace]=ev['normal'][replace]
+            z[n+'_local_contact_confidence']=np.maximum(z[n+'_local_contact_confidence'],confidence)
+        emit(f"Certified local material anchors: {sum(np.count_nonzero(z[n+'_local_contact_confidence']>.05) for n in names.values())}.")
     # A source-enclosing terminal construction is an anatomical
     # registration input, not a subsequent shell repair. Reuse the
     # previously approved native foot/calf volume model at initialization
@@ -709,7 +792,15 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
         out,report=transport(domains,out,pose,set(pose_owners))
         emit(f'Native posed initialization: {report}')
     for k,n in names.items():
-        z[n+'_body_confidence']*=1-np.clip(support[k],0,1)
+        # The broad body chart is intentionally attenuated when a verified
+        # local anatomical chart takes over, but the actual local contact
+        # must NOT be attenuated by its own regional support.
+        coarse=z[n+'_body_confidence']*(1-np.clip(support[k],0,1))
+        local=z[n+'_local_contact_confidence']
+        use=local>coarse
+        z[n+'_body_anchor'][use]=local_anchors[n][use]
+        z[n+'_body_normal'][use]=local_normals[n][use]
+        z[n+'_body_confidence']=np.maximum(coarse,local).astype('f4')
     # Exact duplicated source coordinates get identical initial points and
     # identical anatomical confidence. Thereafter shared field owns joins.
     V=np.vstack([z[n+'_V'] for n in names.values()]);Q=np.vstack([out[k] for k in names])
@@ -773,6 +864,13 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
         z['domain_keys']=np.asarray(str([(k[0],k[1],n) for k,n in names.items()]))
         np.savez_compressed(capture,**z)
     result,report=objective(z,emit,motion)
+    from .native_material_chart import continuation_input
+    region_input=continuation_input(z,domains,names,motion_records or {},result,pose_owners,emit)
+    if region_input is not None:
+        if motion is not None:
+            motion.history=[];motion.selected=None;motion.context={}
+        result,refinement=objective(region_input,emit,motion)
+        report["source_material_continuation"]=refinement
     report['body_field']=field.report
     report['volumetric_registration']=registration
     report['source_cutaway_map']={'source':p.astype('f4').tolist(),'target':z['control_q'].astype('f4').tolist()}
@@ -786,7 +884,7 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
     def emit(m):print(f'[LoBoFit] {m}',file=sys.stderr,flush=True)
     root=str(Path((root_spec or spec)['source_glb']).resolve())
     specs={str(Path(r['source_glb']).resolve()):r for r in [root_spec or spec,*spec.get('_authored_batch_specs',[])]}
-    domains={};pose_owners=set();pose=spec.get('_authored_foot_pose');ns={};nt={};motion_records={}
+    domains={};pose_owners=set();pose=spec.get('_authored_foot_pose');ns={};nt={};motion_records={};native_source_entries=[]
     for owner,row in sorted(specs.items()):
         if owner==root:g,b=original,body_meshes;wanted=expected
         else:
@@ -801,6 +899,7 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
         # authority are gathered before the common objective.
         motion_source,motion_body,skin_s,skin_t,motion_refs=source_model_authority(export,row,native=True,detailed=True)
         motion_records[owner]=(motion_source,motion_body,export.GLB(Path(row["source_glb"])),motion_refs)
+        native_source_entries.extend((motion_source,n)for n in sorted(motion_body))
         if skin_s is not None and skin_t is not None:
             ns[owner]=skin_s
             if owner in pose_owners and pose is not None:
@@ -811,7 +910,7 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
     models={owner:{n:d for (key,n),d in domains.items() if key==owner} for owner in specs}
     # New driver fingerprint cannot match any former geometry cache; actual
     # source GLB vertex/face/weights and chosen body references are authority.
-    key=hashlib.sha256(("unified-objective-volume-registration-v49:"+hashlib.sha256(Path(__file__).read_bytes()+Path(__file__).with_name("volumetric_registration.py").read_bytes()+Path(__file__).with_name("source_visibility.py").read_bytes()+Path(__file__).with_name("anatomical_symmetry.py").read_bytes()+Path(__file__).with_name("native_structural_assemblies.py").read_bytes()+Path(__file__).with_name("anatomical_surface_features.py").read_bytes()+Path(__file__).with_name("native_pose_objective.py").read_bytes()+Path(__file__).with_name("reverse_envelope_field.py").read_bytes()+Path(__file__).with_name("anatomical_chart_trust.py").read_bytes()).hexdigest()+":"+fingerprint(src_body,tgt_body,models,specs,ns,nt,posed_terminal)).encode()).hexdigest()
+    key=hashlib.sha256(("unified-objective-native-source-authority-v75:"+hashlib.sha256(Path(__file__).read_bytes()+Path(__file__).with_name("volumetric_registration.py").read_bytes()+Path(__file__).with_name("source_visibility.py").read_bytes()+Path(__file__).with_name("anatomical_symmetry.py").read_bytes()+Path(__file__).with_name("native_structural_assemblies.py").read_bytes()+Path(__file__).with_name("anatomical_surface_features.py").read_bytes()+Path(__file__).with_name("native_pose_objective.py").read_bytes()+Path(__file__).with_name("reverse_envelope_field.py").read_bytes()+Path(__file__).with_name("anatomical_chart_trust.py").read_bytes()+Path(__file__).with_name("native_distal_skin_field.py").read_bytes()+Path(__file__).with_name("native_source_weight_authority.py").read_bytes()+Path(__file__).with_name("body_volume_active.py").read_bytes()+Path(__file__).with_name("coverage_chart_authority.py").read_bytes()+Path(__file__).with_name("native_material_chart.py").read_bytes()+Path(__file__).with_name("source_material_local_basis.py").read_bytes()+Path(__file__).with_name("source_hinge_authority.py").read_bytes()).hexdigest()+":"+fingerprint(src_body,tgt_body,models,specs,ns,nt,posed_terminal)).encode()).hexdigest()
     # Retain the existing transaction cache/index contract for the native
     # export workers and cleanup. The driver fingerprint already includes
     # the unified solver code so this cannot alias the former driver.
@@ -825,7 +924,7 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
         try:motion=NativePoseObjective(domains,motion_records,pose,pose_owners,emit)
         except (ValueError,KeyError,IndexError,np.linalg.LinAlgError) as exc:
             emit(f'Native pose objective unavailable: {exc}');motion=None
-        return fit_domains(src_body,tgt_body,domains,pose,pose_owners,emit,np.vstack(list(ns.values())) if ns else None,np.vstack(list(nt.values())) if nt else None,motion)
+        return fit_domains(src_body,tgt_body,domains,pose,pose_owners,emit,np.vstack(list(ns.values())) if ns else None,np.vstack(list(nt.values())) if nt else None,motion,native_source_entries,motion_records)
     fitted,report=once(cache,key,shapes,compute,emit)
     write_input_index(index,signature,cache)
     if not index.is_file():raise RuntimeError("Verified shared outfit cache index was not written")

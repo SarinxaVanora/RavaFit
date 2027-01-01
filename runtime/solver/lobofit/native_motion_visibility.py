@@ -519,7 +519,11 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             history.append(rec)
         return bad,history,body_gain,layer_gain,seam_count,depth_witnesses
     records=[]
-    for epoch in range(max_rounds):
+    limit=max_rounds if strict or geometry_mode or audit_only else max_rounds+4
+    for epoch in range(limit):
+        if epoch>=max_rounds:
+            recent=records[-3:]
+            if len(recent)<3 or recent[-1]['skin_sample_improvement']<=0 or recent[-1]['visible_regression_vertices']>=recent[0]['visible_regression_vertices']:break
         bad,metrics,body_gain,layer_gain,seams,depth_witnesses=inspect(fields)
         nbad=sum(len(v)for v in bad.values())
         if epoch==0 and observation_sink is not None:observation_sink(keys,offsets,depth_witnesses,metrics)
