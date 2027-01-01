@@ -806,13 +806,19 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
             if owner in pose_owners and pose is not None:
                 skin_t=pose.transform(skin_t.reshape(-1,3)).astype('f4').reshape(skin_t.shape)
             nt[owner]=skin_t
-    from .batch_geometry_once import fingerprint,once
+    from .batch_geometry_once import fingerprint,once,input_fingerprint,write_input_index
     import hashlib
     models={owner:{n:d for (key,n),d in domains.items() if key==owner} for owner in specs}
     # New driver fingerprint cannot match any former geometry cache; actual
     # source GLB vertex/face/weights and chosen body references are authority.
     key=hashlib.sha256(("unified-objective-volume-registration-v49:"+hashlib.sha256(Path(__file__).read_bytes()+Path(__file__).with_name("volumetric_registration.py").read_bytes()+Path(__file__).with_name("source_visibility.py").read_bytes()+Path(__file__).with_name("anatomical_symmetry.py").read_bytes()+Path(__file__).with_name("native_structural_assemblies.py").read_bytes()+Path(__file__).with_name("anatomical_surface_features.py").read_bytes()+Path(__file__).with_name("native_pose_objective.py").read_bytes()+Path(__file__).with_name("reverse_envelope_field.py").read_bytes()+Path(__file__).with_name("anatomical_chart_trust.py").read_bytes()).hexdigest()+":"+fingerprint(src_body,tgt_body,models,specs,ns,nt,posed_terminal)).encode()).hexdigest()
-    cache=Path(root).parent.parent/(".ravafit-unified-"+key+".npz")
+    # Retain the existing transaction cache/index contract for the native
+    # export workers and cleanup. The driver fingerprint already includes
+    # the unified solver code so this cannot alias the former driver.
+    transaction=Path(root).parent.parent
+    cache=transaction/(".ravafit-authored-"+key+".npz")
+    signature=input_fingerprint(src_body,tgt_body,list(specs.values()),posed_terminal) or key
+    index=transaction/(".ravafit-authored-input-"+signature+".json")
     shapes={k:d['V'].shape for k,d in domains.items()}
     def compute():
         from .native_pose_objective import NativePoseObjective
@@ -821,4 +827,8 @@ def production_fit(export,spec,original,proxy,src_body,tgt_body,expected,body_me
             emit(f'Native pose objective unavailable: {exc}');motion=None
         return fit_domains(src_body,tgt_body,domains,pose,pose_owners,emit,np.vstack(list(ns.values())) if ns else None,np.vstack(list(nt.values())) if nt else None,motion)
     fitted,report=once(cache,key,shapes,compute,emit)
+    write_input_index(index,signature,cache)
+    if not index.is_file():raise RuntimeError("Verified shared outfit cache index was not written")
+    report["transaction_geometry_cache"]=str(cache)
+    report["transaction_input_index"]=str(index)
     return _native_output(spec,original,proxy,{n:fitted[root,n] for n in sorted(expected)},report)
