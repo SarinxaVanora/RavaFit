@@ -152,9 +152,16 @@ internal sealed partial class ConversionService
             var changed = response.GetProperty("models").EnumerateArray().Where(m => m.GetProperty("changed").GetBoolean()).ToArray();
             if (changed.Length == 0) throw new InvalidDataException("No certified native weight changes were returned.");
             var changes = new List<WeightWork>();
+            var changedIndices = new HashSet<int>();
             foreach (var item in changed)
             {
-                var entry = work.Single(w => string.Equals(w.OutputMdl, item.GetProperty("output_mdl").GetString(), StringComparison.OrdinalIgnoreCase));
+                // The worker canonicalizes paths (including Windows short path aliases).
+                // Use the request's validated model index and only read our own output path.
+                var index = item.GetProperty("index").GetInt32();
+                if (index < 0 || index >= work.Count || !changedIndices.Add(index)
+                    || (item.TryGetProperty("read_only", out var readOnly) && readOnly.GetBoolean()))
+                    throw new InvalidDataException("The weight-only result referenced an unexpected model.");
+                var entry = work[index];
                 var proof = item.GetProperty("native_verification");
                 if (!proof.GetProperty("rest_and_non_skin_bytes_preserved").GetBoolean() || !File.Exists(entry.OutputMdl)
                     || new FileInfo(entry.OutputMdl).Length != new FileInfo(entry.SourceMdl).Length)

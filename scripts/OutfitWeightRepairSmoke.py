@@ -162,7 +162,9 @@ def main():
         health, result, readonly_result = replies
         assert health["ok"] and health["capabilities"]["correct_outfit_weights"], health
         assert result["ok"] and result["status"] == "accepted", (result, proc.stderr[-4000:])
-        assert result["changed_models"] == [str(out_glb)], result
+        # Windows may expand a short/aliased temp directory in Path.resolve().
+        # Compare the actual canonical file identity, not its spelling.
+        assert [Path(p).resolve() for p in result["changed_models"]] == [out_glb.resolve()], result
         assert result["report"]["motion"]["visible_skin_improvement"] > 0, result
         assert result["report"]["motion"]["final_seam_witnesses"] == 0, result
         proof = result["models"][0]["native_verification"]
