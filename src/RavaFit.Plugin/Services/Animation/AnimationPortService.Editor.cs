@@ -72,6 +72,9 @@ internal sealed partial class AnimationPortService
     {
         if(seamlessLoop && !session.IsLoop) throw new InvalidOperationException("Port this animation to a repeating emote before making its loop seamless.");
         var timeline=session.Timeline.Clone(); // UI changes cannot race the native save.
+        // Studio's loop builder excludes provably constant opaque markers and
+        // reinserts their raw records. Use it instead of the older native-loop
+        // path for these clips, before optional physics, as in normal export.
         await _gate.WaitAsync(token).ConfigureAwait(false);
         Busy=true;
         string? destination=null;
@@ -86,6 +89,11 @@ internal sealed partial class AnimationPortService
             var sourceBytes=await File.ReadAllBytesAsync(source,token).ConfigureAwait(false);
             if(Convert.ToHexString(SHA256.HashData(sourceBytes))!=session.SourceHash)
                 throw new InvalidDataException("This animation changed while the editor was open. Load it again before saving.");
+            if(seamlessLoop && timeline.HasOpaqueControls)
+            {
+                await Task.Run(()=>timeline.MakeLoop(true),token).ConfigureAwait(false);
+                seamlessLoop=false;
+            }
             var header=ReadEditorSource(choice.GamePath,sourceBytes,mod).AuthoredHeader;
             var parent=Directory.GetParent(mod.ModRoot)?.FullName ?? throw new InvalidOperationException("The selected mod has no parent folder.");
             var baseName=SanitizeDirectoryName(Path.GetFileName(mod.ModRoot)+" - Edited animation");

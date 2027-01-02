@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace RavaFit.Core.Animation;
 
@@ -24,6 +25,7 @@ public sealed class EditableAnimationTimeline
     private float[] floats;
     private float duration;
     private readonly HashSet<(int Frame, int Track)> editedSamples = [];
+    private readonly bool[] opaqueControls;
     public EditableAnimationTimeline(float durationSeconds, IReadOnlyList<string> boneNames,
         IReadOnlyList<short> parentIndices, IReadOnlyList<AnimationPose> referencePose,
         IReadOnlyList<short> trackBoneIndices, AnimationPose[] frames, float[] floatFrames, int floatTrackCount,
@@ -43,7 +45,7 @@ public sealed class EditableAnimationTimeline
             || TrackBoneIndices.Any(x => x < 0 || x >= BoneNames.Count)
             || TrackBoneIndices.Distinct().Count() != TrackCount
             || !float.IsFinite(durationSeconds) || durationSeconds <= 0
-            || frames.Any(x => !x.Valid) || ReferencePose.Any(x => !x.Valid)
+            || ReferencePose.Any(x => !x.Valid)
             || floatFrames.Any(x => !float.IsFinite(x)))
             throw new InvalidDataException("This animation has unreadable pose data.");
         for (int i = 0; i < ParentIndices.Count; i++)
@@ -56,6 +58,35 @@ public sealed class EditableAnimationTimeline
                 parent = ParentIndices[parent];
             }
         }
+        // FFXIV's native throw marker is a root-attached, non-deforming
+        // leaf. Some authored clips encode an intentionally absent marker
+        // with the same all-NaN quaternion / zero translation+scale record
+        // at every frame. This is opaque authored data, not a broken pose to
+        // repair. Unknown controls, descendants, mixed valid/invalid keys or
+        // other malformed samples still fail closed.
+        opaqueControls = new bool[TrackCount];
+        for (int track=0;track<TrackCount;track++)
+        {
+            int bone=TrackBoneIndices[track];
+            bool invalid=false;
+            for(int i=track;i<frames.Length;i+=TrackCount) invalid |= !frames[i].Valid;
+            if(!invalid) continue;
+            int parent=ParentIndices[bone];
+            bool nativeMarker=string.Equals(BoneNames[bone],"n_throw",StringComparison.OrdinalIgnoreCase)
+                && parent>=0 && string.Equals(BoneNames[parent],"n_root",StringComparison.OrdinalIgnoreCase)
+                && ParentIndices[parent]<0 && !ParentIndices.Contains((short)bone);
+            var sentinel=frames[track];
+            bool constantPlaceholder=nativeMarker && sentinel.Translation==Vector3.Zero && sentinel.Scale==Vector3.Zero
+                && float.IsNaN(sentinel.Rotation.X) && float.IsNaN(sentinel.Rotation.Y)
+                && float.IsNaN(sentinel.Rotation.Z) && float.IsNaN(sentinel.Rotation.W);
+            for(int i=track;i<frames.Length && constantPlaceholder;i+=TrackCount)
+                constantPlaceholder=PoseBits(sentinel,frames[i]);
+            if(!constantPlaceholder)
+                throw new InvalidDataException($"This animation has unreadable pose data on bone '{BoneNames[bone]}'.");
+            opaqueControls[track]=true;
+        }
+        if (opaqueControls.All(x=>x))
+            throw new InvalidDataException("This animation has no readable movement.");
         transforms = (AnimationPose[])frames.Clone();
         floats = (float[])floatFrames.Clone();
         originalTransforms = (AnimationPose[])frames.Clone();
@@ -75,7 +106,11 @@ public sealed class EditableAnimationTimeline
     public bool CanMakeLoop { get; }
     public bool CanFindLoop { get; }
     public bool TimingChanged { get; private set; }
-    public bool HasChanges => TimingChanged || !transforms.AsSpan().SequenceEqual(originalTransforms) || !floats.AsSpan().SequenceEqual(originalFloats);
+    public bool HasChanges => TimingChanged
+        || !MemoryMarshal.AsBytes(transforms.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(originalTransforms.AsSpan()))
+        || !MemoryMarshal.AsBytes(floats.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(originalFloats.AsSpan()));
+    public bool HasOpaqueControls => opaqueControls.Any(x=>x);
+    public bool IsTrackEditable(int track) => track>=0 && track<TrackCount && !opaqueControls[track];
     public float TimeOfFrame(int frame) => Math.Clamp(frame, 0, FrameCount-1) * duration / (FrameCount-1);
     public int FrameAt(float seconds)
     {
@@ -89,7 +124,7 @@ public sealed class EditableAnimationTimeline
     }
     public void SetPose(int frame, int track, AnimationPose pose)
     {
-        if (frame < 0 || frame >= FrameCount || track < 0 || track >= TrackCount || !pose.Valid)
+        if (frame < 0 || frame >= FrameCount || !IsTrackEditable(track) || !pose.Valid)
             throw new ArgumentOutOfRangeException(nameof(pose));
         int index=frame*TrackCount+track;
         var prior=transforms[index];
@@ -108,7 +143,7 @@ public sealed class EditableAnimationTimeline
     {
         var result=ReferencePose.ToArray();
         for (int track=0;track<TrackCount;track++)
-            result[TrackBoneIndices[track]]=GetPose(frame,track);
+            if(IsTrackEditable(track)) result[TrackBoneIndices[track]]=GetPose(frame,track);
         return result;
     }
     public IReadOnlyList<AnimationPose> Sample(float seconds)
@@ -121,6 +156,10 @@ public sealed class EditableAnimationTimeline
     public AnimationPose SampleTrack(float seconds, int track)
     {
         var (a,b,t) = Bracket(seconds);
+        if(track<0||track>=TrackCount) throw new ArgumentOutOfRangeException(nameof(track));
+        // The native constant placeholder is preserved in the raw timeline.
+        // Only viewer sampling uses the valid native reference instead.
+        if(!IsTrackEditable(track)) return ReferencePose[TrackBoneIndices[track]];
         return t == 0 ? GetPose(a,track) : AnimationPose.Interpolate(GetPose(a,track), GetPose(b,track), t);
     }
     private (int,int,float) Bracket(float seconds)
@@ -204,8 +243,31 @@ public sealed class EditableAnimationTimeline
     {
         if(!CanMakeLoop) throw new InvalidOperationException("This animation has separate root movement that cannot be looped safely.");
         static AnimationRetargetMath.Pose Convert(AnimationPose p)=>new(p.Translation,p.Rotation,p.Scale);
-        return AnimationLoopBuilder.Build(transforms.Select(Convert).ToArray(),CopyFloats(),FrameCount,TrackCount,FloatTrackCount,duration,
-            new(BoneNames,ParentIndices,ReferencePose.Select(Convert).ToArray(),TrackBoneIndices),allowInteriorWindow:autoFind&&CanFindLoop);
+        if(!HasOpaqueControls)
+            return AnimationLoopBuilder.Build(transforms.Select(Convert).ToArray(),CopyFloats(),FrameCount,TrackCount,FloatTrackCount,duration,
+                new(BoneNames,ParentIndices,ReferencePose.Select(Convert).ToArray(),TrackBoneIndices),allowInteriorWindow:autoFind&&CanFindLoop);
+        // Exclude unavailable static marker records completely from seam
+        // analysis and interpolation. Reinsert the identical original record
+        // on every selected/output frame (including any upsampled frames).
+        var editable=Enumerable.Range(0,TrackCount).Where(IsTrackEditable).ToArray();
+        var input=new AnimationRetargetMath.Pose[checked(FrameCount*editable.Length)];
+        for(int frame=0;frame<FrameCount;frame++)
+            for(int track=0;track<editable.Length;track++)
+                input[frame*editable.Length+track]=Convert(GetPose(frame,editable[track]));
+        var result=AnimationLoopBuilder.Build(input,CopyFloats(),FrameCount,editable.Length,FloatTrackCount,duration,
+            new(BoneNames,ParentIndices,ReferencePose.Select(Convert).ToArray(),
+                editable.Select(i=>TrackBoneIndices[i]).ToArray()),allowInteriorWindow:autoFind&&CanFindLoop);
+        int outputCount=checked(result.FrameCount*TrackCount);
+        if(outputCount>6_000_000) throw new InvalidDataException("The animation exceeds the supported repeat sample budget.");
+        var expanded=new AnimationRetargetMath.Pose[outputCount];
+        for(int frame=0;frame<result.FrameCount;frame++)
+        {
+            int slot=0;
+            for(int track=0;track<TrackCount;track++)
+                expanded[frame*TrackCount+track]=IsTrackEditable(track)
+                    ? result.Frames[frame*editable.Length+slot++] : Convert(GetPose(0,track));
+        }
+        return result with {Frames=expanded};
     }
     /// <summary>Preview the same physics baker used during export, without
     /// mutating the editable source. The preview can include additional bones;

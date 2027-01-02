@@ -67,6 +67,7 @@ internal sealed partial class MainWindow
         var selectable=new List<(int Track,StudioBone Bone,Vector2 Point,float Depth)>();
         for(int i=0;i<timeline.TrackCount;i++)
         {
+            if(!timeline.IsTrackEditable(i)) continue;
             var name=timeline.BoneNames[timeline.TrackBoneIndices[i]];
             if(!names.TryGetValue(name,out var bone)) continue;
             var p=view.Project(bone.Origin);

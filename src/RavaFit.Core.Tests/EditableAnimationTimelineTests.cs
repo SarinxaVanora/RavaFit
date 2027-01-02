@@ -71,6 +71,63 @@ public sealed class EditableAnimationTimelineTests
         Assert.False(EditableAnimationTimeline.PhysicsPreviewsAgree(original,original,a,b,SecondaryMotionOptions.Skirt));
     }
 
+    private static AnimationPose MissingMarker(float nan = float.NaN)
+        => new(Vector3.Zero,new Quaternion(nan,nan,nan,nan),Vector3.Zero);
+    private static EditableAnimationTimeline MarkerClip(AnimationPose[]? data=null, string markerName="n_throw", bool child=false)
+    {
+        string[] names=child?["n_root",markerName,"j_arm"]:["n_root",markerName,"j_arm"];
+        short[] parents=child?[-1,0,1]:[-1,0,0];
+        var marker=MissingMarker(BitConverter.Int32BitsToSingle(unchecked((int)0x7fc00000)));
+        var frames=data??Enumerable.Range(0,5).SelectMany(i=>new[]{Pose(i),marker,Pose(.1f*i)}).ToArray();
+        return new(1,names,parents,[Pose(0),Pose(8),Pose(1)],[0,1,2],frames,[],0);
+    }
+
+    [Fact]
+    public void ConstantNativeMarkerIsHiddenFromEditingButItsRawKeysSurvive()
+    {
+        var clip=MarkerClip();
+        Assert.True(clip.HasOpaqueControls);
+        Assert.False(clip.HasChanges);
+        Assert.False(clip.IsTrackEditable(1)); Assert.True(clip.IsTrackEditable(2));
+        Assert.Equal(Pose(8),clip.SampleFrame(2)[1]); Assert.Equal(Pose(8),clip.Sample(.3f)[1]);
+        Assert.Equal(Pose(8),clip.SampleTrack(.2f,1));
+        Assert.Throws<ArgumentOutOfRangeException>(()=>clip.SetPose(1,1,Pose(9)));
+        void CheckMarker(EditableAnimationTimeline c) {
+            for(int frame=0;frame<c.FrameCount;frame++)
+            {
+                var raw=c.CopyTransforms()[frame*c.TrackCount+1];
+                Assert.Equal(0x7fc00000,BitConverter.SingleToInt32Bits(raw.Rotation.X));
+                Assert.Equal(0x7fc00000,BitConverter.SingleToInt32Bits(raw.Rotation.W));
+                Assert.Equal(Vector3.Zero,raw.Translation); Assert.Equal(Vector3.Zero,raw.Scale);
+            }
+        }
+        CheckMarker(clip);
+        var clone=clip.Clone(); Assert.True(clone.DecodedMotionEquals(clip)); Assert.False(clone.HasChanges);
+        clip.SetPose(2,2,Pose(99)); Assert.True(clip.HasChanges); CheckMarker(clip);
+        clip.Trim(.25f,.75f); Assert.Equal(3,clip.FrameCount); CheckMarker(clip);
+        clip.ChangeSpeed(2); CheckMarker(clip);
+        clip.MakeLoop(false); // short clip may be upsampled, marker must still be unchanged
+        CheckMarker(clip); Assert.Equal(Pose(8),clip.Sample(.1f)[1]);
+        clip.Reset(); Assert.False(clip.HasChanges); Assert.Equal(5,clip.FrameCount); CheckMarker(clip);
+        clip.MakeLoop(true); CheckMarker(clip);
+    }
+
+    [Fact]
+    public void MalformedDeformingOrVaryingPoseDataIsStillRejected()
+    {
+        Assert.Throws<InvalidDataException>(()=>MarkerClip(markerName:"j_asi_a_l"));
+        Assert.Throws<InvalidDataException>(()=>MarkerClip(child:true));
+        var data=MarkerClip().CopyTransforms();
+        data[4]=Pose(8); // mixture of valid and invalid samples
+        Assert.Throws<InvalidDataException>(()=>MarkerClip(data));
+        data=MarkerClip().CopyTransforms();
+        data[4]=MissingMarker(BitConverter.Int32BitsToSingle(unchecked((int)0x7fc00001)));
+        Assert.Throws<InvalidDataException>(()=>MarkerClip(data));
+        data=MarkerClip().CopyTransforms();
+        data[5]=MissingMarker(); // actual edited arm, not the constant marker
+        Assert.Throws<InvalidDataException>(()=>MarkerClip(data));
+    }
+
     [Fact]
     public void TrimAndSpeedPreserveExactlySelectedSamples()
     {

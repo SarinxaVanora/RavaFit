@@ -59,6 +59,10 @@ public static class ModelPreviewRenderer
             if (onlySelected && !isSelected && !isHovered) continue;
             var dim = dimOthers && !isSelected && !isHovered;
             materials.TryGetValue(mesh.PartIndex, out var material);
+            // Do not render auxiliary-only shadow / occlusion geometry as an
+            // opaque mannequin in the material preview. Solid/Wireframe remain
+            // useful for inspecting all authored model geometry.
+            if (mode == PreviewMode.Materials && material?.AuxiliaryRenderPass == true) continue;
             // Translucent geometry is resolved against the opaque depth buffer;
             // transparent triangles are blended back-to-front in the second pass.
             var translucent = dim || (mode == PreviewMode.Materials && mesh.HasUv &&

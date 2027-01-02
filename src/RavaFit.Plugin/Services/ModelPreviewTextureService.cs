@@ -52,7 +52,7 @@ internal sealed partial class ModelPreviewTextureService
 
     internal IReadOnlyDictionary<int, PreviewMaterial> LoadActorMaterials(
         PreviewResourceContext context, string gamePath, IReadOnlyDictionary<int, string> names,
-        CancellationToken token, IReadOnlyDictionary<string,string>? liveMaterials = null, PreviewAppearance? appearance = null)
+        CancellationToken token, IReadOnlyDictionary<string,PreviewNativeMaterial>? liveMaterials = null, PreviewAppearance? appearance = null)
     {
         var textures = new Dictionary<string, PreviewTexture?>(StringComparer.OrdinalIgnoreCase);
         var byName = new Dictionary<string, PreviewMaterial>(StringComparer.OrdinalIgnoreCase);
@@ -62,14 +62,14 @@ internal sealed partial class ModelPreviewTextureService
             token.ThrowIfCancellationRequested();
             if (!byName.TryGetValue(name, out var material))
                 byName[name] = material = LoadMaterial(context, gamePath, name, textures, token,
-                    liveMaterials is not null && liveMaterials.TryGetValue(PreviewResourceContext.Normalize(name),out var nativePath) ? nativePath : null) with { Appearance=appearance };
+                    liveMaterials is not null && liveMaterials.TryGetValue(PreviewResourceContext.Normalize(name),out var nativeMaterial) ? nativeMaterial : null) with { Appearance=appearance };
             result[index] = material;
         }
         return result;
     }
 
     private PreviewMaterial LoadMaterial(PreviewResourceContext context, string modelGamePath, string materialReference,
-        Dictionary<string, PreviewTexture?> textures, CancellationToken token, string? nativePath = null)
+        Dictionary<string, PreviewTexture?> textures, CancellationToken token, PreviewNativeMaterial? nativeMaterial = null)
     {
         var maps = new Dictionary<PreviewSampler, PreviewTexture>();
         var warnings = new List<string>();
@@ -77,18 +77,26 @@ internal sealed partial class ModelPreviewTextureService
         try
         {
             var materialPath = ResolveMaterialPath(context, modelGamePath, materialReference);
-            var raw = nativePath is not null ? (Path.IsPathRooted(nativePath) ? File.ReadAllBytes(nativePath) : _dataManager.GetFile(nativePath)?.Data)
+            var nativePath=nativeMaterial?.Path;
+            byte[]? ReadExact(string path) => Path.IsPathRooted(path) ? File.ReadAllBytes(path) : _dataManager.GetFile(path)?.Data;
+            var raw = nativePath is not null ? ReadExact(nativePath)
                 : materialPath is null ? null : ReadResource(context, materialPath);
             if (raw is null) throw new FileNotFoundException("The selected material could not be resolved.");
             material = PreviewMaterialFile.Parse(raw);
+            if (PreviewMaterial.IsAuxiliaryShader(nativeMaterial?.Shader ?? material.Shader))
+                return new PreviewMaterial(materialReference,material,maps,NativeShader:nativeMaterial?.Shader);
             foreach (var (role, reference) in material.Samplers)
             {
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var path = ResolveTexturePath(context, materialPath ?? modelGamePath, reference);
+                    var exact=nativeMaterial is not null && nativeMaterial.Textures.TryGetValue(PreviewResourceContext.Normalize(reference),out var loadedTexture)
+                        ? loadedTexture : null;
+                    var path = exact ?? ResolveTexturePath(context, materialPath ?? modelGamePath, reference);
                     if (path is null) { warnings.Add($"Unresolved {role} texture"); continue; }
-                    var resolved = Resolve(context, path);
+                    var resolved = exact is not null
+                        ? (GamePath:exact,Physical:Path.IsPathRooted(exact)?exact:null)
+                        : Resolve(context, path);
                     // Some character materials bind a mask as a deliberate dummy
                     // diffuse. Do not paint its packed mask channels as real color.
                     if (role == PreviewSampler.Diffuse && material.Colors.Count > 0 &&
@@ -123,7 +131,7 @@ internal sealed partial class ModelPreviewTextureService
             _log.Debug(ex, "RavaFit preview material {Material} could not be resolved", materialReference);
         }
         var result = new PreviewMaterial(materialReference, material, maps,
-            warnings.Count > 0 ? string.Join("; ", warnings) : null);
+            warnings.Count > 0 ? string.Join("; ", warnings) : null, NativeShader:nativeMaterial?.Shader);
         if (!result.IsResolved && result.Warning is null)
             result = result with { Warning = "Material has no supported diffuse or color-table texture." };
         return result;

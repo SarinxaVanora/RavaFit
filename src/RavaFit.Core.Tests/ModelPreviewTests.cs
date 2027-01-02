@@ -93,6 +93,33 @@ public sealed class ModelPreviewTests
         Assert.Equal(bodyOnly.Bgra,behindHair.Bgra);
     }
 
+    [Theory]
+    [InlineData("characterocclusion.shpk")]
+    [InlineData("shader/sm5/shpk/directionalshadow.shpk")]
+    public void AuxiliaryOnlyPassNeverHidesRealCharacterSurface(string shader)
+    {
+        var body=new PreviewMaterial("skin",new PreviewMaterialFile("skin.shpk",new Dictionary<PreviewSampler,string>(),[],0,false),
+            new Dictionary<PreviewSampler,PreviewTexture>{[PreviewSampler.Diffuse]=new(1,1,[0,0,255,255])});
+        // A shader identity from the real loaded material is sufficient even if
+        // its file could not be read. We don't guess from part/material name.
+        var proxy=new PreviewMaterial("arbitrary",null,new Dictionary<PreviewSampler,PreviewTexture>(),NativeShader:shader);
+        Assert.True(proxy.AuxiliaryRenderPass);
+        Assert.False(body.AuxiliaryRenderPass);
+        Assert.False((proxy with { NativeShader="skin.shpk" }).AuxiliaryRenderPass);
+        Assert.False((proxy with { NativeShader="custom_skin_shadow.shpk" }).AuxiliaryRenderPass);
+        PreviewMesh Mesh(int id,float depth)=>new(id,[new(-1,-1,depth),new(1,-1,depth),new(0,1,depth)],
+            [Vector3.UnitZ,Vector3.UnitZ,Vector3.UnitZ],[Vector2.Zero,Vector2.UnitX,Vector2.UnitY],[0,1,2],true,true);
+        var camera=new PreviewCamera(Vector3.Zero,1.5f,0,0,1,Vector2.Zero);
+        var empty=new HashSet<int>();
+        var mats=new Dictionary<int,PreviewMaterial>{{1,proxy},{2,body}};
+        var only=ModelPreviewRenderer.Render([Mesh(2,-.1f)],mats,camera,PreviewMode.Materials,empty,-1,false,false,100,100);
+        var overlapping=ModelPreviewRenderer.Render([Mesh(1,.1f),Mesh(2,-.1f)],mats,camera,PreviewMode.Materials,empty,-1,false,false,100,100);
+        Assert.Equal(only.Bgra,overlapping.Bgra);
+        var ordinary=new Dictionary<int,PreviewMaterial>{{1,proxy with { NativeShader="skin.shpk" }},{2,body}};
+        var visible=ModelPreviewRenderer.Render([Mesh(1,.1f),Mesh(2,-.1f)],ordinary,camera,PreviewMode.Materials,empty,-1,false,false,100,100);
+        Assert.False(only.Bgra.SequenceEqual(visible.Bgra));
+    }
+
     [Fact]
     public void DepthBufferMakesOpaqueOrderIrrelevantAndUvWrappingWorks()
     {

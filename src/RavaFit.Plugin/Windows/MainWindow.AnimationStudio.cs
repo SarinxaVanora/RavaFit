@@ -36,7 +36,7 @@ internal sealed partial class MainWindow
     {
         if (_studioSession is null)
         {
-            RavaFitUiChrome.DrawSectionTitle("Animation editor", "Play, inspect and change an animation before saving a new copy.");
+            RavaFitUiChrome.DrawSectionTitle("Animation editor");
             using var card = RavaFitUiChrome.BeginCard("##StudioSelection");
             using (ImRaii.Disabled(_studioBusy || _plugin.AnimationPort.Busy))
             {
@@ -76,7 +76,6 @@ internal sealed partial class MainWindow
         DrawStudioToolbar(session);
         if (_studioSession is null) return;
         timeline=session.Timeline;
-        RavaFitUiChrome.DrawMutedWrappedText($"{timeline.DurationSeconds:0.00}s · {timeline.FrameCount} sampled frames · {timeline.TrackCount} animated bones");
         float ui=ImGuiHelpers.GlobalScale;
         var available=ImGui.GetContentRegionAvail();
         bool split=available.X>=820f*ui && available.Y>=340f*ui;
@@ -84,7 +83,7 @@ internal sealed partial class MainWindow
         {
             float side=Math.Clamp(available.X*.34f,270f*ui,390f*ui);
             float spacing=ImGui.GetStyle().ItemSpacing.X;
-            float workspaceHeight=Math.Max(280f*ui,available.Y-32f*ui);
+            float workspaceHeight=Math.Max(280f*ui,available.Y-16f*ui);
             if(ImGui.BeginChild("##StudioCanvasPane",new Vector2(Math.Max(1,available.X-side-spacing),workspaceHeight),false))
             {
                 var canvasHeight=Math.Max(100f*ui,ImGui.GetContentRegionAvail().Y-175f*ui);
@@ -185,20 +184,50 @@ internal sealed partial class MainWindow
 
     private void DrawStudioPlayback(EditableAnimationTimeline timeline)
     {
+        // Finish a released gesture before evaluating the transport lock.
+        if(_studioDrag is not null && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            FinishStudioDrag(false);
         using var active=ImRaii.Disabled(_studioBusy||_studioDrag is not null);
-        DrawResponsiveSegmentTabs([
-            ("Start",false,(Action)(()=>SeekStudio(timeline,0))),
-            ("Previous",false,(Action)(()=>SeekStudio(timeline,_studioFrame-1))),
-            (_studioPlaying?"Pause":"Play",_studioPlaying,(Action)(()=>{if(_studioPlaying)SeekStudio(timeline,_studioFrame);else{_studioPlaying=true;_studioLastTick=ImGui.GetTime();}})),
-            ("Next",false,(Action)(()=>SeekStudio(timeline,_studioFrame+1)))
-        ],65f);
+        float spacing=ImGui.GetStyle().ItemSpacing.X;
+        float available=Math.Max(1,ImGui.GetContentRegionAvail().X);
+        int columns=available>=350f*ImGuiHelpers.GlobalScale?4:2;
+        float width=Math.Max(1,(available-spacing*(columns-1))/columns);
+        // Action buttons rather than gray inactive-looking tabs.
+        if(ImGui.Button((_studioPlaying?"Pause":"Play")+"###StudioPlayPause",new Vector2(width,0)))
+        {
+            if(_studioPlaying) SeekStudio(timeline,_studioFrame);
+            else StartStudioPlayback(timeline,false);
+        }
+        ImGui.SameLine();
+        if(ImGui.Button("Restart",new Vector2(width,0))) StartStudioPlayback(timeline,true);
+        if(ImGui.IsItemHovered()) ImGui.SetTooltip("Play from the beginning.");
+        if(columns==4) ImGui.SameLine();
+        using(ImRaii.Disabled(_studioPlaying||_studioFrame==0))
+            if(ImGui.Button("Previous",new Vector2(width,0)))SeekStudio(timeline,_studioFrame-1);
+        ImGui.SameLine();
+        using(ImRaii.Disabled(_studioPlaying||_studioFrame>=timeline.FrameCount-1))
+            if(ImGui.Button("Next",new Vector2(width,0)))SeekStudio(timeline,_studioFrame+1);
         int frame=_studioFrame;
         ImGui.SetNextItemWidth(-1);
         if(ImGui.SliderInt("##StudioSeek",ref frame,0,timeline.FrameCount-1,$"Frame {frame+1} / {timeline.FrameCount}")) SeekStudio(timeline,frame);
         DrawStudioSampleStrip(timeline);
         RavaFitUiChrome.DrawMutedText($"{_studioTime:0.00}s / {timeline.DurationSeconds:0.00}s");
         ImGui.SameLine();
-        ImGui.Checkbox("Repeat preview",ref _studioRepeatPreview);
+        ImGui.Checkbox("Repeat",ref _studioRepeatPreview);
+    }
+
+    private (float Start,float End) StudioPlaybackRange(EditableAnimationTimeline timeline)
+        => _studioPlayRange && _studioRangeEnd>_studioRangeStart
+            ? (timeline.TimeOfFrame(_studioRangeStart),timeline.TimeOfFrame(_studioRangeEnd))
+            : (0f,timeline.DurationSeconds);
+
+    private void StartStudioPlayback(EditableAnimationTimeline timeline,bool restart)
+    {
+        var (start,end)=StudioPlaybackRange(timeline);
+        _studioTime=AnimationPreviewTransport.Start(_studioTime,start,end,restart);
+        _studioFrame=timeline.FrameAt(_studioTime);
+        _studioLastTick=ImGui.GetTime();
+        _studioPlaying=true;
     }
 
     private void DrawStudioSampleStrip(EditableAnimationTimeline timeline)
@@ -288,22 +317,17 @@ internal sealed partial class MainWindow
     {
         double now = ImGui.GetTime();
         if (!_studioPlaying) { _studioLastTick = now; return; }
-        _studioTime += (float)Math.Clamp(now-_studioLastTick,0,.25) * _studioPlaybackRate;
-        _studioLastTick = now;
-        var start=_studioPlayRange ? timeline.TimeOfFrame(_studioRangeStart) : 0f;
-        var end=_studioPlayRange ? timeline.TimeOfFrame(_studioRangeEnd) : timeline.DurationSeconds;
-        if (_studioTime < start) _studioTime=start;
-        if (_studioTime >= end)
-        {
-            if (_studioRepeatPreview && end > start) _studioTime=start+(_studioTime-start)%(end-start);
-            else { _studioTime=end; _studioPlaying=false; }
-        }
+        var (start,end)=StudioPlaybackRange(timeline);
+        var next=AnimationPreviewTransport.Advance(_studioTime,now-_studioLastTick,_studioPlaybackRate,start,end,_studioRepeatPreview);
+        _studioLastTick=now;
+        _studioTime=next.Time;
+        _studioPlaying=next.Playing;
         _studioFrame = timeline.FrameAt(_studioTime);
     }
 
     private void DrawStudioRange(EditableAnimationTimeline timeline)
     {
-        RavaFitUiChrome.DrawSectionTitle("Timing", "Choose, trim or repeat part of the animation.");
+        RavaFitUiChrome.DrawSectionTitle("Timing");
         using var card = RavaFitUiChrome.BeginCard("##StudioTiming");
         int last = Math.Max(0,timeline.FrameCount-1);
         ImGui.Checkbox("Play selected range only",ref _studioPlayRange);
@@ -416,10 +440,17 @@ internal sealed partial class MainWindow
 
     private void DrawStudioPose(EditableAnimationTimeline timeline)
     {
-        RavaFitUiChrome.DrawSectionTitle("Pose", "Select a bone in the viewport or search below.");
+        RavaFitUiChrome.DrawSectionTitle("Pose");
         using var card = RavaFitUiChrome.BeginCard("##StudioPose");
         if (timeline.TrackCount==0) return;
         _studioTrack=Math.Clamp(_studioTrack,0,timeline.TrackCount-1);
+        if(!timeline.IsTrackEditable(_studioTrack))
+        {
+            _studioTrack=Enumerable.Range(0,timeline.TrackCount).First(timeline.IsTrackEditable);
+            _studioDraftTrack=-1;
+        }
+        if(timeline.HasOpaqueControls)
+            RavaFitUiChrome.DrawMutedWrappedText("An unused animation control is kept unchanged and hidden from editing.");
         string TrackName(int track)
         {
             var index=timeline.TrackBoneIndices[track];
@@ -432,7 +463,7 @@ internal sealed partial class MainWindow
             {
                 ImGui.SetNextItemWidth(-1);
                 ImGui.InputTextWithHint("##StudioBoneFind","Find a bone...",ref _studioBoneSearch,128);
-                var visible=Enumerable.Range(0,timeline.TrackCount).Where(i=>timeline.TrackBoneIndices[i]>=0&&TrackName(i).Contains(_studioBoneSearch,StringComparison.OrdinalIgnoreCase)).ToArray();
+                var visible=Enumerable.Range(0,timeline.TrackCount).Where(i=>timeline.IsTrackEditable(i)&&TrackName(i).Contains(_studioBoneSearch,StringComparison.OrdinalIgnoreCase)).ToArray();
                 DrawPinnedSearchResults("##StudioBoneResults",visible.Length,()=>
                 {
                     foreach(var i in visible)
@@ -440,7 +471,7 @@ internal sealed partial class MainWindow
                 });
             }
         }
-        if(timeline.TrackBoneIndices[_studioTrack]<0) return;
+        if(!timeline.IsTrackEditable(_studioTrack)) return;
         if(_studioDraftFrame!=_studioFrame||_studioDraftTrack!=_studioTrack)
         {
             var pose=timeline.GetPose(_studioFrame,_studioTrack);
@@ -449,9 +480,8 @@ internal sealed partial class MainWindow
             _studioScale=pose.Scale;
             _studioDraftFrame=_studioFrame;_studioDraftTrack=_studioTrack;
         }
-        RavaFitUiChrome.DrawMutedText($"Frame {_studioFrame+1} · local transform");
-        RavaFitUiChrome.DrawMutedWrappedText("Left drag edits this sampled frame. Right drag orbits, middle drag pans, and the mouse wheel zooms. G / R / S switch tools over the viewport.");
-        ImGui.Checkbox("Show bone handles",ref _studioShowBones);
+        ImGui.Checkbox("Show bones",ref _studioShowBones);
+        if(ImGui.IsItemHovered()) ImGui.SetTooltip("Select a bone with the left mouse button. G/R/S choose move, rotate and scale.");
         if(!ImGui.CollapsingHeader("Exact values",ImGuiTreeNodeFlags.DefaultOpen)) return;
         ImGui.SetNextItemWidth(-1);
         ImGui.DragFloat3("##StudioBoneLocation",ref _studioTranslation,.002f);
@@ -524,17 +554,15 @@ internal sealed partial class MainWindow
 
     private void DrawStudioPhysics(EditableAnimationSession session)
     {
-        RavaFitUiChrome.DrawSectionTitle("Physics", "Add natural secondary motion and preview it before saving.");
+        RavaFitUiChrome.DrawSectionTitle("Physics");
         using var card=RavaFitUiChrome.BeginCard("##StudioPhysics");
         var previousPhysics = (_studioSkirt,_studioTail);
-        EditAnimationCheck("Add skirt physics to animation",ref _studioSkirt,"Adds natural skirt movement using the animation's actual legs and hips.");
-        EditAnimationCheck("Add tail physics to animation",ref _studioTail,"Adds smooth tail movement when the character has compatible tail bones.");
+        EditAnimationCheck("Skirt physics",ref _studioSkirt,"Adds natural skirt movement using the animation's actual legs and hips.");
+        EditAnimationCheck("Tail physics",ref _studioTail,"Adds smooth tail movement when the character has compatible tail bones.");
         if (previousPhysics != (_studioSkirt,_studioTail)) { _studioPhysicsPreview=null; _studioEditRevision++; }
         if (_studioSkirt || _studioTail)
         {
             if (ImGui.Button("Preview physics",new Vector2(-1,0))) StartStudioPhysicsPreview(session);
-            if (_studioPhysicsPreview is not null)
-                RavaFitUiChrome.DrawMutedText("Previewing generated skirt/tail movement.");
         }
 
     }

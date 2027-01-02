@@ -147,11 +147,26 @@ internal sealed partial class AnimationPapRetargeter
                         rig.BoneNamesByIndex.Select(b=>b??string.Empty).ToArray(),rig.ParentIndices,
                         rig.ReferencePoseByIndex.Select(ToEditorPose).ToArray(),AsSpan(binding->TransformTrackToBoneIndices).ToArray(),
                         AsSpan(native->Transforms).ToArray().Select(ToEditorPose).ToArray(),AsSpan(native->Floats).ToArray(),anim->NumberOfFloatTracks,canTime,anim->ExtractedMotion.ptr==null,canTime);
+                    // Managed pose checks prove the semantic sentinel; also
+                    // require the complete native record (including unused W
+                    // components and NaN bits) to be identical across frames.
+                    // It can then be copied verbatim even after trimming or a
+                    // repeat operation changes frame count.
+                    var raw=AsSpan(native->Transforms);
+                    for(int track=0;track<timeline.TrackCount;track++)
+                    {
+                        if(timeline.IsTrackEditable(track)) continue;
+                        var first=MemoryMarshal.AsBytes(raw.Slice(track,1));
+                        for(int i=track+timeline.TrackCount;i<raw.Length;i+=timeline.TrackCount)
+                            if(!first.SequenceEqual(MemoryMarshal.AsBytes(raw.Slice(i,1))))
+                                throw new InvalidDataException("An unavailable animation control contains changing native data.");
+                    }
                     if(editor==null) return new(timeline,null,null);
                     if(!editor.TrackBoneIndices.SequenceEqual(timeline.TrackBoneIndices)
                         || !editor.BoneNames.SequenceEqual(timeline.BoneNames)
                         || editor.FloatTrackCount!=timeline.FloatTrackCount
                         || editor.OriginalDurationSeconds!=timeline.OriginalDurationSeconds
+                        || Enumerable.Range(0,timeline.TrackCount).Any(i=>editor.IsTrackEditable(i)!=timeline.IsTrackEditable(i))
                         || (editor.TimingChanged && !canTime))
                         throw new InvalidDataException("This animation changed while the editor was open.");
                     if(checked(editor.FrameCount*editor.TrackCount)>MaxHavokBytes/sizeof(hkQsTransformf))
@@ -159,7 +174,13 @@ internal sealed partial class AnimationPapRetargeter
                     var samples=editor.CopyTransforms().Select(FromEditorPose).ToArray();
                     for(int i=0;i<samples.Length;i++)
                     {
-                        var prior=native->Transforms[Math.Min(timeline.FrameCount-1,i/editor.TrackCount)*editor.TrackCount+i%editor.TrackCount];
+                        int track=i%editor.TrackCount;
+                        if(!timeline.IsTrackEditable(track))
+                        {
+                            samples[i]=native->Transforms[track];
+                            continue;
+                        }
+                        var prior=native->Transforms[Math.Min(timeline.FrameCount-1,i/editor.TrackCount)*editor.TrackCount+track];
                         samples[i].Translation.W=prior.Translation.W;
                         samples[i].Scale.W=prior.Scale.W;
                     }

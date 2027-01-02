@@ -139,12 +139,20 @@ public sealed record PreviewTexture(int Width, int Height, byte[] Bgra)
 /// <summary>Live actor shader colours in linear RGB (copied, never writable game state).</summary>
 public sealed record PreviewAppearance(Vector3 Skin, Vector3 Hair, Vector3 HairHighlight);
 
+/// <summary>Exact paths copied from a loaded renderer material; no inactive option lookup.</summary>
+public sealed record PreviewNativeMaterial(string Path, string? Shader, IReadOnlyDictionary<string,string> Textures);
+
 public sealed record PreviewMaterial(string Name, PreviewMaterialFile? Definition,
-    IReadOnlyDictionary<PreviewSampler, PreviewTexture> Textures, string? Warning = null, PreviewAppearance? Appearance = null)
+    IReadOnlyDictionary<PreviewSampler, PreviewTexture> Textures, string? Warning = null, PreviewAppearance? Appearance = null, string? NativeShader = null)
 {
     public PreviewTexture? Get(PreviewSampler kind) => Textures.TryGetValue(kind, out var value) ? value : null;
 
     public uint FlagsFor(PreviewSampler kind) => Definition?.SamplerFlags is { } flags && flags.TryGetValue(kind, out var value) ? value : 0;
+    // These are non-colour render passes, not skin or garment geometry. A proxy
+    // material must never be presented as an opaque grey surface in the actor studio.
+    public bool AuxiliaryRenderPass => IsAuxiliaryShader(NativeShader ?? Definition?.Shader);
+    public static bool IsAuxiliaryShader(string? shader) => shader is not null &&
+        Path.GetFileName(shader.Replace('\\','/')).ToLowerInvariant() is "characterocclusion.shpk" or "directionalshadow.shpk";
     public bool NormalBlueCutout => Definition?.Shader.ToLowerInvariant() is "character.shpk" or "characterlegacy.shpk";
     public bool Hair => Definition?.Shader.Equals("hair.shpk",StringComparison.OrdinalIgnoreCase)==true;
     public bool Skin => Definition?.Shader.Equals("skin.shpk",StringComparison.OrdinalIgnoreCase)==true;
