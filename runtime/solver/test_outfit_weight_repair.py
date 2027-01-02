@@ -158,3 +158,15 @@ def test_empty_mutable_export_cannot_hide_real_native_geometry(tmp_path):
     result=server_core.METHODS['correct_outfit_weights']({'models':[dict(source_glb=str(source),output_glb=str(out),source_mdl=str(mdl),output_mdl=str(out_mdl))]})
     assert result['status']=='unavailable',result
     assert not out.exists() and not out_mdl.exists()
+
+
+def test_effective_native_rows_ignore_roundoff_but_preserve_real_packed_edits():
+    from lobofit.outfit_weight_repair import _native_effective_changes
+    original=np.array([[153/255,102/255],[153/255,102/255]],dtype=float)
+    candidate=original.copy()
+    candidate[0,0]+=1e-12;candidate[0,1]-=1e-12
+    assert _native_effective_changes(original,candidate) is None
+    candidate[1]=[152/255,103/255]
+    actual=_native_effective_changes(original,candidate)
+    np.testing.assert_array_equal(actual[0],original[0])
+    np.testing.assert_array_equal(actual[1],candidate[1])

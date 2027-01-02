@@ -170,6 +170,21 @@ def _localize(domains, proposed, keys, offsets, witnesses, capacity, complete):
     return out
 
 
+def _native_effective_changes(original, candidate):
+    """Keep only row changes representable by the native byte writer.
+
+    The GLB decoded float representation and normalized native palette can
+    differ by a few floating-point ulps. The native writer already considers
+    differences <=2e-6 unchanged, far below a single 1/255 weight unit.
+    Preserve such rows byte-for-byte and never create a spurious output model.
+    """
+    changed=np.any(np.abs(candidate-original)>2e-6,axis=1)
+    if not changed.any():return None
+    result=original.copy()
+    result[changed]=candidate[changed]
+    return result
+
+
 def _stage_glb(export, source, output, glb, changes):
     """Patch precisely the changed skin rows; all other binary bytes remain exact."""
     ed=export.GLBEditor(source)
@@ -363,8 +378,10 @@ def repair(payload,export):
                 or np.any(np.count_nonzero(q>1e-8,axis=1)>caps[k])
                 or not np.allclose(q.sum(1),1,rtol=0,atol=1e-7)):
                 raise ValueError(f'Accepted motion field violates original garment controls or native palette in {k}: independent delta={np.max(np.abs(q[fixed]-base[fixed]),initial=0):.9g}, outside={np.max(q[:,~np.asarray(palette[k],bool)],initial=0):.9g}, active={np.max(np.count_nonzero(q>1e-8,axis=1),initial=0)}/{caps[k]}, mass={np.max(np.abs(q.sum(1)-1),initial=0):.9g}.')
-            local=native_donor_weights(q,names,glbs[m].data(n)['joint_names'])
-            if not np.array_equal(local,glbs[m].data(n)['W']):finals.setdefault(m,{})[n]=local
+            original=glbs[m].data(n)
+            local=native_donor_weights(q,names,original['joint_names'])
+            effective=_native_effective_changes(original['W'],local)
+            if effective is not None:finals.setdefault(m,{})[n]=effective
         if not finals:return result('no_improvement',dict(report,reason='No changed native weight rows survived qualification.'))
         def temporary(path):
             target=Path(path);target.parent.mkdir(parents=True,exist_ok=True)
