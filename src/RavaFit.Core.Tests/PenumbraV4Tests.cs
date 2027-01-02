@@ -513,7 +513,7 @@ public sealed class PenumbraV4Tests
         Assert.Equal(originalVisibilityJson, sourceVisibility.Node.ToJsonString());
 
         var generatedVisibility = Assert.Single(after.Groups.Where(group =>
-            string.Equals(group.Node["Description"]?.GetValue<string>(), $"RavaFit attribute visibility: {generated.Id!.Value:D}", StringComparison.OrdinalIgnoreCase)));
+            string.Equals(group.Node["RavaFitMarker"]?.GetValue<string>(), $"RavaFit attribute visibility: {generated.Id!.Value:D}", StringComparison.OrdinalIgnoreCase)));
         Assert.Equal("Visibility · Neolithe M", generatedVisibility.Name);
         Assert.NotEqual(sourceVisibility.Id, generatedVisibility.Id);
         var condition = Assert.IsType<JsonObject>(generatedVisibility.Node["Condition"]);

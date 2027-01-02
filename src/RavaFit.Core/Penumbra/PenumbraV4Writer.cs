@@ -203,7 +203,7 @@ public sealed partial class PenumbraV4Writer
         pageNames[customPage.ToString()] = "Customise";
 
         var marker = $"RavaFit attribute visibility: {parentOptionId:D}";
-        var groupNode = groups.OfType<JsonObject>().FirstOrDefault(group => string.Equals(ReadString(group, "Description"), marker, StringComparison.OrdinalIgnoreCase));
+        var groupNode = groups.OfType<JsonObject>().FirstOrDefault(group => string.Equals(ReadInternalMarker(group), marker, StringComparison.OrdinalIgnoreCase));
         var addedGroup = false;
         if (groupNode is null)
         {
@@ -214,7 +214,8 @@ public sealed partial class PenumbraV4Writer
                 ["Type"] = "Multi",
                 ["Id"] = Guid.NewGuid().ToString("D"),
                 ["Name"] = $"Visibility · {parentOption.Name}",
-                ["Description"] = marker,
+                ["RavaFitMarker"] = marker,
+                ["Description"] = "Show or hide individual outfit details.",
                 ["Page"] = customPage,
                 ["Priority"] = priority,
                 ["DefaultSettings"] = 0UL,
@@ -341,7 +342,8 @@ public sealed partial class PenumbraV4Writer
             ["Type"] = "Single",
             ["Id"] = groupId.ToString("D"),
             ["Name"] = toggleName.Trim(),
-            ["Description"] = visibilityMarker,
+            ["RavaFitMarker"] = visibilityMarker,
+            ["Description"] = "Show or hide the selected outfit detail.",
             ["Page"] = customPage,
             ["Priority"] = visibilityPriority,
             ["DefaultSettings"] = 0,
@@ -375,7 +377,7 @@ public sealed partial class PenumbraV4Writer
 
     private static bool IsVisibilityControlFor(JsonObject group, Guid parentOptionId, string marker)
     {
-        if (!string.Equals(ReadString(group, "Description"), marker, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(ReadInternalMarker(group), marker, StringComparison.OrdinalIgnoreCase))
             return false;
         if (PenumbraV4Document.FindProperty(group, "Condition") is not JsonObject condition)
             return false;
@@ -787,7 +789,7 @@ public sealed partial class PenumbraV4Writer
         var marker = $"RavaFit attribute visibility: {sourceOptionId:D}";
         var sourceGroups = groups.OfType<JsonObject>()
             .Where(group => string.Equals(ReadString(group, "Type"), "Multi", StringComparison.OrdinalIgnoreCase))
-            .Where(group => string.Equals(ReadString(group, "Description"), marker, StringComparison.OrdinalIgnoreCase))
+            .Where(group => string.Equals(ReadInternalMarker(group), marker, StringComparison.OrdinalIgnoreCase))
             .Where(group =>
             {
                 if (PenumbraV4Document.FindProperty(group, "Condition") is not JsonObject condition)
@@ -809,7 +811,7 @@ public sealed partial class PenumbraV4Writer
             var name = $"Visibility · {generatedOptionName}";
             SetProperty(clone, "Id", JsonValue.Create(newGroupId.ToString("D")));
             SetProperty(clone, "Name", JsonValue.Create(name));
-            SetProperty(clone, "Description", JsonValue.Create($"RavaFit attribute visibility: {generatedOptionId:D}"));
+            SetInternalMarker(clone, $"RavaFit attribute visibility: {generatedOptionId:D}", "Show or hide individual outfit details.");
             SetProperty(clone, "Condition", new JsonObject
             {
                 ["Type"] = "Setting",

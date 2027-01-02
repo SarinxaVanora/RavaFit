@@ -190,7 +190,7 @@ internal sealed class ModCleanupService
         if (paths.Any(path => HasExtension(path, ".pap", ".tmb"))) kinds |= ModOptionKind.Animation;
         if (paths.Any(path => HasExtension(path, ".mdl", ".mtrl", ".tex", ".imc") || path.Contains("chara/equipment/", StringComparison.OrdinalIgnoreCase) || path.Contains("chara/accessory/", StringComparison.OrdinalIgnoreCase))) kinds |= ModOptionKind.Gear;
         if (localFiles.Any(path => path.Replace('\\', '/').Contains("RavaFit/", StringComparison.OrdinalIgnoreCase))
-            || ($"{group.Name} {ReadString(group.Node, "Description")} {option.Name} {ReadString(option.Node, "Description")}").Contains("RavaFit", StringComparison.OrdinalIgnoreCase))
+            || ($"{group.Name} {ReadString(group.Node, "Description")} {ReadString(group.Node, "RavaFitMarker")} {option.Name} {ReadString(option.Node, "Description")} {ReadString(option.Node, "RavaFitMarker")}").Contains("RavaFit", StringComparison.OrdinalIgnoreCase))
             kinds |= ModOptionKind.RavaFitGenerated;
         if (kinds == ModOptionKind.None) kinds = ModOptionKind.Other;
         return new ModOptionCleanupCandidate(group.StableKey, group.Name, group.Type, option.StableKey, option.Name, kinds, localFiles.Count, category);

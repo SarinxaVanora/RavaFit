@@ -4072,7 +4072,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         if (_plugin.Conversion.Progress.Stage is ConversionStage.Idle)
             return;
         ImGuiHelpers.ScaledDummy(7f);
-        ImGui.ProgressBar(_plugin.Conversion.Progress.Progress, new Vector2(-1, 0), _plugin.Conversion.Progress.Detail);
+        ImGui.ProgressBar(_plugin.Conversion.Progress.Progress, new Vector2(-1, 0), GetFriendlyProgressText(_plugin.Conversion.Progress));
     }
 
     private void DrawMessage()

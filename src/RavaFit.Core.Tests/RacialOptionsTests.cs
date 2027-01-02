@@ -65,6 +65,91 @@ public sealed class RacialOptionsTests
     }
 
     [Fact]
+    public async Task ModelOnlyPortsCanBeSelectedWithAnotherSourceBodyAndHaveFriendlyDescriptions()
+    {
+        using var fixture = new Fixture();
+        var root = JsonNode.Parse(File.ReadAllText(fixture.Meta))!.AsObject();
+        var origin = root["Groups"]![0]!.AsObject();
+        var source = origin["Options"]![0]!.AsObject();
+        source.Remove("Manipulations");
+        source.Remove("FileSwaps");
+        source["Files"] = new JsonObject { [OriginModel] = "source/top.mdl" };
+        var originalId = source["Id"]!.GetValue<string>();
+        // The user's ordinary body selection is already a different option.
+        origin["DefaultSettings"] = 1;
+        File.WriteAllText(fixture.Meta, root.ToJsonString());
+        var writer = new PenumbraV4Writer();
+        await writer.AppendRaceSwapOptionsAsync(
+            [fixture.Request("Example Body - Female Viera", (VieraChest, "viera/top.mdl"))], "1801", []);
+        await writer.AppendRaceSwapOptionsAsync(
+            [fixture.Request("Example Body - Male Roegadyn", (RoeChest, "roe/top.mdl"))], "0901", []);
+        var after = PenumbraV4Document.Load(fixture.Meta);
+        Assert.Equal(1, after.GetGroup("Original").Node["DefaultSettings"]!.GetValue<int>());
+        foreach (var group in after.Groups.Where(g => g.Name != "Original"))
+        {
+            Assert.Null(group.Options[1].Node["Condition"]);
+            Assert.DoesNotContain(originalId, group.Options[1].Node["Description"]!.GetValue<string>());
+            Assert.DoesNotContain("chara/", group.Node["Description"]!.GetValue<string>());
+            Assert.DoesNotContain("(e0001)", group.Name);
+            Assert.DoesNotContain("Female Viera", group.Options[1].Name);
+        }
+        // A Penumbra save may drop private extension fields. Stable IDs and the
+        // selector's actual MDL redirect still identify the existing port.
+        var saved = after.Root.DeepClone().AsObject();
+        foreach (var group in saved["Groups"]!.AsArray().OfType<JsonObject>())
+        {
+            group.Remove("RavaFitMarker");
+            foreach (var option in group["Options"]!.AsArray().OfType<JsonObject>()) option.Remove("RavaFitMarker");
+        }
+        File.WriteAllText(fixture.Meta, saved.ToJsonString());
+        Assert.True(PenumbraV4Writer.HasRacialOption(PenumbraV4Document.Load(fixture.Meta),
+            "Original", "Source", VieraChest, "Example Body - Female Viera"));
+        await writer.AppendRaceSwapOptionsAsync([fixture.Request("Second Body", (VieraChest, "viera/second.mdl"))], "1801", []);
+        after = PenumbraV4Document.Load(fixture.Meta);
+        Assert.Equal(3, FindTarget(after, VieraChest).Options.Count);
+        Assert.Equal(3, after.Groups.Count);
+    }
+
+    [Fact]
+    public async Task RavaFitAttributeControlsStayAvailableOnIndependentPort()
+    {
+        using var fixture = new Fixture();
+        var root = JsonNode.Parse(File.ReadAllText(fixture.Meta))!.AsObject();
+        var source = root["Groups"]![0]!["Options"]![0]!.AsObject();
+        source.Remove("FileSwaps");
+        source["Files"] = new JsonObject { [OriginModel] = "source/top.mdl" };
+        source["Manipulations"] = new JsonArray(new JsonObject
+        {
+            ["Type"] = "Atr", ["Manipulation"] = new JsonObject { ["Attribute"] = "atrx_ravafit_test", ["Entry"] = false },
+        });
+        var parent = source["Id"]!.GetValue<string>();
+        root["Groups"]!.AsArray().Add(new JsonObject
+        {
+            ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = "Visibility", ["Type"] = "Multi",
+            ["Description"] = $"RavaFit attribute visibility: {parent}",
+            ["Condition"] = new JsonObject { ["Type"] = "Setting", ["Setting"] = parent },
+            ["DefaultSettings"] = 1, ["Options"] = new JsonArray(new JsonObject
+            {
+                ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = "Show detail", ["Manipulations"] = new JsonArray(new JsonObject
+                {
+                    ["Type"] = "Atr", ["Manipulation"] = new JsonObject { ["Attribute"] = "atrx_ravafit_test", ["Entry"] = true },
+                }),
+            }),
+        });
+        File.WriteAllText(fixture.Meta, root.ToJsonString());
+        await new PenumbraV4Writer().AppendRaceSwapOptionsAsync(
+            [fixture.Request("Viera Body", (VieraChest, "viera/top.mdl"))], "1801", []);
+        var after = PenumbraV4Document.Load(fixture.Meta);
+        var option = FindTarget(after, VieraChest).Options[1];
+        Assert.Null(option.Node["Condition"]);
+        Assert.Equal(1801, option.Node["Manipulations"]![0]!["Manipulation"]!["GenderRaceCondition"]!.GetValue<int>());
+        var control = Assert.Single(after.Groups, g => g.Name == "Visibility · Viera Body");
+        Assert.Equal(option.Id!.Value.ToString("D"), control.Node["Condition"]!["Setting"]!.GetValue<string>());
+        Assert.Equal(1801, control.Options[0].Node["Manipulations"]![0]!["Manipulation"]!["GenderRaceCondition"]!.GetValue<int>());
+        Assert.DoesNotContain(option.Id.Value.ToString("D"), control.Node["Description"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task SamePathVariantsAreExclusiveButDifferentSlotsInSameBatchRemainIndependent()
     {
         using var fixture = new Fixture();
@@ -99,7 +184,8 @@ public sealed class RacialOptionsTests
         var group = FindTarget(after, VieraChest);
         Assert.Equal(3, group.Options.Count);
         Assert.NotEqual(group.Options[1].Name, group.Options[2].Name);
-        Assert.NotEqual(group.Options[1].Node["Condition"]!.ToJsonString(), group.Options[2].Node["Condition"]!.ToJsonString());
+        Assert.NotNull(group.Options[1].Node["Condition"]);
+        Assert.Null(group.Options[2].Node["Condition"]);
         Assert.True(PenumbraV4Writer.HasRacialOption(after, "Original", "Other", VieraChest, "Body M"));
     }
 
@@ -209,7 +295,7 @@ public sealed class RacialOptionsTests
     }
 
     private static V4GroupInfo FindTarget(PenumbraV4Document document, string path)
-        => Assert.Single(document.Groups, group => group.Node["Description"]?.GetValue<string>() == $"RavaFit racial model: {path}");
+        => Assert.Single(document.Groups, group => group.Node["RavaFitMarker"]?.GetValue<string>() == $"RavaFit racial model: {path}");
 
     private static JsonObject CreateImc() => new()
     {

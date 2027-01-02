@@ -191,7 +191,7 @@ public static partial class EquipmentRaceActivation
     private static bool? And(bool? a, bool? b) => a == false || b == false ? false : a == true && b == true ? true : null;
 
     private static bool IsCurrentTargetSelector(V4GroupInfo group, EquipmentRaceActivationTarget target)
-        => string.Equals(PenumbraV4Document.ReadString(group.Node, "Description"), $"RavaFit racial model: {target.GamePath}", StringComparison.OrdinalIgnoreCase);
+        => PenumbraV4Writer.IsRaceSelector(group.Node, target.GamePath);
 
     private static Dictionary<JsonObject, bool?> BuildSelectedStates(PenumbraV4Document document,
         V4GroupInfo sourceGroup, V4OptionInfo sourceOption, EquipmentRaceActivationTarget target,

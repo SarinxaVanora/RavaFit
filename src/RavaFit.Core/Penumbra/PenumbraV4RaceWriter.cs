@@ -17,16 +17,93 @@ public sealed partial class PenumbraV4Writer
     private static string SourceMarker(Guid source, string name) => $"{RacialOptionMarker}{source:D}|{name}";
 
     private static bool IsRacialGroup(JsonObject group)
-        => ReadString(group, "Description")?.StartsWith(RacialGroupMarker, StringComparison.Ordinal) == true;
+        => ReadInternalMarker(group)?.StartsWith(RacialGroupMarker, StringComparison.Ordinal) == true || RacialGroupPath(group) is not null;
 
     public static bool HasRacialOption(PenumbraV4Document document, string groupKey, string sourceOptionKey,
         string targetGamePath, string outputName)
     {
         var source = document.GetOption(document.GetGroup(groupKey), sourceOptionKey);
         if (source.Id is not Guid sourceId) return false;
-        var marker = RacialGroupMarker + RaceModelKey(targetGamePath);
-        return document.Groups.Any(group => string.Equals(ReadString(group.Node, "Description"), marker, StringComparison.OrdinalIgnoreCase)
-            && group.Options.Any(option => string.Equals(ReadString(option.Node, "Description"), SourceMarker(sourceId, outputName), StringComparison.OrdinalIgnoreCase)));
+        var path = RaceModelKey(targetGamePath);
+        return document.Groups.Any(group => IsRaceSelector(group.Node, path)
+            && group.Options.Any(option => string.Equals(ReadInternalMarker(option.Node), SourceMarker(sourceId, outputName), StringComparison.OrdinalIgnoreCase)
+                || option.Id == StableRacialOptionId(path, sourceId, outputName)));
+    }
+
+    internal static string? ReadInternalMarker(JsonObject node)
+        => ReadString(node, "RavaFitMarker") ?? ReadString(node, "Description");
+
+    private static void SetInternalMarker(JsonObject node, string marker, string description)
+    {
+        SetProperty(node, "RavaFitMarker", JsonValue.Create(marker));
+        SetProperty(node, "Description", JsonValue.Create(description));
+    }
+
+    private static Guid StableRacialOptionId(string path, Guid source, string name)
+        => new(SHA256.HashData(Encoding.UTF8.GetBytes($"RavaFit/racial/v1|{path}|{source:D}|{name.ToLowerInvariant()}")).AsSpan(0, 16));
+
+    // Penumbra can drop unknown JSON fields when saving. Identify a generated
+    // selector by its exact structural contract rather than its visible description.
+    private static string? RacialGroupPath(JsonObject group)
+    {
+        if (ReadString(group, "Type") != "Single"
+            || PenumbraV4Document.FindProperty(group, "Options") is not JsonArray options
+            || options.Count < 2 || options[0] is not JsonObject off
+            || ReadString(off, "Name") != "Original / Off"
+            || (off["Files"] as JsonObject)?.Count > 0
+            || (off["FileSwaps"] as JsonObject)?.Count > 0
+            || (off["Manipulations"] as JsonArray)?.Count > 0) return null;
+        var paths = options.Skip(1).OfType<JsonObject>().SelectMany(option =>
+            (option["Files"] as JsonObject ?? []).Where(pair => pair.Key.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+                .Select(pair => RaceModelKey(pair.Key))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (paths.Length != 1) return null;
+        var raceMatch = Regex.Match(paths[0], @"/model/c([0-9]{4})");
+        var race = raceMatch.Success ? CharacterRaceCatalog.FromCode(raceMatch.Groups[1].Value) : null;
+        return race is not null && ReadString(group, "Name")?.StartsWith(race.DisplayName + " · ", StringComparison.OrdinalIgnoreCase) == true
+            ? paths[0] : null;
+    }
+
+    internal static bool IsRaceSelector(JsonObject group, string path)
+        => string.Equals(ReadInternalMarker(group), RacialGroupMarker + RaceModelKey(path), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(RacialGroupPath(group), RaceModelKey(path), StringComparison.OrdinalIgnoreCase);
+
+    // Copy the source's shared resource effects only if no alternative can
+    // disagree. Never copy source model redirects or unscoped foreign metadata.
+    private static bool CopyIndependentSourceEffects(PenumbraV4Document document,
+        V4OptionInfo sourceOption, JsonObject generated, string race)
+    {
+        var source = sourceOption.Node;
+        var otherContainers = document.Groups.SelectMany(g => g.Options.Select(o => o.Node)
+                .Concat((g.Node["Containers"] as JsonArray ?? []).OfType<JsonObject>()))
+            .Where(node => !ReferenceEquals(node, source)).ToList();
+        if (document.Root["DefaultData"] is JsonObject defaults) otherContainers.Add(defaults);
+        var maps = new List<(string Property, string Key, JsonNode? Value)>();
+        foreach (var property in new[] { "Files", "FileSwaps" })
+        foreach (var pair in (source[property] as JsonObject ?? []))
+        {
+            if (pair.Key.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)) continue;
+            if (otherContainers.Any(node => new[] { "Files", "FileSwaps" }.Any(otherProperty =>
+                (node[otherProperty] as JsonObject)?.Any(other => RaceModelKey(other.Key) == RaceModelKey(pair.Key)
+                    && (property != otherProperty || !EquivalentMapValue(pair.Value, other.Value))) == true)))
+                return false;
+            maps.Add((property, pair.Key, pair.Value));
+        }
+        var attributes = new List<JsonObject>();
+        foreach (var manipulation in (source["Manipulations"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            // The exact new EQDP is created separately; the original race's EQDP stays with it.
+            if (ReadString(manipulation, "Type") == "Eqdp") continue;
+            if (ReadString(manipulation, "Type") != "Atr" || manipulation["Manipulation"] is not JsonObject payload
+                || ReadString(payload, "Attribute")?.StartsWith("atrx_ravafit_", StringComparison.OrdinalIgnoreCase) != true)
+                return false;
+            var clone = manipulation.DeepClone().AsObject();
+            clone["Manipulation"]!["GenderRaceCondition"] = int.Parse(race, CultureInfo.InvariantCulture);
+            attributes.Add(clone);
+        }
+        foreach (var (property, key, value) in maps)
+            generated[property]!.AsObject()[key] = value?.DeepClone();
+        foreach (var attribute in attributes) generated["Manipulations"]!.AsArray().Add(attribute);
+        return true;
     }
 
     private sealed record RacialAddition(V4AppendRequest Request, JsonObject Group, JsonObject Option, string TargetPath,
@@ -56,8 +133,8 @@ public sealed partial class PenumbraV4Writer
             ?? throw new InvalidDataException("Penumbra V4 meta.json has no Groups array.");
         var additions = new List<RacialAddition>();
         var protectedGroups = document.Groups.Where(group => !IsRacialGroup(group.Node)
-                && ReadString(group.Node, "Description") != SharedImcMarker
-                && ReadString(group.Node, "Description")?.StartsWith(SharedSupportMarker, StringComparison.Ordinal) != true)
+                && ReadInternalMarker(group.Node) != SharedImcMarker
+                && ReadInternalMarker(group.Node)?.StartsWith(SharedSupportMarker, StringComparison.Ordinal) != true)
             .Select(group => (group.Node, Json: group.Node.ToJsonString())).ToArray();
 
         var racePage = GetOrCreateRacePage(document, groups, "Race / Gender Ports");
@@ -90,28 +167,39 @@ public sealed partial class PenumbraV4Writer
                 var options = PenumbraV4Document.FindProperty(group, "Options") as JsonArray
                     ?? throw new InvalidDataException("Generated race group has no Options array.");
                 var marker = SourceMarker(sourceId, request.NewOptionName);
-                if (options.OfType<JsonObject>().Any(option => string.Equals(ReadString(option, "Description"), marker, StringComparison.OrdinalIgnoreCase)))
+                var optionId = StableRacialOptionId(gamePath, sourceId, request.NewOptionName);
+                if (options.OfType<JsonObject>().Any(option => string.Equals(ReadInternalMarker(option), marker, StringComparison.OrdinalIgnoreCase) || ReadGuid(option, "Id") == optionId))
                     throw new InvalidOperationException($"'{request.NewOptionName}' already exists for this source and target model.");
 
-                var optionName = UniqueOptionName(options, request.NewOptionName, sourceOption.Name);
-                var optionId = Guid.NewGuid();
+                var displayName = request.NewOptionName.EndsWith($" - {race.DisplayName}", StringComparison.OrdinalIgnoreCase)
+                    ? request.NewOptionName[..^(race.DisplayName.Length + 3)] : request.NewOptionName;
+                var words = displayName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (words.Length > 1)
+                    displayName = string.Join(" ", words.Where((word, i) => i == 0 || !word.Equals(words[0], StringComparison.OrdinalIgnoreCase)));
+                var optionName = UniqueOptionName(options, displayName, sourceOption.Name);
                 var option = new JsonObject
                 {
                     ["Id"] = optionId.ToString("D"),
                     ["Name"] = optionName,
-                    ["Description"] = marker,
+                    ["RavaFitMarker"] = marker,
+                    ["Description"] = "Use this fitted model for the selected race.",
                     ["Files"] = new JsonObject(),
                     ["FileSwaps"] = new JsonObject(),
                     ["Manipulations"] = new JsonArray(),
                 };
-                // An original option keeps its shared material/swap/native metadata active. A port
-                // made from an existing race overlay retains the original dependency, not a new
-                // dependency on an exclusive sibling in the same generated group.
+                // Model choices must be independent across races. Only retain a source
+                // dependency if real shared resources/metadata cannot safely be copied.
+                // Explicit creator-authored conditions remain authoritative.
+                var independent = CopyIndependentSourceEffects(document, sourceOption, option, race.Code);
+                if (!independent && ReferenceEquals(sourceGroup.Node, group))
+                    throw new InvalidDataException("This variant requires shared resources from an exclusive option. Choose the original model option instead.");
                 var sourceCondition = CombineConditions("And",
-                    IsRacialGroup(sourceGroup.Node) ? null : SettingCondition(sourceId),
+                    independent ? null : SettingCondition(sourceId),
                     PenumbraV4Document.FindProperty(sourceGroup.Node, "Condition"),
                     PenumbraV4Document.FindProperty(sourceOption.Node, "Condition"));
                 if (sourceCondition is not null) option["Condition"] = sourceCondition;
+                if (!independent)
+                    option["Description"] = $"Requires {sourceGroup.Name} / {sourceOption.Name} for shared materials or settings.";
 
                 ApplyGeneratedRedirections((JsonObject)option["Files"]!, new V4AppendRequest(metaPath,
                     request.GroupKey, request.SourceOptionKey, request.NewOptionName,
@@ -126,7 +214,21 @@ public sealed partial class PenumbraV4Writer
                         option["Manipulations"]!.AsArray().Add(eqdp);
                 }
                 options.Add(option);
-                additions.Add(new RacialAddition(request, group, option, gamePath, groupId, optionId, []));
+                if (independent && sourceId != optionId && option["Manipulations"]!.AsArray().OfType<JsonObject>()
+                    .Any(m => ReadString(m, "Type") == "Atr"))
+                {
+                    foreach (var cloned in CloneAttributeVisibilityGroupsForGeneratedOption(document, sourceId, optionId, optionName))
+                    {
+                        var clone = groups.OfType<JsonObject>().Single(g => ReadGuid(g, "Id") == cloned.Id);
+                        foreach (var control in clone["Options"]!.AsArray().OfType<JsonObject>())
+                        foreach (var manipulation in (control["Manipulations"] as JsonArray ?? []).OfType<JsonObject>())
+                            if (ReadString(manipulation, "Type") == "Atr" && manipulation["Manipulation"] is JsonObject payload)
+                                payload["GenderRaceCondition"] = int.Parse(race.Code, CultureInfo.InvariantCulture);
+                    }
+                }
+                var warnings = new List<string>();
+                if (!independent) warnings.Add($"Select {sourceGroup.Name} / {sourceOption.Name} to use this port: it controls shared resources.");
+                additions.Add(new RacialAddition(request, group, option, gamePath, groupId, optionId, warnings));
             }
         }
 
@@ -177,7 +279,7 @@ public sealed partial class PenumbraV4Writer
             // different race's resources. A selected racial model is the only intentional override.
             var supportMarker = SharedSupportMarker + BodySupportSignature(body);
             var reusable = groups.OfType<JsonObject>().FirstOrDefault(group =>
-                ReadString(group, "Description")?.Split('\n', 2)[0] == supportMarker);
+                ReadInternalMarker(group)?.Split('\n', 2)[0] == supportMarker);
             if (reusable is not null)
             {
                 // Sharing a control only makes sense when every new parent can use its already
@@ -195,12 +297,12 @@ public sealed partial class PenumbraV4Writer
             if (TryFoldAlwaysOnTargetGroup(parent.Option, body)) continue;
 
             var pathInfo = ParseRacialModelPath(parent.TargetPath, race.Code);
-            var name = $"{BuildTargetGroupDisplayName(request.BodyName, ReadString(body, "Name") ?? "Options", body)} · {race.DisplayName} · {pathInfo.Slot} ({pathInfo.SetCode})";
+            var name = $"{BuildTargetGroupDisplayName(request.BodyName, ReadString(body, "Name") ?? "Options", body)} · {race.DisplayName} · {pathInfo.Slot}";
             SetProperty(body, "Id", JsonValue.Create(Guid.NewGuid().ToString("D")));
             SetProperty(body, "Name", JsonValue.Create(UniqueGroupName(groups, name)));
             var originalDescription = ReadString(body, "Description");
-            SetProperty(body, "Description", JsonValue.Create(string.IsNullOrWhiteSpace(originalDescription)
-                ? supportMarker : $"{supportMarker}\n{originalDescription}"));
+            SetInternalMarker(body, supportMarker, string.IsNullOrWhiteSpace(originalDescription)
+                ? "Choose the details for this fitted body." : originalDescription);
             SetProperty(body, "Page", JsonValue.Create(bodyPage));
             SetProperty(body, "Condition", condition);
             if (PenumbraV4Document.FindProperty(body, "Options") is JsonArray options)
@@ -276,7 +378,7 @@ public sealed partial class PenumbraV4Writer
         (string Slot, int SetId, string SetCode) pathInfo, int page)
     {
         var marker = RacialGroupMarker + targetPath;
-        var existing = groups.OfType<JsonObject>().Where(group => string.Equals(ReadString(group, "Description"), marker, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var existing = groups.OfType<JsonObject>().Where(group => IsRaceSelector(group, targetPath)).ToArray();
         if (existing.Length != 0)
         {
             if (existing.Length != 1 || ReadString(existing[0], "Type") != "Single"
@@ -287,6 +389,7 @@ public sealed partial class PenumbraV4Writer
                 || (PenumbraV4Document.FindProperty(off, "FileSwaps") as JsonObject)?.Count > 0
                 || (PenumbraV4Document.FindProperty(off, "Manipulations") as JsonArray)?.Count > 0)
                 throw new InvalidDataException($"Existing race group for '{targetPath}' is not a safe independent selector.");
+            SetInternalMarker(existing[0], marker, "Choose the fitted model for this race and equipment slot.");
             return existing[0];
         }
         var maxPriority = groups.OfType<JsonObject>().Select(group => ReadInt(group, "Priority") ?? 0).DefaultIfEmpty(0).Max();
@@ -294,8 +397,9 @@ public sealed partial class PenumbraV4Writer
         {
             ["Type"] = "Single",
             ["Id"] = Guid.NewGuid().ToString("D"),
-            ["Name"] = $"{race.DisplayName} · {pathInfo.Slot} ({pathInfo.SetCode})",
-            ["Description"] = marker,
+            ["Name"] = UniqueGroupName(groups, $"{race.DisplayName} · {pathInfo.Slot}"),
+            ["RavaFitMarker"] = marker,
+            ["Description"] = "Choose the fitted model for this race and equipment slot.",
             ["Page"] = page,
             ["Priority"] = maxPriority == int.MaxValue ? int.MaxValue : maxPriority + 1,
             ["DefaultSettings"] = 0,
@@ -411,7 +515,7 @@ public sealed partial class PenumbraV4Writer
         }
 
         var existing = groups.OfType<JsonObject>().Where(group => IsImc(group) && IsSameImcDomain(group, body)).ToArray();
-        var shared = existing.FirstOrDefault(group => ReadString(group, "Description") == SharedImcMarker
+        var shared = existing.FirstOrDefault(group => ReadInternalMarker(group) == SharedImcMarker
             && ImcControlSignature(group) == ImcControlSignature(body));
         if (shared is not null && existing.All(group => ReferenceEquals(group, shared)))
         {
@@ -446,7 +550,7 @@ public sealed partial class PenumbraV4Writer
         SetProperty(body, "DefaultSettings", JsonValue.Create(defaults | (1UL << disableIndex)));
         SetProperty(body, "Id", JsonValue.Create(Guid.NewGuid().ToString("D")));
         SetProperty(body, "Name", JsonValue.Create(UniqueGroupName(groups, $"{BuildTargetGroupDisplayName(request.BodyName, ReadString(body, "Name") ?? "Options", body)} · Shared IMC")));
-        SetProperty(body, "Description", JsonValue.Create(SharedImcMarker));
+        SetInternalMarker(body, SharedImcMarker, "These equipment settings apply to all races. Enable only if needed.");
         SetProperty(body, "Page", JsonValue.Create(page));
         SetProperty(body, "Condition", condition);
         foreach (var option in options.OfType<JsonObject>())

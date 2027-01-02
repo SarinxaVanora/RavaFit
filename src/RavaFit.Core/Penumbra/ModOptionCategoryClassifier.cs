@@ -37,7 +37,7 @@ public static partial class ModOptionCategoryClassifier
         var groupName = Tokens(group.Name);
         var page = Tokens(pageName);
         var optionName = Tokens(option.Name);
-        var groupDescription = ReadString(group.Node, "Description") ?? string.Empty;
+        var groupDescription = PenumbraV4Writer.ReadInternalMarker(group.Node) ?? string.Empty;
         var optionDescription = ReadString(option.Node, "Description") ?? string.Empty;
         var explicitVisibility = groupDescription.StartsWith("RavaFit visibility control:", StringComparison.OrdinalIgnoreCase)
             || groupDescription.StartsWith("RavaFit attribute visibility:", StringComparison.OrdinalIgnoreCase)

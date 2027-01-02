@@ -132,8 +132,8 @@ public sealed class EquipmentRaceActivationTests
         Assert.Equal(2, added.Count);
         var document = fixture.Load();
         Assert.Equal(before, document.Root["Groups"]![0]!.ToJsonString());
-        var chestGroup = document.Groups.Single(group => group.Node["Description"]?.GetValue<string>() == $"RavaFit racial model: {VieraChest}");
-        var wristGroup = document.Groups.Single(group => group.Node["Description"]?.GetValue<string>() == $"RavaFit racial model: {VieraWrist}");
+        var chestGroup = document.Groups.Single(group => group.Node["RavaFitMarker"]?.GetValue<string>() == $"RavaFit racial model: {VieraChest}");
+        var wristGroup = document.Groups.Single(group => group.Node["RavaFitMarker"]?.GetValue<string>() == $"RavaFit racial model: {VieraWrist}");
         Assert.Empty(chestGroup.Options[0].Node["Manipulations"]!.AsArray());
         Assert.Equal(12, Entry(chestGroup.Options[1].Node["Manipulations"]![0]!.AsObject()));
         Assert.Equal(32, Entry(wristGroup.Options[1].Node["Manipulations"]![0]!.AsObject()));

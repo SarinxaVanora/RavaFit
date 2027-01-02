@@ -949,8 +949,12 @@ internal sealed class ConversionService
                     cancellationToken, targetEqdpDefaults, activeSettings).ConfigureAwait(false);
                 metaCommitted = true;
                 var optionWarnings = results.Select(result => result.Warning).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
-                if (optionWarnings.Length > 0)
-                    LastWarning = string.Join("\n", new[] { LastWarning }.Concat(optionWarnings).Where(warning => !string.IsNullOrWhiteSpace(warning)));
+                foreach (var warning in optionWarnings)
+                    _log.Warning("RavaFit mod option warning: {Warning}", warning);
+                if (optionWarnings.Any(w => w.StartsWith("Select ", StringComparison.Ordinal)))
+                    AddUserWarning("Some ports require a shared material or setting. Check the option description in Penumbra.");
+                if (optionWarnings.Any(w => !w.StartsWith("Select ", StringComparison.Ordinal)))
+                    AddUserWarning("Some optional body settings were kept unchanged. See the Dalamud log for details.");
             }
             catch
             {
@@ -1585,9 +1589,15 @@ internal sealed class ConversionService
                 continue;
             var warning = entry.GetString()!;
             _log.Warning("RavaFit conversion warning: {Warning}", warning);
-            if (!LastWarning.Contains(warning, StringComparison.Ordinal))
-                LastWarning = string.IsNullOrEmpty(LastWarning) ? warning : LastWarning + "\n" + warning;
         }
+        foreach (var message in ConversionWarningSummary.Describe(reply))
+            AddUserWarning(message);
+    }
+
+    private void AddUserWarning(string warning)
+    {
+        if (!LastWarning.Split('\n').Contains(warning, StringComparer.Ordinal))
+            LastWarning = string.IsNullOrEmpty(LastWarning) ? warning : LastWarning + "\n" + warning;
     }
 
     private async Task FitPreparedOutfitAsync(IReadOnlyList<PreparedOutfitFit> fits, CancellationToken cancellationToken)
