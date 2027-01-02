@@ -39,7 +39,18 @@ internal sealed class ModCleanupService
             .ToArray();
     }
 
-    public async Task<ModOptionCleanupResult> RemoveOptionsAsync(PenumbraModInfo mod, IReadOnlyList<ModOptionCleanupSelection> selections, CancellationToken cancellationToken = default)
+    public ModOptionRemovalPreview PreviewRemoval(PenumbraModInfo mod, IReadOnlyList<ModOptionCleanupSelection> selections)
+    {
+        var path = Path.Combine(mod.ModRoot, "meta.json");
+        var original = File.ReadAllBytes(path);
+        var document = PenumbraV4Document.Load(path);
+        var plan = ModOptionRemovalPlan.Apply(document, selections, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original)));
+        if (!original.AsSpan().SequenceEqual(File.ReadAllBytes(path)))
+            throw new InvalidDataException("The mod changed while preparing the preview. Refresh and retry.");
+        return plan;
+    }
+
+    public async Task<ModOptionCleanupResult> RemoveOptionsAsync(PenumbraModInfo mod, IReadOnlyList<ModOptionCleanupSelection> selections, string expectedMetadataHash, CancellationToken cancellationToken = default)
     {
         if (selections.Count == 0) throw new InvalidOperationException("Select at least one option to remove.");
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -53,60 +64,12 @@ internal sealed class ModCleanupService
             var groups = PenumbraV4Document.FindProperty(document.Root, "Groups") as JsonArray
                 ?? throw new InvalidDataException("Penumbra V4 metadata has no Groups array.");
 
-            var requested = selections.Select(selection => $"{selection.GroupKey}\u001f{selection.OptionKey}").ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var removedOptionIds = new HashSet<Guid>();
-            var groupsMadeEmpty = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var removedOptions = 0;
-            var removedGroups = 0;
-
-            foreach (var group in document.Groups)
-            {
-                var optionArray = PenumbraV4Document.FindProperty(group.Node, "Options") as JsonArray;
-                if (optionArray is null) continue;
-                var removeIndices = new List<int>();
-                for (var index = 0; index < group.Options.Count; index++)
-                {
-                    var option = group.Options[index];
-                    if (!requested.Contains($"{group.StableKey}\u001f{option.StableKey}")) continue;
-                    removeIndices.Add(index);
-                    if (option.Id is { } id) removedOptionIds.Add(id);
-                }
-                if (removeIndices.Count == 0) continue;
-                foreach (var index in removeIndices.OrderByDescending(value => value))
-                    optionArray.RemoveAt(index);
-                AdjustDefaultSettings(group.Node, group.Type, removeIndices, group.Options.Count);
-                if (optionArray.Count == 0) groupsMadeEmpty.Add(group.StableKey);
-                removedOptions += removeIndices.Count;
-            }
-
-            var changed = true;
-            while (changed)
-            {
-                changed = false;
-                for (var index = groups.Count - 1; index >= 0; index--)
-                {
-                    if (groups[index] is not JsonObject groupNode) continue;
-                    var optionArray = PenumbraV4Document.FindProperty(groupNode, "Options") as JsonArray;
-                    var groupKey = ReadString(groupNode, "Id") ?? ReadString(groupNode, "Name") ?? string.Empty;
-                    var selectedGroupBecameEmpty = optionArray is not null && optionArray.Count == 0 && groupsMadeEmpty.Contains(groupKey);
-                    var dependsOnRemoved = ContainsAnySettingReference(PenumbraV4Document.FindProperty(groupNode, "Condition"), removedOptionIds);
-                    if (!selectedGroupBecameEmpty && !dependsOnRemoved) continue;
-                    if (optionArray is not null)
-                    {
-                        foreach (var option in optionArray.OfType<JsonObject>())
-                        {
-                            var idText = ReadString(option, "Id");
-                            if (Guid.TryParse(idText, out var id)) removedOptionIds.Add(id);
-                        }
-                    }
-                    groups.RemoveAt(index);
-                    removedGroups++;
-                    changed = true;
-                }
-            }
-
-            if (removedOptions == 0)
-                throw new InvalidOperationException("None of the selected options still exist. Refresh the mod and try again.");
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(originalMetaBytes));
+            if (!string.Equals(hash, expectedMetadataHash, StringComparison.Ordinal))
+                throw new InvalidDataException("The mod changed since the removal preview. Nothing was removed; review it again.");
+            var plan = ModOptionRemovalPlan.Apply(document, selections, hash);
+            var removedOptions = plan.Rows.Count;
+            var removedGroups = plan.RemovedGroups;
 
             RemoveUnusedPageNames(document.Root, groups);
             Status = "Writing metadata";
@@ -209,58 +172,6 @@ internal sealed class ModCleanupService
             if (int.TryParse(key, out var page) && !used.Contains(page)) pageNames.Remove(key);
     }
 
-    private static void AdjustDefaultSettings(JsonObject group, string groupType, IReadOnlyList<int> removedIndices, int oldOptionCount)
-    {
-        if (removedIndices.Count == 0) return;
-        var node = PenumbraV4Document.FindProperty(group, "DefaultSettings");
-        if (node is null) return;
-        var defaultName = PenumbraV4Document.FindPropertyName(group, "DefaultSettings") ?? "DefaultSettings";
-        if (string.Equals(groupType, "Multi", StringComparison.OrdinalIgnoreCase))
-        {
-            var value = ReadUInt64(node);
-            foreach (var index in removedIndices.OrderByDescending(value => value))
-            {
-                var lower = index == 0 ? 0UL : value & ((1UL << index) - 1UL);
-                var upper = index >= 63 ? 0UL : (value >> (index + 1)) << index;
-                value = lower | upper;
-            }
-            group[defaultName] = JsonValue.Create(value);
-            return;
-        }
-
-        var current = ReadInt(node);
-        if (current < 0) current = 0;
-        foreach (var index in removedIndices.OrderBy(value => value))
-        {
-            if (index < current) current--;
-            else if (index == current) current = Math.Min(current, Math.Max(0, oldOptionCount - removedIndices.Count - 1));
-        }
-        group[defaultName] = JsonValue.Create(Math.Max(0, current));
-    }
-
-    private static bool ContainsAnySettingReference(JsonNode? node, IReadOnlySet<Guid> removed)
-    {
-        if (node is null || removed.Count == 0) return false;
-        if (node is JsonObject obj)
-        {
-            foreach (var pair in obj)
-            {
-                if (string.Equals(pair.Key, "Setting", StringComparison.OrdinalIgnoreCase)
-                    && pair.Value is JsonValue value
-                    && value.TryGetValue<string>(out var text)
-                    && Guid.TryParse(text, out var id)
-                    && removed.Contains(id)) return true;
-                if (ContainsAnySettingReference(pair.Value, removed)) return true;
-            }
-        }
-        else if (node is JsonArray array)
-        {
-            foreach (var child in array)
-                if (ContainsAnySettingReference(child, removed)) return true;
-        }
-        return false;
-    }
-
     private static HashSet<string> CollectLocalFiles(JsonNode node)
     {
         var output = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -329,17 +240,6 @@ internal sealed class ModCleanupService
         {
             if (value.TryGetValue<int>(out var integer)) return integer;
             if (value.TryGetValue<long>(out var longer)) return checked((int)longer);
-        }
-        return 0;
-    }
-
-    private static ulong ReadUInt64(JsonNode? node)
-    {
-        if (node is JsonValue value)
-        {
-            if (value.TryGetValue<ulong>(out var unsigned)) return unsigned;
-            if (value.TryGetValue<long>(out var signed) && signed >= 0) return (ulong)signed;
-            if (value.TryGetValue<int>(out var integer) && integer >= 0) return (ulong)integer;
         }
         return 0;
     }

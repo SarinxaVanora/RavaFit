@@ -61,7 +61,7 @@ internal sealed partial class MainWindow
 
         RavaFitUiChrome.DrawSectionTitle(_bodyManagementFamily,
             "Enable or disable whole bodies. All their slots and variants follow the same setting; installed files are never removed.");
-        using var card = RavaFitUiChrome.BeginCard("##RavaFitManageBodiesCard", GetWorkCardHeight(150f), allowScroll: true, resetScroll: _resetScrollThisFrame);
+        using var card = RavaFitUiChrome.BeginCard("##RavaFitManageBodiesCard");
         var variants = installed.Where(variant =>
             string.Equals(BodyFamily(variant), _bodyManagementFamily, StringComparison.OrdinalIgnoreCase));
         var groups = variants.GroupBy(_plugin.Bodies.BodyKey, StringComparer.OrdinalIgnoreCase)
@@ -93,6 +93,28 @@ internal sealed partial class MainWindow
 
         var busy = _plugin.Conversion.Busy || _plugin.Customise.Busy || _bodyImportBusy;
         if (busy) RavaFitUiChrome.DrawMutedText("Body availability can be changed when the current operation finishes.");
+        if (ImGui.GetContentRegionAvail().X < 520f * ImGuiHelpers.GlobalScale)
+        {
+            foreach (var group in visible)
+            {
+                var body = group.First();
+                var enabled = _plugin.Bodies.IsEnabled(body);
+                using (ImRaii.Disabled(busy))
+                {
+                    if (ImGui.Checkbox($"##BodyEnabled_{group.Key}", ref enabled) && _plugin.Bodies.SetBodyEnabled(body, enabled))
+                    {
+                        _plugin.Configuration.DisabledBodyKeys = _plugin.Bodies.DisabledBodyKeys;
+                        _plugin.SaveConfiguration();
+                        OnBodyAvailabilityChanged();
+                    }
+                }
+                ImGui.SameLine();
+                ImGui.TextWrapped(body.DisplayBodyName);
+                RavaFitUiChrome.DrawMutedWrappedText($"{group.Count()} variants · {string.Join(", ", BodySlots.All.Where(slot => group.Any(v => string.Equals(v.Slot, slot, StringComparison.OrdinalIgnoreCase))))}");
+                ImGui.Separator();
+            }
+            return;
+        }
         if (ImGui.BeginTable("##RavaFitManagedBodies", 4, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.RowBg | ImGuiTableFlags.NoSavedSettings))
         {
             ImGui.TableSetupColumn("Enabled", ImGuiTableColumnFlags.WidthFixed, 64f * ImGuiHelpers.GlobalScale);
@@ -116,7 +138,7 @@ internal sealed partial class MainWindow
                     }
                 }
                 ImGui.TableNextColumn();
-                ImGui.TextUnformatted(body.DisplayBodyName);
+                ImGui.TextWrapped(body.DisplayBodyName);
                 ImGui.TableNextColumn();
                 ImGui.TextWrapped(string.Join(", ", BodySlots.All.Where(slot =>
                     group.Any(variant => string.Equals(variant.Slot, slot, StringComparison.OrdinalIgnoreCase)))));

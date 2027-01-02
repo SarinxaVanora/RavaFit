@@ -203,6 +203,8 @@ internal sealed partial class MainWindow : Window, IDisposable
     private readonly HashSet<string> _customiseCleanupSelected = [];
     private readonly HashSet<string> _animationCleanupSelected = [];
     private string _customiseCleanupFilter = string.Empty;
+    private string _cleanupFamilyFilter = string.Empty;
+    private string _cleanupVisibleSignature = string.Empty;
     private ModOptionCategory? _customiseCleanupCategory;
     private string _animationCleanupFilter = string.Empty;
     private bool _convertUseVanilla;
@@ -242,7 +244,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         _plugin = plugin;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(720, 640),
+            MinimumSize = new Vector2(420, 300),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue),
         };
     }
@@ -288,16 +290,25 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         using var chrome = RavaFitUiChrome.BeginScope();
-        DrawHeader();
-        using (ImRaii.Disabled(_quickOutfitBusy)) DrawNavigation();
-        DrawAssetPanel();
-        if (_plugin.Assets.GetStatus().Busy)
-            return;
-
+        // Keep navigation pinned on ordinary windows. On very small/high-DPI
+        // windows it joins the scrollable page rather than consuming the viewport.
+        var pinnedNavigation = ImGui.GetContentRegionAvail().Y >= 430f * ImGuiHelpers.GlobalScale
+            && ImGui.GetContentRegionAvail().X >= 480f * ImGuiHelpers.GlobalScale;
+        if (pinnedNavigation)
+        {
+            DrawHeader();
+            using (ImRaii.Disabled(_quickOutfitBusy)) DrawNavigation();
+        }
         if (ImGui.BeginChild("##RavaFitMainContent", new Vector2(0f, 0f), false, ImGuiWindowFlags.None))
         {
             if (_resetScrollThisFrame) ImGui.SetScrollY(0f);
-            switch (_currentTab)
+            if (!pinnedNavigation)
+            {
+                DrawHeader();
+                using (ImRaii.Disabled(_quickOutfitBusy)) DrawNavigation();
+            }
+            DrawAssetPanel();
+            if (!_plugin.Assets.GetStatus().Busy) switch (_currentTab)
             {
                 case MainTab.Convert:
                     DrawConvertTab();
@@ -401,7 +412,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
-        using (RavaFitUiChrome.BeginCard("##RavaFitAssetSetupCard", 195f * ImGuiHelpers.GlobalScale, allowScroll: false))
+        using (RavaFitUiChrome.BeginCard("##RavaFitAssetSetupCard"))
         {
             ImGui.TextUnformatted(assets.Checking ? "Checking GitHub..." : assets.Stage);
             if (!string.IsNullOrWhiteSpace(assets.Detail))
@@ -447,26 +458,11 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGuiHelpers.ScaledDummy(7f);
     }
 
-    private static float GetWorkCardHeight(float minimum = 220f)
-    {
-        var minimumHeight = minimum * ImGuiHelpers.GlobalScale;
-        return MathF.Max(minimumHeight, ImGui.GetContentRegionAvail().Y);
-    }
-
-    private float GetConvertSourceCardHeight()
-    {
-        var scale = ImGuiHelpers.GlobalScale;
-        if (!_plugin.Penumbra.Available) return 138f * scale;
-        if (!_convertUseVanilla) return 112f * scale;
-
-        return 196f * scale;
-    }
-
     private static float GetFieldColumnWidth()
     {
         var scale = ImGuiHelpers.GlobalScale;
         var available = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        return Math.Clamp(available * 0.28f, 78f * scale, 116f * scale);
+        return MathF.Max(1f, MathF.Min(116f * scale, available * 0.30f));
     }
 
     private void DrawNavigation()
@@ -500,7 +496,11 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private static bool SelectComboOption(string label, bool selected = false)
     {
-        if (!ImGui.Selectable(label, selected)) return false;
+        var title = label.Split("##", 2)[0];
+        var shown = RavaFitUiChrome.FitLabel(title, ImGui.GetContentRegionAvail().X);
+        var clicked = ImGui.Selectable(shown == title ? label : shown + "###" + label, selected, ImGuiSelectableFlags.None, new Vector2(MathF.Max(1f, ImGui.GetContentRegionAvail().X),0));
+        if (ImGui.IsItemHovered() && shown != title) ImGui.SetTooltip(title);
+        if (!clicked) return false;
         ImGui.CloseCurrentPopup();
         return true;
     }
@@ -520,7 +520,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         DrawQuickOutfitTools();
         if (_quickOutfitBusy) { DrawMessage(); return; }
         RavaFitUiChrome.DrawSectionTitle("Outfit", "Choose a mod or vanilla item");
-        using (RavaFitUiChrome.BeginCard("##RavaFitSourceCard", GetConvertSourceCardHeight(), allowScroll: false))
+        using (RavaFitUiChrome.BeginCard("##RavaFitSourceCard"))
         {
             if (!_plugin.Penumbra.Available)
             {
@@ -567,7 +567,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         RavaFitUiChrome.DrawSectionTitle("Outfit mapping", "Pick the pieces and target bodies.");
-        using (RavaFitUiChrome.BeginCard("##RavaFitOutfitRowsCard", GetWorkCardHeight(), allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitOutfitRowsCard"))
         {
             if (!_convertUseVanilla) DrawCreatorPermissionsNotice();
             DrawOutfitRows();
@@ -583,20 +583,21 @@ internal sealed partial class MainWindow : Window, IDisposable
             && !_plugin.Cleanup.Busy && !_plugin.AnimationPort.Busy && _plugin.Penumbra.Available
             && _plugin.Penumbra.ModsEnabled && _plugin.Solver.ConversionReady
             && _plugin.CharacterRace.Current is not null && _plugin.ModelBridge.Status.Available;
-        var space = ImGui.GetContentRegionAvail().X - 2 * ImGui.GetStyle().ItemSpacing.X;
+        var space = MathF.Max(1f, ImGui.GetContentRegionAvail().X - 2 * ImGui.GetStyle().ItemSpacing.X);
+        var wide = space * 0.48f >= ImGui.CalcTextSize("Correct current outfit weights").X + 2 * ImGui.GetStyle().FramePadding.X;
         using (ImRaii.Disabled(!canStart || !_plugin.Solver.WeightRepairReady))
         {
-            if (ImGui.Button("Correct current outfit weights", new Vector2(space * 0.48f, 0)))
+            if (ImGui.Button("Correct current outfit weights", new Vector2(wide ? space * 0.48f : -1f, 0)))
                 StartQuickOutfit(null, null);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(_plugin.Solver.WeightRepairReady
                 ? "Correct movement weights while keeping the outfit shape exactly as it is."
                 : "Install the latest runtime to use weight correction.");
-        ImGui.SameLine();
+        if (wide) ImGui.SameLine();
         using (ImRaii.Disabled(!canStart || !_plugin.Bodies.Ready))
         {
-            if (ImGui.Button("Rue → YAB", new Vector2(space * 0.26f, 0)))
+            if (ImGui.Button("Rue → YAB", new Vector2(wide ? space * 0.26f : MathF.Max(1f,(ImGui.GetContentRegionAvail().X - ImGui.GetStyle().ItemSpacing.X) / 2), 0)))
                 StartQuickOutfit("rue", "yab");
             ImGui.SameLine();
             if (ImGui.Button("YAB → Rue", new Vector2(-1, 0)))
@@ -692,7 +693,8 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         var scale = ImGuiHelpers.GlobalScale;
         var rowHeight = ImGui.GetFrameHeightWithSpacing();
-        var height = Math.Clamp((visibleCount * rowHeight) + (6f * scale), 72f * scale, 300f * scale);
+        var maxHeight = MathF.Max(rowHeight, MathF.Min(300f * scale, ImGui.GetIO().DisplaySize.Y * 0.42f));
+        var height = Math.Clamp((visibleCount * rowHeight) + (6f * scale), MathF.Min(rowHeight * 2, maxHeight), maxHeight);
         if (ImGui.BeginChild(id, new Vector2(-1f, height), false, ImGuiWindowFlags.None))
         {
             if (_resetScrollThisFrame) ImGui.SetScrollY(0f);
@@ -763,7 +765,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         DrawCustomiseSubTabs();
         ImGuiHelpers.ScaledDummy(8f);
         RavaFitUiChrome.DrawSectionTitle("Mod", _customiseSubTab == CustomiseSubTab.RemoveOptions ? "Select the mod you want to edit" : "Select the model you want to customise");
-        using (RavaFitUiChrome.BeginCard("##RavaFitCustomiseSource", 112f * ImGuiHelpers.GlobalScale, allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitCustomiseSource"))
         {
             if (!_plugin.Penumbra.Available)
             {
@@ -788,8 +790,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         DrawCreatorPermissionsNotice();
-        var cardHeight = GetWorkCardHeight(440f);
-        using (RavaFitUiChrome.BeginCard("##RavaFitCustomiseWork", cardHeight, allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitCustomiseWork"))
         {
             switch (_customiseSubTab)
             {
@@ -856,7 +857,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         if (ImGui.RadioButton("Separate toggles", _customiseVisibilityMode == VisibilityCreationMode.Separate))
             _customiseVisibilityMode = VisibilityCreationMode.Separate;
-        ImGui.SameLine();
+        if (ImGui.GetContentRegionAvail().X > 360f * ImGuiHelpers.GlobalScale) ImGui.SameLine();
         if (ImGui.RadioButton("All selected as one", _customiseVisibilityMode == VisibilityCreationMode.Combined))
             _customiseVisibilityMode = VisibilityCreationMode.Combined;
 
@@ -1048,11 +1049,16 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         RavaFitUiChrome.DrawSectionTitle("Remove options");
         ImGui.TextColored(ErrorColour, "This is permanent.");
-        RavaFitUiChrome.DrawMutedWrappedText("Pick what you want gone. Dependent groups are removed with their parent; shared files stay put.");
+        RavaFitUiChrome.DrawMutedWrappedText("Pick what you want gone. Review dependent options before deleting; shared files stay put.");
         ImGuiHelpers.ScaledDummy(6f);
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.InputTextWithHint("##CleanupFamily", "Family or size (e.g. Rue, Neolithe, Medium)...", ref _cleanupFamilyFilter, 128)
+            && !string.IsNullOrWhiteSpace(_cleanupFamilyFilter))
+            _customiseCleanupCategory = null;
+        RavaFitUiChrome.DrawMutedWrappedText("Match a whole family or size name across groups and options. Use All to search across every category.");
         var categories = _cleanupCandidates.GroupBy(candidate => candidate.Category).OrderBy(group => group.Key).ToArray();
         if (_customiseCleanupCategory.HasValue && !categories.Any(group => group.Key == _customiseCleanupCategory.Value))
-            _customiseCleanupCategory = categories.FirstOrDefault()?.Key;
+            _customiseCleanupCategory = null;
         if (categories.Length > 0)
         {
             var tabs = new List<(string Label, bool Selected, Action Activate)>
@@ -1072,24 +1078,9 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
         bool InCategory(ModOptionCleanupCandidate candidate)
             => !_customiseCleanupCategory.HasValue || candidate.Category == _customiseCleanupCategory.Value;
-        DrawCleanupCandidateList(_cleanupCandidates, _customiseCleanupSelected, ref _customiseCleanupFilter, InCategory, $"##CustomiseCleanup-{_customiseCleanupCategory?.ToString() ?? "All"}", showCategory: true);
-        if (_customiseCleanupSelected.Count > 0)
-        {
-            var visibleSelected = _cleanupCandidates.Count(candidate => InCategory(candidate) && MatchesCleanupFilter(candidate, _customiseCleanupFilter)
-                && _customiseCleanupSelected.Contains(CleanupKey(candidate.GroupKey, candidate.OptionKey)));
-            var hidden = _customiseCleanupSelected.Count - visibleSelected;
-            RavaFitUiChrome.DrawMutedWrappedText(hidden == 0
-                ? $"{_customiseCleanupSelected.Count} selected."
-                : $"{_customiseCleanupSelected.Count} selected, including {hidden} outside this tab or search. All selected options will be removed.");
-            if (ImGui.SmallButton("Clear all selections##CustomiseCleanup")) _customiseCleanupSelected.Clear();
-        }
-        ImGuiHelpers.ScaledDummy(7f);
-        using (ImRaii.Disabled(_plugin.Cleanup.Busy || _selectedMod is null || _customiseCleanupSelected.Count == 0))
-        {
-            var label = _plugin.Cleanup.Busy ? "Working..." : $"Permanently remove {_customiseCleanupSelected.Count} option{(_customiseCleanupSelected.Count == 1 ? string.Empty : "s")}";
-            if (ImGui.Button(label, new Vector2(-1, 34f * ImGuiHelpers.GlobalScale)))
-                StartCleanup(_customiseCleanupSelected);
-        }
+        DrawCleanupCandidateList(_cleanupCandidates, _customiseCleanupSelected, ref _customiseCleanupFilter, InCategory,
+            "##CustomiseCleanup", showCategory: true, family: _cleanupFamilyFilter);
+        DrawCleanupRemovalControls(_customiseCleanupSelected, "customise");
     }
 
     private bool CanCreateVisibilityToggles()
@@ -1315,8 +1306,8 @@ internal sealed partial class MainWindow : Window, IDisposable
         var scale = ImGuiHelpers.GlobalScale;
         var availableWidth = ImGui.GetContentRegionAvail().X;
         var vertical = availableWidth < 860f * scale;
-        var listHeight = vertical ? 230f * scale : Math.Clamp(ImGui.GetContentRegionAvail().Y * 0.58f, 330f * scale, 520f * scale);
-        var previewHeight = vertical ? 360f * scale : listHeight;
+        var listHeight = Math.Clamp(ImGui.GetWindowHeight() * (vertical ? 0.30f : 0.53f), 130f * scale, 520f * scale);
+        var previewHeight = vertical ? Math.Clamp(ImGui.GetWindowHeight() * 0.55f, 180f * scale, 520f * scale) : listHeight;
 
         if (vertical)
         {
@@ -1408,7 +1399,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             {
                 ImGui.SetCursorScreenPos(new Vector2(rowMin.X + (9f * ImGuiHelpers.GlobalScale), rowMin.Y + frameHeight + ImGui.GetStyle().ItemSpacing.Y));
                 var name = _customisePartToggleNames.TryGetValue(part.PartIndex, out var existing) ? existing : string.Empty;
-                ImGui.SetNextItemWidth(MathF.Max(80f * ImGuiHelpers.GlobalScale, rowMax.X - rowMin.X - (18f * ImGuiHelpers.GlobalScale)));
+                ImGui.SetNextItemWidth(MathF.Max(1f, rowMax.X - rowMin.X - (18f * ImGuiHelpers.GlobalScale)));
                 if (ImGui.InputTextWithHint($"##CustomisePartToggleName-{part.PartIndex}", "Name this toggle", ref name, 96)) _customisePartToggleNames[part.PartIndex] = name;
             }
 
@@ -1454,7 +1445,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
         if (!compactToolbar) ImGui.SameLine();
         ImGui.Checkbox("Dim others", ref _customisePreviewDimOthers);
-        ImGui.SameLine();
+        if (!compactToolbar) ImGui.SameLine();
         ImGui.Checkbox("Only selected", ref _customisePreviewOnlySelected);
 
         var buttons = new (string Label, Action Action)[]
@@ -1470,18 +1461,18 @@ internal sealed partial class MainWindow : Window, IDisposable
         };
         var xStart = ImGui.GetCursorPosX();
         var right = xStart + ImGui.GetContentRegionAvail().X;
-        foreach (var button in buttons)
+        for (var i = 0; i < buttons.Length; i++)
         {
-            var width = ImGui.CalcTextSize(button.Label).X + (16f * scaleUi);
-            if (ImGui.GetCursorPosX() + width > right && ImGui.GetCursorPosX() > xStart + 1f) ImGui.NewLine();
+            var button = buttons[i];
+            var width = ImGui.CalcTextSize(button.Label).X + 2 * ImGui.GetStyle().FramePadding.X;
+            if (i > 0 && ImGui.GetItemRectMax().X + 4f * scaleUi + width <= ImGui.GetWindowPos().X + right - ImGui.GetScrollX())
+                ImGui.SameLine(0f, 4f * scaleUi);
             if (ImGui.SmallButton(button.Label)) button.Action();
-            ImGui.SameLine(0f, 4f * scaleUi);
         }
-        ImGui.NewLine();
 
         var toolbarHeight = MathF.Max(0f, ImGui.GetCursorPosY() - toolbarStartY);
-        var height = MathF.Max(240f * scaleUi, totalHeight - toolbarHeight - (8f * scaleUi));
-        var size = new Vector2(MathF.Max(180f * scaleUi, ImGui.GetContentRegionAvail().X), height);
+        var height = MathF.Max(100f * scaleUi, totalHeight - toolbarHeight - (8f * scaleUi));
+        var size = new Vector2(MathF.Max(1f, ImGui.GetContentRegionAvail().X), height);
         ImGui.InvisibleButton("##CustomisePartPreview", size);
         var min = ImGui.GetItemRectMin();
         var max = ImGui.GetItemRectMax();
@@ -1502,7 +1493,9 @@ internal sealed partial class MainWindow : Window, IDisposable
         {
             var text = _customiseInspecting ? "Loading model..." : "Full-fidelity preview requires runtime 1.2.4 — refresh assets";
             var textSize = ImGui.CalcTextSize(text);
-            draw.AddText((min + max - textSize) * 0.5f, ImGui.GetColorU32(new Vector4(0.65f, 0.65f, 0.7f, 1f)), text);
+            draw.PushClipRect(min,max,true);
+            draw.AddText(new Vector2(MathF.Max(min.X + 4f,(min.X + max.X - textSize.X) * 0.5f),(min.Y + max.Y - textSize.Y) * 0.5f), ImGui.GetColorU32(new Vector4(0.65f, 0.65f, 0.7f, 1f)), text);
+            draw.PopClipRect();
             return;
         }
 
@@ -1627,44 +1620,114 @@ internal sealed partial class MainWindow : Window, IDisposable
         _ => "Other",
     };
 
-    private static bool MatchesCleanupFilter(ModOptionCleanupCandidate candidate, string filter)
-        => string.IsNullOrWhiteSpace(filter)
-            || candidate.GroupName.Contains(filter, StringComparison.OrdinalIgnoreCase)
-            || candidate.OptionName.Contains(filter, StringComparison.OrdinalIgnoreCase);
-
-    private void DrawCleanupCandidateList(IReadOnlyList<ModOptionCleanupCandidate> candidates, HashSet<string> selected, ref string filter, Func<ModOptionCleanupCandidate, bool> predicate, string id, bool showCategory = false)
+    private void DrawCleanupCandidateList(IReadOnlyList<ModOptionCleanupCandidate> candidates, HashSet<string> selected, ref string filter, Func<ModOptionCleanupCandidate, bool> predicate, string id, bool showCategory = false, string family = "")
     {
         ImGui.SetNextItemWidth(-1);
         ImGui.InputTextWithHint(id + "Filter", "Search group or option...", ref filter, 128);
-        var activeFilter = filter;
-        var visible = candidates.Where(predicate).Where(candidate => MatchesCleanupFilter(candidate, activeFilter)).ToArray();
-        if (visible.Length == 0)
+        var visible = ModOptionBulkSelection.Filter(candidates, predicate, filter, family);
+        var signature = $"{id}|{_customiseCleanupCategory}|{filter}|{family}";
+        var edited = signature != _cleanupVisibleSignature;
+        _cleanupVisibleSignature = signature;
+        // Filter/category changes discard hidden selections. No invisible option can be included by accident.
+        ModOptionBulkSelection.RestrictToVisible(selected, visible);
+        var actions = new (string Label, bool Selected, Action Activate)[]
+        {
+            ($"Select all ({visible.Count})", false, () => ModOptionBulkSelection.SelectAllVisible(selected, visible)),
+            ("Clear selection", false, selected.Clear)
+        };
+        using (ImRaii.Disabled(_plugin.Cleanup.Busy || visible.Count == 0))
+            DrawResponsiveSegmentTabs(actions, 120f);
+        RavaFitUiChrome.DrawMutedWrappedText($"{selected.Count} of {visible.Count} matching options selected. Changing the filters deselects hidden options.");
+        if (visible.Count == 0)
         {
             RavaFitUiChrome.DrawMutedText(_selectedMod is null ? "Select a mod." : "No matching options found.");
             return;
         }
 
-        var height = MathF.Min(290f * ImGuiHelpers.GlobalScale, MathF.Max(120f * ImGuiHelpers.GlobalScale, visible.Length * 28f * ImGuiHelpers.GlobalScale));
+        var height = MathF.Min(MathF.Max(ImGui.GetFrameHeightWithSpacing() * 2, ImGui.GetWindowHeight() * 0.34f),
+            MathF.Max(ImGui.GetFrameHeightWithSpacing() * 2, visible.Count * ImGui.GetFrameHeightWithSpacing() + 15f * ImGuiHelpers.GlobalScale));
         var childVisible = ImGui.BeginChild(id + "List", new Vector2(-1, height), true);
-        if (_resetScrollThisFrame) ImGui.SetScrollY(0f);
+        if (_resetScrollThisFrame || edited) ImGui.SetScrollY(0f);
         if (childVisible)
         {
+            using var disabled = ImRaii.Disabled(_plugin.Cleanup.Busy);
             foreach (var candidate in visible)
             {
-                var key = CleanupKey(candidate.GroupKey, candidate.OptionKey);
+                var key = ModOptionBulkSelection.Key(candidate);
                 var value = selected.Contains(key);
                 if (ImGui.Checkbox($"##cleanup-{id}-{key}", ref value))
                 {
                     if (value) selected.Add(key); else selected.Remove(key);
                 }
                 ImGui.SameLine();
-                ImGui.TextUnformatted($"{candidate.GroupName}  /  {candidate.OptionName}");
-                ImGui.SameLine();
-                RavaFitUiChrome.DrawMutedText(showCategory ? CleanupCategoryLabel(candidate.Category) : BuildCleanupKindLabel(candidate.Kinds));
+                ImGui.TextWrapped($"{candidate.GroupName} / {candidate.OptionName} · {(showCategory ? CleanupCategoryLabel(candidate.Category) : BuildCleanupKindLabel(candidate.Kinds))}");
             }
         }
         ImGui.EndChild();
     }
+
+    private bool CleanupWriteBusy => _plugin.Cleanup.Busy || _plugin.Conversion.Busy || _plugin.Customise.Busy
+        || _plugin.AnimationPort.Busy || _quickOutfitBusy || _bodyImportBusy || _rigImportBusy;
+
+    private void DrawCleanupRemovalControls(HashSet<string> selected, string id)
+    {
+        ImGuiHelpers.ScaledDummy(7f);
+        using (ImRaii.Disabled(CleanupWriteBusy || _selectedMod is null || selected.Count == 0))
+        {
+            if (ImGui.Button(_plugin.Cleanup.Busy ? "Working..." : $"Review removal ({selected.Count})##{id}", new Vector2(-1, 34f * ImGuiHelpers.GlobalScale)))
+            {
+                var mod = _selectedMod!;
+                var chosen = _cleanupCandidates.Where(c => selected.Contains(ModOptionBulkSelection.Key(c)))
+                    .Select(c => new ModOptionCleanupSelection(c.GroupKey, c.OptionKey)).ToArray();
+                try
+                {
+                    _cleanupPreview = _plugin.Cleanup.PreviewRemoval(mod, chosen);
+                    _cleanupPreviewMod = mod;
+                    _cleanupPreviewSelections = chosen;
+                    ImGui.OpenPopup("Confirm option removal##" + id);
+                }
+                catch (Exception ex) { SetMessage(ex.Message, true); }
+            }
+        }
+        // The modal is bounded to the current viewport, with a separately scrollable review list.
+        var viewport = ImGui.GetIO().DisplaySize;
+        ImGui.SetNextWindowSize(new Vector2(MathF.Min(620f * ImGuiHelpers.GlobalScale, viewport.X * 0.86f),
+            MathF.Min(500f * ImGuiHelpers.GlobalScale, viewport.Y * 0.80f)), ImGuiCond.Always);
+        if (ImGui.BeginPopupModal("Confirm option removal##" + id, ImGuiWindowFlags.NoResize))
+        {
+            if (_cleanupPreview is { } preview && _cleanupPreviewMod is { } mod)
+            {
+                ImGui.TextWrapped($"Permanently remove {preview.Rows.Count} options from {mod.Name}?");
+                var dependent = preview.Rows.Count(row => row.Dependent);
+                RavaFitUiChrome.DrawMutedWrappedText(dependent == 0
+                    ? $"Only the selected options will be removed. Shared files are kept. {preview.RemovedGroups} empty group(s) will be removed."
+                    : $"Includes {dependent} additional dependent option(s), listed below. Shared files and surviving alternative dependencies are kept.");
+                if (ImGui.BeginChild("##remove-preview",new Vector2(-1, MathF.Max(ImGui.GetFrameHeightWithSpacing(), ImGui.GetContentRegionAvail().Y - 3 * ImGui.GetFrameHeightWithSpacing())),true))
+                    foreach (var row in preview.Rows)
+                        ImGui.TextWrapped($"{(row.Dependent ? "Dependent: " : "")}{row.Group} / {row.Option}");
+                ImGui.EndChild();
+                using (ImRaii.Disabled(CleanupWriteBusy || _selectedMod?.Directory != mod.Directory))
+                {
+                    if (ImGui.Button("Confirm permanent removal",new Vector2(-1,0)))
+                    {
+                        StartCleanup(mod,_cleanupPreviewSelections,preview.MetadataHash);
+                        _cleanupPreview = null;
+                        ImGui.CloseCurrentPopup();
+                    }
+                }
+            }
+            if (ImGui.Button("Cancel",new Vector2(-1,0)))
+            {
+                _cleanupPreview = null;
+                ImGui.CloseCurrentPopup();
+            }
+            ImGui.EndPopup();
+        }
+    }
+
+    private ModOptionRemovalPreview? _cleanupPreview;
+    private PenumbraModInfo? _cleanupPreviewMod;
+    private ModOptionCleanupSelection[] _cleanupPreviewSelections = [];
 
     private static string BuildCleanupKindLabel(ModOptionKind kinds)
     {
@@ -1678,13 +1741,13 @@ internal sealed partial class MainWindow : Window, IDisposable
         return string.Join(" · ", labels);
     }
 
-    private static string CleanupKey(string groupKey, string optionKey) => $"{groupKey}\u001f{optionKey}";
-
     private void RefreshCleanupCandidates()
     {
         _cleanupCandidates = [];
         _customiseCleanupSelected.Clear();
         _animationCleanupSelected.Clear();
+        _cleanupFamilyFilter = string.Empty;
+        _cleanupPreview = null;
         if (_selectedMod is null) return;
         try
         {
@@ -1694,16 +1757,12 @@ internal sealed partial class MainWindow : Window, IDisposable
         catch (Exception ex) { SetMessage(ex.Message, true); }
     }
 
-    private void StartCleanup(HashSet<string> selected)
+    private void StartCleanup(PenumbraModInfo mod, ModOptionCleanupSelection[] chosen, string metadataHash)
     {
-        if (_selectedMod is null || selected.Count == 0) return;
-        var mod = _selectedMod;
-        var chosen = _cleanupCandidates.Where(candidate => selected.Contains(CleanupKey(candidate.GroupKey, candidate.OptionKey)))
-            .Select(candidate => new ModOptionCleanupSelection(candidate.GroupKey, candidate.OptionKey)).ToArray();
-        if (chosen.Length == 0) return;
+        if (chosen.Length == 0 || CleanupWriteBusy) return;
         _ = RunUiTask(async () =>
         {
-            var result = await _plugin.Cleanup.RemoveOptionsAsync(mod, chosen).ConfigureAwait(false);
+            var result = await _plugin.Cleanup.RemoveOptionsAsync(mod, chosen, metadataHash).ConfigureAwait(false);
             _uiActions.Enqueue(() =>
             {
                 _plugin.Penumbra.Refresh();
@@ -1796,7 +1855,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void DrawRaceSwapTab()
     {
         RavaFitUiChrome.DrawSectionTitle("Outfit", "Select a mod");
-        using (RavaFitUiChrome.BeginCard("##RavaFitRaceSwapSourceCard", 108f * ImGuiHelpers.GlobalScale, allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitRaceSwapSourceCard"))
         {
             if (!_plugin.Penumbra.Available)
             {
@@ -1821,7 +1880,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
 
         RavaFitUiChrome.DrawSectionTitle("Outfit mapping");
-        using (RavaFitUiChrome.BeginCard("##RavaFitRaceSwapRowsCard", GetWorkCardHeight(), allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitRaceSwapRowsCard"))
         {
             DrawCreatorPermissionsNotice();
             if (LalafellContentGuard.IsLalafell(GetSwapTargetIdentity()))
@@ -1849,7 +1908,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void DrawAnimationCleanupTab()
     {
         RavaFitUiChrome.DrawSectionTitle("Remove sounds / VFX", "Remove the extras you do not want.");
-        using (RavaFitUiChrome.BeginCard("##RavaFitAnimationCleanupCard", MathF.Max(300f * ImGuiHelpers.GlobalScale, ImGui.GetContentRegionAvail().Y), allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitAnimationCleanupCard"))
         {
             if (ImGui.BeginTable("##AnimationCleanupSource", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
             {
@@ -1863,13 +1922,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             RavaFitUiChrome.DrawMutedWrappedText("Pick the Sound/VFX options you want gone. Anything tied to the animation itself is left alone.");
             ImGuiHelpers.ScaledDummy(7f);
             DrawCleanupCandidateList(_cleanupCandidates, _animationCleanupSelected, ref _animationCleanupFilter, candidate => (candidate.Kinds & (ModOptionKind.Sound | ModOptionKind.Vfx)) != 0 && (candidate.Kinds & ModOptionKind.Animation) == 0, "##AnimationCleanup");
-            ImGuiHelpers.ScaledDummy(7f);
-            using (ImRaii.Disabled(_plugin.Cleanup.Busy || _selectedMod is null || _animationCleanupSelected.Count == 0))
-            {
-                var label = _plugin.Cleanup.Busy ? "Working..." : $"Permanently remove {_animationCleanupSelected.Count} selected option{(_animationCleanupSelected.Count == 1 ? string.Empty : "s")}";
-                if (ImGui.Button(label, new Vector2(-1, 34f * ImGuiHelpers.GlobalScale)))
-                    StartCleanup(_animationCleanupSelected);
-            }
+            DrawCleanupRemovalControls(_animationCleanupSelected, "animation");
             if (_plugin.Cleanup.Busy && !string.IsNullOrWhiteSpace(_plugin.Cleanup.Status))
             {
                 ImGuiHelpers.ScaledDummy(5f);
@@ -1883,8 +1936,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         RavaFitUiChrome.DrawSectionTitle("Animation", "Choose a mod or vanilla player animation");
         var sourceCharacters = _animationUseVanilla ? Array.Empty<CharacterRaceIdentity>() : _plugin.AnimationPort.GetSourceCharacters(_selectedMod).ToArray();
-        var cardHeight = MathF.Max(238f * ImGuiHelpers.GlobalScale, ImGui.GetContentRegionAvail().Y);
-        using (RavaFitUiChrome.BeginCard("##RavaFitAnimationPortCard", cardHeight, allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitAnimationPortCard"))
         {
             if (!_plugin.Penumbra.Available)
             {
@@ -2723,7 +2775,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGui.TableNextRow();
         ImGui.TableNextColumn();
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
+        ImGui.TextWrapped(label);
         ImGui.TableNextColumn();
         drawControl();
     }
@@ -2764,15 +2816,21 @@ internal sealed partial class MainWindow : Window, IDisposable
         {
             var row = rows[slot];
             ImGui.PushID($"{(swap ? "swap" : "convert")}-accessory-{slot}");
-            if (ImGui.BeginTable("##AccessoryRow", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
+            if (ImGui.GetContentRegionAvail().X < 460f * ImGuiHelpers.GlobalScale)
             {
-                ImGui.TableSetupColumn("##enable", ImGuiTableColumnFlags.WidthFixed, 58f * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("##slot", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
+                var enabled = row.Enabled;
+                using (ImRaii.Disabled(row.Selection is null)) if (ImGui.Checkbox($"Refit {slot}", ref enabled)) row.Enabled = enabled;
+                DrawAccessorySelectionCell(row, swap);
+            }
+            else if (ImGui.BeginTable("##AccessoryRow", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
+            {
+                ImGui.TableSetupColumn("##enable", ImGuiTableColumnFlags.WidthFixed, MathF.Min(58f * ImGuiHelpers.GlobalScale, ImGui.GetContentRegionAvail().X * 0.19f));
+                ImGui.TableSetupColumn("##slot", ImGuiTableColumnFlags.WidthFixed, MathF.Min(90f * ImGuiHelpers.GlobalScale, ImGui.GetContentRegionAvail().X * 0.23f));
                 ImGui.TableSetupColumn("##selection", ImGuiTableColumnFlags.WidthStretch, 1f);
                 ImGui.TableNextRow(); ImGui.TableNextColumn();
                 var enabled = row.Enabled;
                 using (ImRaii.Disabled(row.Selection is null)) if (ImGui.Checkbox("Refit", ref enabled)) row.Enabled = enabled;
-                ImGui.TableNextColumn(); ImGui.AlignTextToFramePadding(); ImGui.TextUnformatted(slot);
+                ImGui.TableNextColumn(); ImGui.AlignTextToFramePadding(); ImGui.TextWrapped(slot);
                 ImGui.TableNextColumn(); DrawAccessorySelectionCell(row, swap);
                 ImGui.EndTable();
             }
@@ -2819,9 +2877,24 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         ImGuiHelpers.ScaledDummy(5f);
         ImGui.PushID($"AccessorySupport_{(swap ? "Swap" : "Convert")}_{row.Slot}");
-        if (ImGui.BeginTable("##AccessorySupportBodies", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.RowBg))
+        if (ImGui.GetContentRegionAvail().X < 520f * ImGuiHelpers.GlobalScale)
         {
-            ImGui.TableSetupColumn("Support", ImGuiTableColumnFlags.WidthFixed, 90f * ImGuiHelpers.GlobalScale);
+            foreach (var bodySlot in BodySlots.All.Where(required.Contains))
+            {
+                ImGui.PushID(bodySlot);
+                ImGui.TextWrapped(bodySlot + " support");
+                ImGui.BeginGroup();
+                RavaFitUiChrome.DrawMutedText("Source");
+                DrawAccessoryBodyCell(row, bodySlot, isTarget: false, swap);
+                RavaFitUiChrome.DrawMutedText("Target");
+                DrawAccessoryBodyCell(row, bodySlot, isTarget: true, swap);
+                ImGui.EndGroup();
+                ImGui.PopID();
+            }
+        }
+        else if (ImGui.BeginTable("##AccessorySupportBodies", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.RowBg))
+        {
+            ImGui.TableSetupColumn("Support", ImGuiTableColumnFlags.WidthFixed, MathF.Min(90f * ImGuiHelpers.GlobalScale, ImGui.GetContentRegionAvail().X * 0.23f));
             ImGui.TableSetupColumn("Source", ImGuiTableColumnFlags.WidthStretch, 1f);
             ImGui.TableSetupColumn("Target", ImGuiTableColumnFlags.WidthStretch, 1f);
             ImGui.TableHeadersRow();
@@ -2829,7 +2902,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             {
                 ImGui.PushID(bodySlot);
                 ImGui.TableNextRow();
-                ImGui.TableNextColumn(); ImGui.AlignTextToFramePadding(); ImGui.TextUnformatted(bodySlot);
+                ImGui.TableNextColumn(); ImGui.AlignTextToFramePadding(); ImGui.TextWrapped(bodySlot);
                 ImGui.TableNextColumn(); DrawAccessoryBodyCell(row, bodySlot, isTarget: false, swap);
                 ImGui.TableNextColumn(); DrawAccessoryBodyCell(row, bodySlot, isTarget: true, swap);
                 ImGui.PopID();
@@ -2947,7 +3020,9 @@ internal sealed partial class MainWindow : Window, IDisposable
             var names = string.Join(" and ", support.Select(slot => slot.ToLowerInvariant()));
             var shapeWord = support.Length == 1 ? "body shape" : "body shapes";
             var pieceWord = support.Length == 1 ? "outfit piece" : "outfit pieces";
-            ImGui.TextColored(WarningColour, $"{row.Slot} needs the {names} {shapeWord} to fit properly.");
+            ImGui.PushStyleColor(ImGuiCol.Text, WarningColour);
+            ImGui.TextWrapped($"{row.Slot} needs the {names} {shapeWord} to fit properly.");
+            ImGui.PopStyleColor();
             RavaFitUiChrome.DrawMutedWrappedText(_convertUseVanilla
                 ? $"Choose the {names} target body below. This is only a fitting reference. It won't convert the {names} {pieceWord}."
                 : $"Choose the {names} source and target bodies below. These are only fitting references. They won't convert the {names} {pieceWord}.");
@@ -3029,8 +3104,9 @@ internal sealed partial class MainWindow : Window, IDisposable
             ImGui.TextUnformatted(slot);
             if (supportFor.Count > 0)
             {
-                ImGui.SameLine();
-                ImGui.TextColored(WarningColour, $"Fit support for {string.Join(", ", supportFor)}");
+                ImGui.PushStyleColor(ImGuiCol.Text, WarningColour);
+                ImGui.TextWrapped($"Fit support for {string.Join(", ", supportFor)}");
+                ImGui.PopStyleColor();
             }
             if (ImGui.BeginTable("##fields", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
             {
@@ -3766,7 +3842,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void DrawBodyImportTab()
     {
         RavaFitUiChrome.DrawSectionTitle("Add a body", "Import a body option from an installed Penumbra mod.");
-        using (RavaFitUiChrome.BeginCard("##RavaFitBodyCatalogueImportCard", 248f * ImGuiHelpers.GlobalScale, allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitBodyCatalogueImportCard"))
         {
             if (!_plugin.Penumbra.Available)
             {
@@ -3818,12 +3894,11 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void DrawSkeletonLibraryTab()
     {
         RavaFitUiChrome.DrawSectionTitle("Reference skeletons", "Built-in reference rigs are downloaded automatically. You can import additional local rigs.");
-        using (RavaFitUiChrome.BeginCard("##RavaFitSkeletonImport", GetWorkCardHeight(150f), allowScroll: true, resetScroll: _resetScrollThisFrame))
+        using (RavaFitUiChrome.BeginCard("##RavaFitSkeletonImport"))
         {
-            ImGui.SetNextItemWidth(Math.Max(100f, ImGui.GetContentRegionAvail().X - 100f * ImGuiHelpers.GlobalScale));
+            ImGui.SetNextItemWidth(-1f);
             ImGui.InputText("##RigImportPath", ref _rigImportPath, 2048);
             if (ImGui.IsItemHovered()) ImGui.SetTooltip("Paste the path of a .pmp, compatible ZIP or an existing Penumbra skeleton mod folder.");
-            ImGui.SameLine();
             if (ImGui.Button("File##RigArchive"))
                 _rigFileDialog.OpenFileDialog("Choose reference skeleton archive", "Skeleton archives{.pmp,.zip}", (success, path) =>
                 { if (success) _rigImportPath = path; });
@@ -4298,6 +4373,8 @@ internal sealed partial class MainWindow : Window, IDisposable
         _cleanupCandidates = [];
         _customiseCleanupSelected.Clear();
         _animationCleanupSelected.Clear();
+        _cleanupFamilyFilter = string.Empty;
+        _cleanupPreview = null;
         _selectionFilter = string.Empty;
         _bodyFilter = string.Empty;
         _bodyFilterOwner = string.Empty;
@@ -4351,6 +4428,8 @@ internal sealed partial class MainWindow : Window, IDisposable
         _cleanupCandidates = [];
         _customiseCleanupSelected.Clear();
         _animationCleanupSelected.Clear();
+        _cleanupFamilyFilter = string.Empty;
+        _cleanupPreview = null;
         _uiMessage = string.Empty;
         _uiMessageError = false;
         _plugin.AnimationPort.ResetStatus();

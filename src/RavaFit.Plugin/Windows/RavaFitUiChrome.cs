@@ -249,7 +249,8 @@ internal static class RavaFitUiChrome
             draw.AddText(pillMin + pillPad, ImGui.GetColorU32(col), rightText!);
         }
 
-        ImGui.SetCursorScreenPos(new Vector2(start.X, end.Y + (7f * scale)));
+        ImGui.SetCursorScreenPos(new Vector2(start.X, end.Y));
+        ImGui.Dummy(new Vector2(1f, 1f * scale));
     }
 
     public static void DrawSectionTitle(string title, string? subtitle = null)
@@ -292,32 +293,45 @@ internal static class RavaFitUiChrome
             ImGui.PopStyleColor();
         }
 
-        ImGui.SetCursorScreenPos(new Vector2(pos.X, end.Y + (7f * scale)));
+        ImGui.SetCursorScreenPos(new Vector2(pos.X, end.Y));
+        ImGui.Dummy(new Vector2(1f, 1f * scale));
     }
 
-    public static IDisposable BeginCard(string id, float height = 0f, bool border = true, bool allowScroll = false, bool resetScroll = false)
+    // The main page owns vertical scrolling. Cards are ordinary auto-height
+    // groups, not fixed-size child windows that clip controls or trap scrolling.
+    public static IDisposable BeginCard(string id)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var p = Palette;
-        var styleCount = 0;
-        var colorCount = 0;
-
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 12f * scale); styleCount++;
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, border ? 1f * scale : 0f); styleCount++;
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f) * scale); styleCount++;
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, p.SurfaceRaised); colorCount++;
-        ImGui.PushStyleColor(ImGuiCol.Border, p.BorderSoft); colorCount++;
-
-        var flags = allowScroll ? ImGuiWindowFlags.None : ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        ImGui.BeginChild(id, new Vector2(0f, height), border, flags);
-        if (allowScroll && resetScroll) ImGui.SetScrollY(0f);
-
+        var start = ImGui.GetCursorScreenPos();
+        var width = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        ImGui.PushID(id);
+        ImGui.BeginGroup();
+        ImGui.Dummy(new Vector2(1f, 4f * scale));
         return new Scope(() =>
         {
-            ImGui.EndChild();
-            ImGui.PopStyleColor(colorCount);
-            ImGui.PopStyleVar(styleCount);
+            ImGui.Dummy(new Vector2(1f, 4f * scale));
+            ImGui.EndGroup();
+            var bottom = ImGui.GetItemRectMax().Y;
+            // The border is drawn after the contents so it exactly follows their height.
+            ImGui.GetWindowDrawList().AddRect(start - new Vector2(2f * scale, 0f),
+                new Vector2(start.X + width, bottom), ImGui.GetColorU32(p.BorderSoft), 9f * scale);
+            ImGui.PopID();
         });
+    }
+
+    public static string FitLabel(string label, float available)
+    {
+        if (ImGui.CalcTextSize(label).X <= available) return label;
+        var ellipsis = "…";
+        for (var length = label.Length - 1; length > 0; length--)
+        {
+            // Avoid splitting a surrogate pair in a user-provided label.
+            if (char.IsHighSurrogate(label[length - 1])) continue;
+            var candidate = label[..length] + ellipsis;
+            if (ImGui.CalcTextSize(candidate).X <= available) return candidate;
+        }
+        return ellipsis;
     }
 
     public static bool DrawSegmentTab(string label, bool selected, float? width = null)
@@ -337,7 +351,9 @@ internal static class RavaFitUiChrome
             ImGui.PushStyleColor(ImGuiCol.Text, p.MutedText); colorCount++;
         }
 
-        var pressed = width.HasValue ? ImGui.Button(label, new Vector2(width.Value, 0f)) : ImGui.Button(label);
+        var shown = width.HasValue ? FitLabel(label, MathF.Max(1f,width.Value - 2 * ImGui.GetStyle().FramePadding.X)) : label;
+        var pressed = width.HasValue ? ImGui.Button(shown == label ? label : shown + "###" + label, new Vector2(width.Value, 0f)) : ImGui.Button(label);
+        if (shown != label && ImGui.IsItemHovered()) ImGui.SetTooltip(label);
         ImGui.PopStyleColor(colorCount);
         return pressed;
     }
@@ -345,7 +361,7 @@ internal static class RavaFitUiChrome
     public static void DrawMutedText(string text)
     {
         ImGui.PushStyleColor(ImGuiCol.Text, Palette.MutedText);
-        ImGui.TextUnformatted(text);
+        ImGui.TextWrapped(text);
         ImGui.PopStyleColor();
     }
 
