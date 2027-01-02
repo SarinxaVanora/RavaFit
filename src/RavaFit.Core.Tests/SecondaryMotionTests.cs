@@ -166,6 +166,14 @@ public sealed class SecondaryMotionTests
         Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, Names, Parents, changed, tracks,
             SecondaryMotionOptions.Tail));
 
+        // A bound driver pose may differ only for independently decoded,
+        // independently baked comparison, but an unbound driver never may.
+        Assert.True(SecondaryRigConsensus.Matches(Names, Parents, Rest, Names, Parents, changed, tracks,
+            SecondaryMotionOptions.Tail, allowBoundReferenceDifferences:true));
+        changed[9] = P(.01f, .02f, 0); // unbound tail segment
+        Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, Names, Parents, changed, tracks,
+            SecondaryMotionOptions.Tail, allowBoundReferenceDifferences:true));
+
         var names = Names.ToArray();
         names[11] = "not_the_same_native_bone";
         Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, names, Parents, Rest, tracks,
@@ -178,6 +186,26 @@ public sealed class SecondaryMotionTests
         names[9] = "not_a_tail_segment";
         Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, names, Parents, Rest, tracks,
             SecondaryMotionOptions.Tail));
+    }
+
+    [Fact]
+    public void IndependentActualPhysicsBakesCanCertifyBoundReferenceVariation()
+    {
+        short[] tracks=[1,2,4,6,7,8,9,10,11];
+        var frames=Clip(tracks);
+        var alternative=Rest.ToArray();
+        alternative[1]=alternative[1] with {Translation=alternative[1].Translation+new Vector3(.0000001f,0,0)};
+        static AnimationPose Convert(Pose p)=>new(p.Translation,p.Rotation,p.Scale);
+        var a=new EditableAnimationTimeline(Duration,Names,Parents,Rest.Select(Convert).ToArray(),tracks,
+            frames.Select(Convert).ToArray(),[],0);
+        var b=new EditableAnimationTimeline(Duration,Names,Parents,alternative.Select(Convert).ToArray(),tracks,
+            frames.Select(Convert).ToArray(),[],0);
+        var options=SecondaryMotionOptions.Skirt|SecondaryMotionOptions.Tail;
+        Assert.True(SecondaryRigConsensus.Matches(Names,Parents,Rest,Names,Parents,alternative,tracks,options,
+            allowBoundReferenceDifferences:true));
+        Assert.True(a.DecodedMotionEquals(b));
+        Assert.True(EditableAnimationTimeline.PhysicsPreviewsAgree(a,b,a.PreviewPhysics(options,true),
+            b.PreviewPhysics(options,true),options));
     }
 
     [Fact]

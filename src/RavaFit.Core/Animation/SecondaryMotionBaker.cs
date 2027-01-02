@@ -361,6 +361,9 @@ public static class SecondaryMotionBaker
         return candidates;
     }
 
+    public static bool IsRequestedPhysicsBone(string? name, SecondaryMotionOptions options)
+        => (Kind(name) & options) != 0;
+
     private static SecondaryMotionOptions Kind(string? name)
     {
         var n = name?.ToLowerInvariant() ?? "";

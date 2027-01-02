@@ -147,7 +147,8 @@ internal sealed partial class AnimationPortService
                     {
                         var pair = await GetAutomaticSkeletonPairAsync(sourcePath, mappedRace, targetRace,
                             rigCache, cancellationToken, vanillaSource: edit.Source.GameFile,
-                            sameRigPhysics: !edit.Startup && !seamlessLoop ? physics : SecondaryMotionOptions.None).ConfigureAwait(false);
+                            sameRigPhysics: !edit.Startup && !seamlessLoop ? physics : SecondaryMotionOptions.None,
+                            sameRigPhysicsIsLoop: AnimationEditPlan.IsLoop(edit.TargetPath)).ConfigureAwait(false);
                         sourceRig = pair.Source;
                         targetRig = pair.Target;
                     }

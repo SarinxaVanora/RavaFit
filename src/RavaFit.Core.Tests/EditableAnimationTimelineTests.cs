@@ -23,6 +23,55 @@ public sealed class EditableAnimationTimelineTests
         Assert.Equal(1,clip.TrackBoneIndices[0]);
     }
     [Fact]
+    public void DecodedMotionConsensusIgnoresUnusedRigExtensionsButRejectsChangingSamples()
+    {
+        var baseline=Clip();
+        var extended=new EditableAnimationTimeline(4,["root","arm","unanimated","extra"],[-1,0,0,1],
+            [Pose(0),Pose(0),Pose(500),Pose(2)],[1,0],baseline.CopyTransforms(),baseline.CopyFloats(),1);
+        Assert.True(baseline.DecodedMotionEquals(extended));
+        // One binary float step is enough to reject a candidate decoder.
+        extended.SetPose(2,0,Pose(MathF.BitIncrement(2)));
+        Assert.False(baseline.DecodedMotionEquals(extended));
+        extended.Reset();
+        extended.ChangeSpeed(2);
+        Assert.False(baseline.DecodedMotionEquals(extended));
+        var alteredFloats=baseline.CopyFloats(); alteredFloats[1]=MathF.BitIncrement(alteredFloats[1]);
+        var floatMismatch=new EditableAnimationTimeline(4,baseline.BoneNames,baseline.ParentIndices,
+            baseline.ReferencePose,baseline.TrackBoneIndices,baseline.CopyTransforms(),alteredFloats,1);
+        Assert.False(baseline.DecodedMotionEquals(floatMismatch));
+        var trackMismatch=new EditableAnimationTimeline(4,baseline.BoneNames,baseline.ParentIndices,
+            baseline.ReferencePose,[0,1],baseline.CopyTransforms(),baseline.CopyFloats(),1);
+        Assert.False(baseline.DecodedMotionEquals(trackMismatch));
+    }
+
+    [Fact]
+    public void PhysicsParityAllowsOnlyTinyDifferencesOnGeneratedPhysics()
+    {
+        string[] names=["root","j_sk_b_a_l","j_sk_b_b_l"]; short[] parents=[-1,0,1]; short[] tracks=[0,1];
+        AnimationPose[] rest=[Pose(0),Pose(1),Pose(2)];
+        var original=new EditableAnimationTimeline(1,names,parents,rest,tracks,
+            [Pose(0),Pose(1),Pose(0),Pose(1)],[0,0],1);
+        EditableAnimationTimeline Preview(float angle) {
+            var result=new EditableAnimationTimeline(1,names,parents,rest,[0,1,2],
+                [Pose(0),Pose(1),Pose(2),Pose(0),Pose(1),Pose(2)],[0,0],1);
+            result.SetPose(1,1,Pose(1) with {Rotation=Quaternion.CreateFromAxisAngle(Vector3.UnitX,angle)});
+            result.SetPose(1,2,Pose(2) with {Rotation=Quaternion.CreateFromAxisAngle(Vector3.UnitX,angle)});
+            return result;
+        }
+        var a=Preview(.1f); var b=Preview(.1005f); // 0.029 degrees
+        Assert.True(EditableAnimationTimeline.PhysicsPreviewsAgree(original,original.Clone(),a,b,SecondaryMotionOptions.Skirt));
+        Assert.False(EditableAnimationTimeline.PhysicsPreviewsAgree(original,original.Clone(),a,Preview(.102f),SecondaryMotionOptions.Skirt));
+        b.SetPose(0,2,Pose(2.0002f)); // 0.2 mm newly emitted translation mismatch
+        Assert.False(EditableAnimationTimeline.PhysicsPreviewsAgree(original,original,b,a,SecondaryMotionOptions.Skirt));
+        b=Preview(.1f); b.SetPose(0,0,Pose(.000001f)); // never tolerate unrelated authored changes
+        Assert.False(EditableAnimationTimeline.PhysicsPreviewsAgree(original,original,a,b,SecondaryMotionOptions.Skirt));
+        var differentOriginal=original.Clone(); differentOriginal.SetPose(1,0,Pose(.0000001f));
+        Assert.False(EditableAnimationTimeline.PhysicsPreviewsAgree(original,differentOriginal,a,a,SecondaryMotionOptions.Skirt));
+        b=Preview(.1f); b.SetPose(0,1,Pose(1.0000001f)); // existing secondary translation must remain authored
+        Assert.False(EditableAnimationTimeline.PhysicsPreviewsAgree(original,original,a,b,SecondaryMotionOptions.Skirt));
+    }
+
+    [Fact]
     public void TrimAndSpeedPreserveExactlySelectedSamples()
     {
         var clip=Clip(); clip.Trim(1,3);

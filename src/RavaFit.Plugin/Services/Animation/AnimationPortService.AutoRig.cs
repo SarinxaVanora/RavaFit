@@ -14,7 +14,7 @@ internal sealed partial class AnimationPortService
     internal async Task<AnimationSkeletonPair> GetAutomaticSkeletonPairAsync(string sourcePap,
         CharacterRaceIdentity mappedSourceCharacter, CharacterRaceIdentity targetCharacter,
         Dictionary<string, IReadOnlyList<AnimationSkeletonCandidate>> cache, CancellationToken token,
-        bool vanillaSource = false, SecondaryMotionOptions sameRigPhysics = SecondaryMotionOptions.None)
+        bool vanillaSource = false, SecondaryMotionOptions sameRigPhysics = SecondaryMotionOptions.None, bool sameRigPhysicsIsLoop = false)
     {
         var header = PapTargetHeader.Read(await File.ReadAllBytesAsync(sourcePap, token).ConfigureAwait(false));
         var sourceCharacter = CharacterRaceCatalog.FromCode(header.RaceCode)
@@ -89,6 +89,22 @@ internal sealed partial class AnimationPortService
                 // and all actual physics-dependent reference transforms.
                 bool consensus = sameRacePhysics && physicsConsensus
                     && evidence.All(binding => binding.Interleaved && binding.Embedded is null);
+                // A compressed clip may depend on a candidate's reference
+                // pose even when the native index map is agreed. The existing
+                // editor reader independently opens and decodes each candidate
+                // in its own unchanged rig, and accepts only a single absolute
+                // clip. Require bit-identical authored transforms and floats
+                // from every plausible decoder before certifying any candidate.
+                // Bound reference transforms may differ between plausible
+                // rigs. The unbound physics references, native names/parents
+                // and chain indices must still match exactly; test the effect
+                // of bound bind differences with the same actual baker.
+                bool compressedConsensus = !consensus && sameRacePhysics
+                    && evidence.Count == 1 && !evidence[0].Interleaved && evidence[0].Embedded is null
+                    && matched.Skip(1).All(other => EquivalentPhysicsEdit(family,other,evidence,sameRigPhysics,
+                        allowBoundReferenceDifferences:true))
+                    && await DecodedCandidatesAgreeAsync(matched).ConfigureAwait(false);
+                consensus |= compressedConsensus;
                 if (!consensus)
                 {
                     _log.Warning("Animation rig ambiguity for {Path}: bindings [{Bindings}], candidates [{Candidates}].",
@@ -99,6 +115,15 @@ internal sealed partial class AnimationPortService
                 // Prefer the player's native live candidate when it is one of
                 // the consensus-certified choices; no active rig is guessed.
                 family = matched.FirstOrDefault(c => c.Id == AnimationSkeletonService.CurrentChoiceId) ?? family;
+                if (compressedConsensus)
+                {
+                    // Use precisely the single snapshot that was independently
+                    // decoded, rather than allowing another snapshot from the
+                    // same family to win the later native lookup.
+                    var verified = CandidateSnapshot(family,evidence[0])!;
+                    _log.Debug("Compressed same-rig physics is supported by identical decoded motion and bounded physics parity across all matching rigs.");
+                    return new(new[] {verified},new[] {verified});
+                }
                 _log.Debug("Same-rig physics is supported by identical native track and physics dependency evidence across all matching rigs.");
             }
         }
@@ -129,6 +154,43 @@ internal sealed partial class AnimationPortService
         _log.Debug("Automatic animation rig from {Source} ({Family}) to {Target}.",
             sourceCharacter.Code, family?.Id ?? "embedded", targetCharacter.Code);
         return new(source, target);
+
+        async Task<bool> DecodedCandidatesAgreeAsync(IReadOnlyList<AnimationSkeletonCandidate> candidates)
+        {
+            // Equivalent fingerprints need only one native decode. Limit the
+            // fallback to the same single snapshot used by native resolution.
+            // An unidentifiable or unreadable candidate cannot be ignored:
+            // it could be the actual source.
+            EditableAnimationTimeline? first = null, firstPhysics = null;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            // Compare against the same candidate that will be selected below,
+            // keeping every alternative within the declared output bound.
+            foreach (var candidate in candidates.OrderBy(c=>c.Id==AnimationSkeletonService.CurrentChoiceId ? 0 : 1))
+            {
+                token.ThrowIfCancellationRequested();
+                var snapshot = CandidateSnapshot(candidate,evidence[0]);
+                if (snapshot is null) return false;
+                if (!seen.Add(snapshot.Fingerprint)) continue;
+                try
+                {
+                    var timeline = await _retargeter.LoadEditorTimelineAsync(sourcePap,
+                        new[] {snapshot}, new[] {snapshot}, header, token).ConfigureAwait(false);
+                    if (!timeline.TrackBoneIndices.SequenceEqual(evidence[0].Bones)
+                        || (first is not null && !timeline.DecodedMotionEquals(first))) return false;
+                    var physics = timeline.PreviewPhysics(sameRigPhysics,sameRigPhysicsIsLoop);
+                    if (first is not null && !EditableAnimationTimeline.PhysicsPreviewsAgree(first,timeline,
+                        firstPhysics!,physics,sameRigPhysics)) return false;
+                    first ??= timeline;
+                    firstPhysics ??= physics;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or IOException)
+                {
+                    _log.Debug(ex,"Could not prove compressed animation decode for candidate {Id}.",candidate.Id);
+                    return false;
+                }
+            }
+            return first is not null;
+        }
 
         async Task<IReadOnlyList<AnimationTargetSkeletonSnapshot>> LoadOne(CharacterRaceIdentity character, string id)
         {
@@ -197,13 +259,14 @@ internal sealed partial class AnimationPortService
             && binding.Bones.Where(index => index >= 0).All(index => EquivalentBone(x, y, index)));
 
     private static bool EquivalentPhysicsEdit(AnimationSkeletonCandidate a, AnimationSkeletonCandidate b,
-        IReadOnlyList<AnimationBindingRigEvidence> evidence, SecondaryMotionOptions physics)
+        IReadOnlyList<AnimationBindingRigEvidence> evidence, SecondaryMotionOptions physics,
+        bool allowBoundReferenceDifferences = false)
         => evidence.All(binding => CandidateSnapshot(a, binding) is { } x && CandidateSnapshot(b, binding) is { } y
             && string.Equals(x.SkeletonName, y.SkeletonName, StringComparison.Ordinal)
             && SecondaryRigConsensus.Matches(x.BoneNamesByIndex, x.ParentIndices,
                 x.ReferencePoseByIndex.Select(ToPhysicsPose).ToArray(),
                 y.BoneNamesByIndex, y.ParentIndices, y.ReferencePoseByIndex.Select(ToPhysicsPose).ToArray(),
-                binding.Bones, physics));
+                binding.Bones, physics,allowBoundReferenceDifferences));
 
     private static AnimationRetargetMath.Pose ToPhysicsPose(FFXIVClientStructs.Havok.Common.Base.Math.QsTransform.hkQsTransformf t)
         => new(new(t.Translation.X, t.Translation.Y, t.Translation.Z),

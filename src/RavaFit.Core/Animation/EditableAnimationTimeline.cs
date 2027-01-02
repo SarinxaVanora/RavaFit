@@ -239,6 +239,97 @@ public sealed class EditableAnimationTimeline
         result.editedSamples.UnionWith(editedSamples);
         return result;
     }
+    /// <summary>Compare decoded authored tracks exactly, independent of unused
+    /// extra skeleton bones. This is evidence for an ambiguous compressed
+    /// same-rig edit, not proof that either full rig is the original.</summary>
+    public bool DecodedMotionEquals(EditableAnimationTimeline other)
+    {
+        if (!Bits(DurationSeconds,other.DurationSeconds) || FloatTrackCount != other.FloatTrackCount
+            || FrameCount != other.FrameCount || !TrackBoneIndices.SequenceEqual(other.TrackBoneIndices)
+            || transforms.Length != other.transforms.Length || floats.Length != other.floats.Length)
+            return false;
+        for(int i=0;i<transforms.Length;i++)
+            if(!PoseBits(transforms[i],other.transforms[i])) return false;
+        for(int i=0;i<floats.Length;i++)
+            if(!Bits(floats[i],other.floats[i])) return false;
+        return true;
+    }
+
+    /// <summary>Called only after exact native binding/parent and unbound
+    /// physics-reference consensus. The independently decoded original
+    /// motion must agree bit-for-bit. The two candidate physics previews may
+    /// differ only on requested generated bones and only within these explicit
+    /// sub-visible limits: 0.1 mm, 0.05 degrees, 1e-5 relative scale.</summary>
+    public static bool PhysicsPreviewsAgree(EditableAnimationTimeline originalA, EditableAnimationTimeline originalB,
+        EditableAnimationTimeline previewA, EditableAnimationTimeline previewB, SecondaryMotionOptions options)
+    {
+        if (!originalA.DecodedMotionEquals(originalB) || options==SecondaryMotionOptions.None
+            || previewA.FrameCount!=originalA.FrameCount || previewB.FrameCount!=originalB.FrameCount
+            || !Bits(originalA.DurationSeconds,previewA.DurationSeconds) || !Bits(originalB.DurationSeconds,previewB.DurationSeconds)
+            || previewA.FloatTrackCount!=originalA.FloatTrackCount || previewB.FloatTrackCount!=originalB.FloatTrackCount
+            || previewA.floats.Length!=originalA.floats.Length || previewB.floats.Length!=originalB.floats.Length
+            || !previewA.TrackBoneIndices.SequenceEqual(previewB.TrackBoneIndices)
+            || !previewA.TrackBoneIndices.Take(originalA.TrackCount).SequenceEqual(originalA.TrackBoneIndices))
+            return false;
+        for(int i=0;i<originalA.floats.Length;i++)
+            if(!Bits(previewA.floats[i],originalA.floats[i]) || !Bits(previewB.floats[i],originalB.floats[i])) return false;
+        for(int track=0;track<previewA.TrackCount;track++)
+        {
+            int bone=previewA.TrackBoneIndices[track];
+            if (!string.Equals(previewA.BoneNames[bone],previewB.BoneNames[bone],StringComparison.OrdinalIgnoreCase)
+                || previewA.ParentIndices[bone]!=previewB.ParentIndices[bone]) return false;
+            bool physics=SecondaryMotionBaker.IsRequestedPhysicsBone(previewA.BoneNames[bone],options);
+            for(int frame=0;frame<previewA.FrameCount;frame++)
+            {
+                var a=previewA.GetPose(frame,track); var b=previewB.GetPose(frame,track);
+                if (!physics)
+                {
+                    // A newly appended unrelated control or changed existing
+                    // control invalidates this entire candidate comparison.
+                    if (track>=originalA.TrackCount || !PoseBits(a,originalA.GetPose(frame,track))
+                        || !PoseBits(b,originalB.GetPose(frame,track))) return false;
+                }
+                else
+                {
+                    // Native baker changes only rotations on existing
+                    // controls. Authored translations/scales remain exact.
+                    if (track<originalA.TrackCount
+                        && (!PositionScaleBits(a,originalA.GetPose(frame,track))
+                            || !PositionScaleBits(b,originalB.GetPose(frame,track)))) return false;
+                    if (!WithinPhysicsTolerance(a,b)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool Bits(float a,float b)
+        => BitConverter.SingleToInt32Bits(a)==BitConverter.SingleToInt32Bits(b);
+    private static bool PositionScaleBits(AnimationPose a,AnimationPose b)
+        => Bits(a.Translation.X,b.Translation.X) && Bits(a.Translation.Y,b.Translation.Y)
+            && Bits(a.Translation.Z,b.Translation.Z) && Bits(a.Scale.X,b.Scale.X)
+            && Bits(a.Scale.Y,b.Scale.Y) && Bits(a.Scale.Z,b.Scale.Z);
+    private static bool PoseBits(AnimationPose a,AnimationPose b)
+        => PositionScaleBits(a,b) && Bits(a.Rotation.X,b.Rotation.X)
+            && Bits(a.Rotation.Y,b.Rotation.Y) && Bits(a.Rotation.Z,b.Rotation.Z)
+            && Bits(a.Rotation.W,b.Rotation.W);
+    private static bool WithinPhysicsTolerance(AnimationPose a,AnimationPose b)
+    {
+        if (!a.Valid || !b.Valid) return false;
+        const double translationTolerance=0.0001; // game coordinates are metres
+        const double scaleTolerance=0.00001;
+        static double Square(double x)=>x*x;
+        var t=a.Translation-b.Translation; var s=a.Scale-b.Scale;
+        if (Square(t.X)+Square(t.Y)+Square(t.Z)>Square(translationTolerance)
+            || Math.Abs(s.X)>scaleTolerance || Math.Abs(s.Y)>scaleTolerance || Math.Abs(s.Z)>scaleTolerance) return false;
+        var q=a.Rotation; var r=b.Rotation;
+        double dot=(double)q.X*r.X+(double)q.Y*r.Y+(double)q.Z*r.Z+(double)q.W*r.W;
+        double norm=Math.Sqrt((Square(q.X)+Square(q.Y)+Square(q.Z)+Square(q.W))*
+            (Square(r.X)+Square(r.Y)+Square(r.Z)+Square(r.W)));
+        double angle=2*Math.Acos(Math.Clamp(Math.Abs(dot)/norm,0,1));
+        return angle<=0.05*Math.PI/180;
+    }
+
     public AnimationPose[] CopyTransforms() => (AnimationPose[])transforms.Clone();
     public float[] CopyFloats() => (float[])floats.Clone();
 }
