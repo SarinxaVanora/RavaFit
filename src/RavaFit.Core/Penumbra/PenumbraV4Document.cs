@@ -65,15 +65,51 @@ public sealed class PenumbraV4Document
         return new PenumbraV4Document(full, root, groups);
     }
 
+    public const string DefaultSourceGroupKey = "ea4f941c-cfff-5cb2-b68e-6e5bf9932a18";
+    public const string DefaultSourceOptionKey = "ravafit-default-source";
+
     public V4GroupInfo GetGroup(string key)
-        => Groups.FirstOrDefault(g => string.Equals(g.StableKey, key, StringComparison.OrdinalIgnoreCase)
-                                   || string.Equals(g.Name, key, StringComparison.OrdinalIgnoreCase))
-            ?? throw new KeyNotFoundException($"Could not find Penumbra group '{key}'.");
+    {
+        var found = Groups.FirstOrDefault(g => string.Equals(g.StableKey, key, StringComparison.OrdinalIgnoreCase)
+                                   || string.Equals(g.Name, key, StringComparison.OrdinalIgnoreCase));
+        if (found is not null) return found;
+        if (key == DefaultSourceGroupKey && FindProperty(Root, "DefaultData") is JsonObject)
+        {
+            var array = FindProperty(Root, "Groups") as JsonArray;
+            var node = array?.OfType<JsonObject>().FirstOrDefault(g => ReadGuid(g, "Id")?.ToString("D") == DefaultSourceGroupKey);
+            if (node is null)
+            {
+                var names = Groups.Select(g => g.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var name = "Body Conversions";
+                for (var i = 2; names.Contains(name); i++) name = $"Body Conversions ({i})";
+                var priority = Groups.Select(g => ReadInt(g.Node, "Priority") ?? 0).DefaultIfEmpty(0).Max();
+                node = new JsonObject
+                {
+                    ["Id"] = DefaultSourceGroupKey, ["Name"] = name, ["Type"] = "Single",
+                    ["Description"] = "Keep the original model or choose a converted body.",
+                    ["Priority"] = priority == int.MaxValue ? priority : priority + 1,
+                    ["DefaultSettings"] = 0, ["Options"] = new JsonArray(new JsonObject
+                    {
+                        ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = "Original",
+                        ["Files"] = new JsonObject(), ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray(),
+                    }),
+                };
+            }
+            var options = (node["Options"] as JsonArray ?? []).OfType<JsonObject>()
+                .Select(o => new V4OptionInfo(ReadGuid(o, "Id"), ReadString(o, "Name") ?? "", o)).ToArray();
+            return new V4GroupInfo(Guid.Parse(DefaultSourceGroupKey), ReadString(node, "Name")!, "Single", node, options);
+        }
+        throw new KeyNotFoundException($"Could not find Penumbra group '{key}'.");
+    }
 
     public V4OptionInfo GetOption(V4GroupInfo group, string key)
-        => group.Options.FirstOrDefault(o => string.Equals(o.StableKey, key, StringComparison.OrdinalIgnoreCase)
+    {
+        if (group.StableKey == DefaultSourceGroupKey && key == DefaultSourceOptionKey && FindProperty(Root, "DefaultData") is JsonObject defaults)
+            return new V4OptionInfo(null, "Original files", defaults);
+        return group.Options.FirstOrDefault(o => string.Equals(o.StableKey, key, StringComparison.OrdinalIgnoreCase)
                                           || string.Equals(o.Name, key, StringComparison.OrdinalIgnoreCase))
             ?? throw new KeyNotFoundException($"Could not find option '{key}' in group '{group.Name}'.");
+    }
 
     public IReadOnlyList<ModelRedirect> GetModelRedirects(string groupKey, string optionKey)
     {

@@ -18,6 +18,10 @@ internal sealed class PenumbraService : IDisposable
     private readonly AddMod _addMod;
     private readonly ReloadMod _reloadMod;
     private readonly GetCollection _getCollection;
+    private readonly GetCollectionForObject _getCollectionForObject;
+    private readonly GetGameObjectResourcePaths _getGameObjectResources;
+    private readonly TrySetModSettings _setModSettings;
+    private readonly RedrawObject _redrawObject;
     private readonly GetCurrentModSettings _getCurrentModSettings;
     private readonly EventSubscriber _initialized;
     private readonly EventSubscriber _disposed;
@@ -47,6 +51,10 @@ internal sealed class PenumbraService : IDisposable
         _addMod = new AddMod(pi);
         _reloadMod = new ReloadMod(pi);
         _getCollection = new GetCollection(pi);
+        _getCollectionForObject = new GetCollectionForObject(pi);
+        _getGameObjectResources = new GetGameObjectResourcePaths(pi);
+        _setModSettings = new TrySetModSettings(pi);
+        _redrawObject = new RedrawObject(pi);
         _getCurrentModSettings = new GetCurrentModSettings(pi);
         var resolvePlayerPath = pi.GetIpcSubscriber<string, string>("Penumbra.ResolvePlayerPath");
         _resolvePlayerPath = resolvePlayerPath.InvokeFunc;
@@ -200,15 +208,15 @@ internal sealed class PenumbraService : IDisposable
         }
     }
 
-    public IReadOnlyDictionary<string, IReadOnlyCollection<string>>? GetCurrentOptionSettings(PenumbraModInfo mod)
+    public IReadOnlyDictionary<string, IReadOnlyCollection<string>>? GetCurrentOptionSettings(PenumbraModInfo mod, Guid? collectionOverride = null)
     {
         try
         {
-            var collection = _getCollection.Invoke(ApiCollectionType.Yourself);
-            if (collection is null || collection.Value.Id == Guid.Empty)
+            var collection = collectionOverride ?? _getCollection.Invoke(ApiCollectionType.Yourself)?.Id;
+            if (collection is null || collection.Value == Guid.Empty)
                 return null;
 
-            var (ec, settings) = _getCurrentModSettings.Invoke(collection.Value.Id, mod.Directory, mod.Name, false);
+            var (ec, settings) = _getCurrentModSettings.Invoke(collection.Value, mod.Directory, mod.Name, false);
             if (ec != PenumbraApiEc.Success || settings is null)
             {
                 _log.Debug("Could not read current Penumbra settings for {Mod}: {Error}", mod.Name, ec);
@@ -227,6 +235,56 @@ internal sealed class PenumbraService : IDisposable
             return null;
         }
     }
+
+    internal sealed record ActorResourceSnapshot(ushort ActorIndex, Guid CollectionId, string CollectionName,
+        Dictionary<string, HashSet<string>> Resources, IReadOnlyList<PenumbraModInfo> Mods);
+
+    public Task<ActorResourceSnapshot> CaptureActorResourcesAsync(ushort actorIndex, CancellationToken token = default)
+        => _framework.RunOnFrameworkThread(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (Plugin.ObjectTable.LocalPlayer?.ObjectIndex != actorIndex)
+                throw new InvalidOperationException("Your character changed. Try again.");
+            var collection = _getCollectionForObject.Invoke(actorIndex);
+            if (!collection.ObjectValid || collection.EffectiveCollection.Id == Guid.Empty)
+                throw new InvalidOperationException("No active Penumbra collection for your character.");
+            var resources = _getGameObjectResources.Invoke(actorIndex).SingleOrDefault()
+                ?? throw new InvalidOperationException("Penumbra could not read your visible outfit. Redraw your character and try again.");
+            return new ActorResourceSnapshot(actorIndex, collection.EffectiveCollection.Id,
+                collection.EffectiveCollection.Name, resources, Mods.ToArray());
+        });
+
+    public Task<IReadOnlyDictionary<string, IReadOnlyCollection<string>>?> GetActorModSettingsAsync(PenumbraModInfo mod,
+        Guid collectionId) => _framework.RunOnFrameworkThread(() => GetCurrentOptionSettings(mod, collectionId));
+
+    public Task<string> ResolveActorPathAsync(string gamePath)
+        => _framework.RunOnFrameworkThread(() => ResolvePlayerPath(gamePath));
+
+    public Task ApplyQuickSettingsAsync(ushort actorIndex, Guid collectionId, PenumbraModInfo mod,
+        string groupName, IReadOnlyList<string> names, CancellationToken token = default)
+        => _framework.RunOnFrameworkThread(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (Plugin.ObjectTable.LocalPlayer?.ObjectIndex != actorIndex)
+                throw new InvalidOperationException("Your character changed. The new options were saved but not enabled.");
+            var current = _getCollectionForObject.Invoke(actorIndex);
+            if (!current.ObjectValid || current.EffectiveCollection.Id != collectionId)
+                throw new InvalidOperationException("Your active Penumbra collection changed while converting. The generated options were saved but not enabled.");
+            var result = _setModSettings.Invoke(collectionId, mod.Directory, groupName, names, mod.Name);
+            if (result != PenumbraApiEc.Success && result != PenumbraApiEc.NothingChanged)
+                throw new InvalidOperationException($"Penumbra could not enable the new option for {mod.Name}. It was saved, so you can select it manually.");
+            var live = GetCurrentOptionSettings(mod, collectionId);
+            var document = Core.Penumbra.PenumbraV4Document.Load(Path.Combine(mod.ModRoot, "meta.json"));
+            var group = document.GetGroup(groupName);
+            var actual = live?.FirstOrDefault(p => string.Equals(p.Key, groupName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(p.Key, group.StableKey, StringComparison.OrdinalIgnoreCase)).Value;
+            var expected = names.Select(n => document.GetOption(group, n).StableKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (actual is null || !actual.Select(n => document.GetOption(group, n).StableKey).ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(expected))
+                throw new InvalidOperationException($"The new option for {mod.Name} was saved, but Penumbra did not confirm the selection. Check the option manually.");
+        });
+
+    public Task RedrawActorAsync(ushort actorIndex)
+        => _framework.RunOnFrameworkThread(() => _redrawObject.Invoke(actorIndex, RedrawType.Redraw));
 
     public string ResolvePlayerPath(string gamePath)
     {

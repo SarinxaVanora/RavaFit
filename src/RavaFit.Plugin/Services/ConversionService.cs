@@ -9,7 +9,7 @@ using RavaFit.ModelBridge;
 
 namespace RavaFit.Services;
 
-internal sealed class ConversionService
+internal sealed partial class ConversionService
 {
     private readonly PenumbraService _penumbra;
     private readonly IDataManager _dataManager;
@@ -52,7 +52,7 @@ internal sealed class ConversionService
     public string LastWarning { get; private set; } = string.Empty;
     public event Action? ProgressChanged;
 
-    public async Task<GarmentCoverageResult> AnalyseCoverageAsync(PenumbraModInfo mod, string groupKey, string optionKey, ModelRedirect model, CancellationToken cancellationToken = default, bool detectSourceBodies = true, string? sourceSkeletonChoiceId = null)
+    public async Task<GarmentCoverageResult> AnalyseCoverageAsync(PenumbraModInfo mod, string groupKey, string optionKey, ModelRedirect model, CancellationToken cancellationToken = default, bool detectSourceBodies = true, string? sourceSkeletonChoiceId = null, string? restrictSourceBodyId = null, Guid? collectionId = null)
     {
         if (!_solver.Ready)
             throw new InvalidOperationException("RavaFit is still getting ready.");
@@ -66,7 +66,7 @@ internal sealed class ConversionService
         if (!File.Exists(physicalMdl))
             throw new FileNotFoundException("The selected Penumbra model redirection does not exist.", physicalMdl);
 
-        var activeSettings = _penumbra.GetCurrentOptionSettings(mod);
+        var activeSettings = _penumbra.GetCurrentOptionSettings(mod, collectionId);
         var estOverrides = document.GetEstSkeletonOverrides(groupKey, optionKey, model.GamePath, activeSettings)
             .Select(x => new EstSkeletonOverride(x.Slot, x.Entry, x.Gender, x.Race, x.SetId, x.Source))
             .ToArray();
@@ -81,7 +81,7 @@ internal sealed class ConversionService
         }));
         var info = new FileInfo(physicalMdl);
         var metaInfo = new FileInfo(metaPath);
-        var cacheKey = string.Join("|", mod.Directory, groupKey, optionKey, selectedGroup.Name, selectedOption.Name, model.GamePath, info.Length, info.LastWriteTimeUtc.Ticks, metaInfo.LastWriteTimeUtc.Ticks, _bodies.CatalogueStamp, detectSourceBodies ? "source-detect" : "coverage-only", sourceSkeletonChoiceId, rigStamp);
+        var cacheKey = string.Join("|", mod.Directory, groupKey, optionKey, selectedGroup.Name, selectedOption.Name, model.GamePath, info.Length, info.LastWriteTimeUtc.Ticks, metaInfo.LastWriteTimeUtc.Ticks, _bodies.CatalogueStamp, detectSourceBodies ? "source-detect" : "coverage-only", sourceSkeletonChoiceId, rigStamp, restrictSourceBodyId, collectionId);
         lock (_coverageCacheLock)
         {
             if (_coverageCache.TryGetValue(cacheKey, out var cached))
@@ -142,7 +142,7 @@ internal sealed class ConversionService
                     var requiredSlots = BodySlots.All.Where(slot => slots[slot].Primary || slots[slot].Recommended).ToArray();
                     var preferredRaceCode = ResolveRaceCode(model.GamePath);
                     var preferredGender = CharacterRaceCatalog.FromCode(preferredRaceCode)?.Gender;
-                    var candidates = requiredSlots.SelectMany(slot => _bodies.ForSlot(slot)).Where(variant => variant.SupportsGender(preferredGender)).ToArray();
+                    var candidates = requiredSlots.SelectMany(slot => _bodies.ForSlot(slot)).Where(variant => variant.SupportsGender(preferredGender) && (restrictSourceBodyId is null || restrictSourceBodyId.Split('|').Contains(variant.BodyId, StringComparer.OrdinalIgnoreCase))).ToArray();
                     if (candidates.Length > 0)
                     {
                         using var sourceReply = await _solver.CallAsync("detect_source_bodies", new
@@ -460,7 +460,7 @@ internal sealed class ConversionService
     }
 
 
-    public async Task<IReadOnlyList<V4AppendResult>> RunOutfitConversionAsync(IReadOnlyList<ConversionRequest> requests, CancellationToken cancellationToken = default, bool allowClearancePreview = false)
+    public async Task<IReadOnlyList<V4AppendResult>> RunOutfitConversionAsync(IReadOnlyList<ConversionRequest> requests, CancellationToken cancellationToken = default, bool allowClearancePreview = false, Guid? collectionId = null)
     {
         await _conversionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var generatedFiles = new List<GeneratedModelFile>();
@@ -502,7 +502,7 @@ internal sealed class ConversionService
                 if (guard.Blocked)
                     throw new NotSupportedException("RavaFit will not create an explicit/NSFW Lalafell outfit conversion. Evidence: " + string.Join("; ", guard.Reasons));
             }
-            var activeSettings = _penumbra.GetCurrentOptionSettings(penumbraMod);
+            var activeSettings = _penumbra.GetCurrentOptionSettings(penumbraMod, collectionId);
             var appendMaps = new Dictionary<string, (string GroupKey, string SourceOptionKey, string OutputOptionName, Dictionary<string, string> Redirects)>(StringComparer.OrdinalIgnoreCase);
             var targetBodyArtifactCache = new Dictionary<string, TargetBodyArtifact>(StringComparer.Ordinal);
             var preparedFits = new List<PreparedOutfitFit>(workItems.Length);

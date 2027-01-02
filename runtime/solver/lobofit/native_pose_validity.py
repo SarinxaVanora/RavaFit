@@ -55,7 +55,7 @@ def _severity(data,probe):
     return result
 
 
-def select(poses,source_skin,target_skin,source_rig,target_rig,source_names,target_names,progress=None,*,pose_workers=None):
+def select(poses,source_skin,target_skin,source_rig,target_rig,source_names,target_names,progress=None,*,pose_workers=None,same_body_repair=False):
     """Return only independently body-valid probe pairs and a reason report.
 
     On incomplete/unclassifiable native anatomy, retain the original probes;
@@ -85,7 +85,7 @@ def select(poses,source_skin,target_skin,source_rig,target_rig,source_names,targ
         if workers>1:set_num_threads(1)
         old=_severity(A,a);new=_severity(B,b);bad=[]
         for pair,(ratio,area,n) in new.items():
-            prior=old.get(pair,(0,0,0))[0]
+            prior=0. if same_body_repair else old.get(pair,(0,0,0))[0]
             # Physical affected native surface, normalized by each actual
             # anatomy patch. A moderate ordinary elbow seam is not an
             # excuse to discard a pose; a major target-only body overlap is.

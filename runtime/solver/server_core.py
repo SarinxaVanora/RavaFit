@@ -120,6 +120,7 @@ def _health():
     tag_parts_ready = False
     split_parts_ready = False
     piercing_ready = False
+    outfit_weight_repair_ready = False
 
     try:
         production = _load_production_module()
@@ -151,6 +152,13 @@ def _health():
             conversion_error = "LoBoFit conversion is not available"
     except BaseException as ex:
         conversion_error = f"{type(ex).__name__}: {ex}"
+
+    try:
+        from lobofit.outfit_weight_repair import repair as outfit_weight_repair
+        outfit_weight_repair_ready = callable(outfit_weight_repair)
+    except BaseException:
+        # Optional capability; it must not prevent an otherwise valid outfit conversion.
+        outfit_weight_repair_ready = False
 
     try:
         from native_body_graft import graft_native_body as native_graft
@@ -188,6 +196,7 @@ def _health():
         "production_revision": production_revision,
         "conversion_error": conversion_error,
         "capabilities": {
+            "correct_outfit_weights": outfit_weight_repair_ready,
             "catalogue": True,
             "import_body": True,
             "prepare_cache": True,
@@ -689,6 +698,12 @@ def _convert(payload):
     return finalize(spec_path,spec,convert(spec, production),production)
 
 
+def _correct_outfit_weights(payload):
+    from thread_budget import use_default
+    use_default()
+    from lobofit.outfit_weight_repair import repair
+    return repair(payload, _load_production_module())
+
 def _prepare_shared_payload(payload):
     from lobofit.shared_payload_alignment import prepare_shared_payload
     return prepare_shared_payload(payload["raw_mdl"],payload["canonical_glb"],payload["actor_glb"],
@@ -709,6 +724,7 @@ METHODS = {
     "analyze_coverage": _analyze_coverage,
     "detect_source_bodies": _detect_source_bodies,
     "convert": _convert,
+    "correct_outfit_weights": _correct_outfit_weights,
     "prepare_race_proxy": _prepare_race_proxy,
     "graft_native_body": _graft_native_body,
     "inspect_mdl_parts": _inspect_mdl_parts,

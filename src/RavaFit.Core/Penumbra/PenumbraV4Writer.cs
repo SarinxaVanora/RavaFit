@@ -535,6 +535,13 @@ public sealed partial class PenumbraV4Writer
         foreach (var request in requests)
         {
             var group = document.GetGroup(request.GroupKey);
+            if (request.GroupKey == PenumbraV4Document.DefaultSourceGroupKey && group.Node.Parent is null)
+            {
+                var groupArray = PenumbraV4Document.FindProperty(document.Root, "Groups") as JsonArray;
+                if (groupArray is null) { groupArray = new JsonArray(); SetProperty(document.Root, "Groups", groupArray); }
+                groupArray.Add(group.Node);
+                originalCounts[group.StableKey] = group.Options.Count;
+            }
             if (!group.SupportsAppend)
                 throw new NotSupportedException($"Group '{group.Name}' is type '{group.Type}'. RavaFit only appends to Single and Multi groups.");
             var source = document.GetOption(group, request.SourceOptionKey);
@@ -552,7 +559,15 @@ public sealed partial class PenumbraV4Writer
                 throw new InvalidOperationException($"An option named '{request.NewOptionName}' already exists or is already being added to '{group.Name}'.");
 
             sourceSnapshots.Add((source, source.Node.ToJsonString(WriteOptions)));
-            var clone = source.Node.DeepClone().AsObject();
+            var clone = request.SourceOptionKey == PenumbraV4Document.DefaultSourceOptionKey
+                ? new JsonObject { ["Files"] = new JsonObject(), ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray() }
+                : source.Node.DeepClone().AsObject();
+            if (ReadInternalMarker(clone)?.StartsWith("RavaFit racial source: ", StringComparison.Ordinal) == true)
+            {
+                clone.Remove("RavaFitMarker");
+                if (ReadString(clone, "Description")?.StartsWith("RavaFit racial source: ", StringComparison.Ordinal) == true)
+                    SetProperty(clone, "Description", JsonValue.Create("Converted outfit model."));
+            }
             var newId = Guid.NewGuid();
             SetProperty(clone, "Id", JsonValue.Create(newId.ToString("D")));
             SetProperty(clone, "Name", JsonValue.Create(request.NewOptionName));

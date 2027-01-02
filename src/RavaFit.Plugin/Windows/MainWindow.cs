@@ -224,11 +224,13 @@ internal sealed partial class MainWindow : Window, IDisposable
     private string _bodyImportBodyName = string.Empty;
     private string _bodyImportVariantName = string.Empty;
     private bool _bodyImportBusy;
+    private bool _quickOutfitBusy;
+    private CancellationTokenSource? _quickOutfitCancellation;
     private bool _resetScrollNextFrame = true;
     private bool _resetScrollThisFrame;
     private double _conversionBusyStartedAt = -1d;
 
-    internal bool AssetDependentOperationInProgress => _bodyImportBusy || _rigImportBusy
+    internal bool AssetDependentOperationInProgress => _bodyImportBusy || _rigImportBusy || _quickOutfitBusy
         || _customiseInspecting || _customisePiercingBodiesLoading
         || _outfitRows.Values.Concat(_swapRows.Values).Any(row => row.Analysing)
         || _accessoryRows.Values.Concat(_swapAccessoryRows.Values).Any(row => row.Analysing);
@@ -246,6 +248,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     public void Dispose()
     {
+        _quickOutfitCancellation?.Cancel();
         _rigFileDialog.Reset();
         CancelAnimationTargetChoices();
         ResetCustomisePreviewData();
@@ -285,7 +288,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         using var chrome = RavaFitUiChrome.BeginScope();
         DrawHeader();
-        DrawNavigation();
+        using (ImRaii.Disabled(_quickOutfitBusy)) DrawNavigation();
         DrawAssetPanel();
         if (_plugin.Assets.GetStatus().Busy)
             return;
@@ -513,6 +516,8 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void DrawConvertTab()
     {
+        DrawQuickOutfitTools();
+        if (_quickOutfitBusy) { DrawMessage(); return; }
         RavaFitUiChrome.DrawSectionTitle("Outfit", "Choose a mod or vanilla item");
         using (RavaFitUiChrome.BeginCard("##RavaFitSourceCard", GetConvertSourceCardHeight(), allowScroll: false))
         {
@@ -568,6 +573,70 @@ internal sealed partial class MainWindow : Window, IDisposable
             DrawAccessoryOutfitRows(swap: false);
             DrawConversionControls();
         }
+    }
+
+    private void DrawQuickOutfitTools()
+    {
+        RavaFitUiChrome.DrawSectionTitle("Quick outfit tools", "Use the modded pieces you are wearing now");
+        var canStart = !_quickOutfitBusy && !_plugin.Conversion.Busy && !_plugin.Customise.Busy
+            && !_plugin.Cleanup.Busy && !_plugin.AnimationPort.Busy && _plugin.Penumbra.Available
+            && _plugin.Penumbra.ModsEnabled && _plugin.Solver.ConversionReady
+            && _plugin.CharacterRace.Current is not null && _plugin.ModelBridge.Status.Available;
+        var space = ImGui.GetContentRegionAvail().X - 2 * ImGui.GetStyle().ItemSpacing.X;
+        using (ImRaii.Disabled(!canStart || !_plugin.Solver.WeightRepairReady))
+        {
+            if (ImGui.Button("Correct current outfit weights", new Vector2(space * 0.48f, 0)))
+                StartQuickOutfit(null, null);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(_plugin.Solver.WeightRepairReady
+                ? "Correct movement weights while keeping the outfit shape exactly as it is."
+                : "Install the latest runtime to use weight correction.");
+        ImGui.SameLine();
+        using (ImRaii.Disabled(!canStart || !_plugin.Bodies.Ready))
+        {
+            if (ImGui.Button("Rue → YAB", new Vector2(space * 0.26f, 0)))
+                StartQuickOutfit("rue", "yab");
+            ImGui.SameLine();
+            if (ImGui.Button("YAB → Rue", new Vector2(-1, 0)))
+                StartQuickOutfit("yab", "rue");
+        }
+        RavaFitUiChrome.DrawMutedWrappedText("Creates reversible options in the original mods and enables them in your active Penumbra collection.");
+        if (_quickOutfitBusy)
+        {
+            RavaFitUiChrome.DrawMutedText("Working on current outfit…");
+            DrawProgress();
+            if (ImGui.Button("Cancel quick action")) _quickOutfitCancellation?.Cancel();
+        }
+    }
+
+    private void StartQuickOutfit(string? sourceBody, string? targetBody)
+    {
+        if (_quickOutfitBusy || _plugin.Conversion.Busy) return;
+        var player = Plugin.ObjectTable.LocalPlayer;
+        var race = _plugin.CharacterRace.Current;
+        if (player is null || race is null) { SetMessage("Log in to a character first.", true); return; }
+        var actorIndex = checked((ushort)player.ObjectIndex);
+        _quickOutfitBusy = true;
+        _quickOutfitCancellation?.Dispose();
+        var cancellation = _quickOutfitCancellation = new CancellationTokenSource();
+        _ = RunUiTask(async () =>
+        {
+            try
+            {
+                var snapshot = await _plugin.QuickOutfit.CaptureAsync(actorIndex, race, cancellation.Token).ConfigureAwait(false);
+                var message = sourceBody is null
+                    ? await _plugin.QuickOutfit.CorrectWeightsAsync(snapshot, cancellation.Token).ConfigureAwait(false)
+                    : await _plugin.QuickOutfit.ConvertFamilyAsync(snapshot, sourceBody, targetBody!, cancellation.Token).ConfigureAwait(false);
+                _uiActions.Enqueue(() =>
+                {
+                    if (_selectedMod is not null && snapshot.Models.Any(m => m.Mod.Directory == _selectedMod.Directory)) ReloadOutfitRowsAfterWrite(_selectedMod);
+                    SetMessage(message, false);
+                });
+            }
+            catch (OperationCanceledException) { _uiActions.Enqueue(() => SetMessage("Quick outfit action cancelled.", false)); }
+            finally { _uiActions.Enqueue(() => { _quickOutfitBusy = false; cancellation.Dispose(); if (ReferenceEquals(cancellation, _quickOutfitCancellation)) _quickOutfitCancellation = null; }); }
+        });
     }
 
     private CharacterRaceIdentity GetVanillaOutfitRace()

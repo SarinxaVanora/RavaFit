@@ -156,8 +156,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
               throw "Hosted runtime ZIP was not produced at $runtimePath."
           }
-          if ($manifest.runtime.version -ne "1.2.28") {
-              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.28)."
+          if ($manifest.runtime.version -ne "1.2.29") {
+              throw "Generated runtime manifest version '$($manifest.runtime.version)' does not match this source release (1.2.29)."
           }
           if (-not (Test-Path -LiteralPath "distribution/assets/Bodies.rbody" -PathType Leaf)) {
               throw "Bodies.rbody was not produced/hydrated."
@@ -182,11 +182,13 @@ jobs:
           $healthLines = @(& $python -I -u (Join-Path $installed "solver/server.py") --health-json)
           if ($LASTEXITCODE -ne 0 -or $healthLines.Count -ne 1) { throw "Installed SolverHost returned unexpected health output." }
           $health = $healthLines[0] | ConvertFrom-Json
-          if (-not $health.ok -or -not $health.capabilities.convert -or $health.conversion_backend -ne "lobofit" -or $health.production_revision -ne $manifest.runtime.productionRevision) {
+          if (-not $health.ok -or -not $health.capabilities.convert -or -not $health.capabilities.correct_outfit_weights -or $health.conversion_backend -ne "lobofit" -or $health.production_revision -ne $manifest.runtime.productionRevision) {
               throw "Installed runtime did not expose the expected LoBoFit backend."
           }
           & $python -I -u ./scripts/NativeBodyGraftSmoke.py --runtime $installed
           if ($LASTEXITCODE -ne 0) { throw "Installed native body vertex-welding and morph graft failed." }
+          & $python -I -u ./scripts/OutfitWeightRepairSmoke.py --runtime $installed
+          if ($LASTEXITCODE -ne 0) { throw "Installed native outfit weight-only RPC failed." }
           & $python -I -u ./scripts/TargetAnatomySmoke.py --runtime $installed --catalogue (Join-Path $PWD "distribution/assets/Bodies.rbody")
           if ($LASTEXITCODE -ne 0) { throw "Installed target anatomy extraction failed." }
           & $python -I -u ./scripts/LoBoFitPartialSupport.py `
@@ -222,12 +224,12 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: ravafit-1.2.28-test-packages
+          name: ravafit-1.2.29-test-packages
           path: |
             distribution/latest.zip
             distribution/pluginmaster.json
             distribution/ravafit-assets.json
-            distribution/assets/RavaFit.Runtime.win-x64.1.2.28.zip
+            distribution/assets/RavaFit.Runtime.win-x64.1.2.29.zip
             distribution/assets/SHA256SUMS.txt
           if-no-files-found: error
 

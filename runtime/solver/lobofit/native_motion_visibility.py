@@ -204,7 +204,7 @@ def representative_probes(poses,domains,fields,target_rig):
 
 
 def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retained_target,
-          target_rig,capacity,*,progress=None,size=256,max_rounds=5,strict=False,witness_sink=None,shared_context=None,pose_workers=None,observation_sink=None,position_proposed=None,selected_probes=None,audit_only=False,joint_weight_sink=None):
+          target_rig,capacity,*,progress=None,size=256,max_rounds=5,strict=False,witness_sink=None,shared_context=None,pose_workers=None,observation_sink=None,position_proposed=None,selected_probes=None,audit_only=False,joint_weight_sink=None,source_visibility_at_rest=False):
     """Qualify source-visible body and layer motion on actual native meshes.
 
     The full native probe set still checks physical seams. Visible checks use
@@ -250,7 +250,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
     # baseline visibility is always recomputed for every new weight field.
     context=shared_context if shared_context is not None else {}
     source_identity=(tuple((k,id(domains[k]['V']),id(domains[k]['F']),id(domains[k]['WS']),tuple(domains[k]['joint_names'])) for k in keys),
-                     tuple(id(p)for p in poses),tuple(id(part)for part in retained_source.values()),size)
+                     tuple(id(p)for p in poses),tuple(id(part)for part in retained_source.values()),size,source_visibility_at_rest)
     identity=(source_identity,tuple((k,id(domains[k]['Q']))for k in keys),
               tuple((m,id(source_skin[m]),id(target_skin[m]))for m in source_skin if m in target_skin),
               tuple(id(part)for part in retained_target.values()))
@@ -358,7 +358,9 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                 q,g,y=ta;tpose_cache[id(ta)]=posed_native(q,y,b)[g]
             ts[m]=tpose_cache[id(ta)]
         sv,sf,sw=all_s;tv,tf,tw=all_t
-        source_scene=np.vstack([np.vstack(list(source.values())),posed_native(sv,sw,a)[sf]])
+        source_scene=(np.vstack([*(domains[k]['V'][domains[k]['F']]for k in keys),sv[sf]])
+                      if source_visibility_at_rest else
+                      np.vstack([np.vstack(list(source.values())),posed_native(sv,sw,a)[sf]]))
         skin=posed_native(tv,tw,b)[tf]
         if body_auth is None:
             # A source face crossing skin somewhere is not permission for

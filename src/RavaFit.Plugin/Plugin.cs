@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     internal SolverHostService Solver { get; }
     internal ModelBridgeService ModelBridge { get; }
     internal ConversionService Conversion { get; }
+    internal QuickOutfitService QuickOutfit { get; }
     internal CustomiseModService Customise { get; }
     internal ModCleanupService Cleanup { get; }
     internal VanillaAssetService VanillaAssets { get; }
@@ -74,6 +75,7 @@ public sealed class Plugin : IDalamudPlugin
         Skeletons.SetBuiltInDirectory(Assets.InstalledSkeletonDirectory);
         ModelBridge = new ModelBridgeService(Framework, DataManager, Penumbra, Skeletons, Log);
         Conversion = new ConversionService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Log);
+        QuickOutfit = new QuickOutfitService(Penumbra, Conversion, Bodies);
         Customise = new CustomiseModService(Penumbra, DataManager, Solver, ModelBridge, Bodies, Conversion, Log);
         Cleanup = new ModCleanupService(Penumbra, Log);
         VanillaAssets = new VanillaAssetService(DataManager, Penumbra);
