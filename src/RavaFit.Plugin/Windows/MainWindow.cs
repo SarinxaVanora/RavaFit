@@ -1905,6 +1905,16 @@ internal sealed partial class MainWindow : Window, IDisposable
             ("Edit animation", _animationSubTab == AnimationSubTab.Cleanup, (Action)(() => ActivateAnimationSubTab(AnimationSubTab.Cleanup))),
             ("Animation editor", _animationSubTab == AnimationSubTab.Studio, (Action)(() => ActivateAnimationSubTab(AnimationSubTab.Studio))),
         ], 150f);
+        // A globally selected outfit must not appear as an animation source.
+        if (_selectedMod is not null && !_plugin.AnimationPort.IsAnimationMod(_selectedMod, localFilesOnly: _animationSubTab == AnimationSubTab.Studio))
+        {
+            _selectedMod=null;
+            _document=null;
+            _animationSourceRaceOverride=null;
+            _animationSourceChoiceId=null;
+            _animationIgnoreStartup=false;
+            _animationCleanupSelected.Clear();
+        }
         ImGuiHelpers.ScaledDummy(8f);
         if (_animationSubTab == AnimationSubTab.Cleanup) DrawAnimationEditTab();
         else if (_animationSubTab == AnimationSubTab.Studio) DrawAnimationStudioTab();
@@ -2754,9 +2764,13 @@ internal sealed partial class MainWindow : Window, IDisposable
 
     private void DrawModPicker()
     {
-        if (_selectedMod is null && _plugin.Penumbra.Mods.Count == 1) SelectMod(_plugin.Penumbra.Mods[0]);
+        bool animationOnly = _currentTab == MainTab.AnimationPort;
+        bool localAnimationOnly = animationOnly && _animationSubTab == AnimationSubTab.Studio;
+        var mods = _plugin.Penumbra.Mods;
+        if (_selectedMod is null && mods.Count == 1 && (!animationOnly || _plugin.AnimationPort.IsAnimationMod(mods[0], localAnimationOnly)))
+            SelectMod(mods[0]);
         ImGui.SetNextItemWidth(-1);
-        var preview = _selectedMod?.Name ?? "Select a mod";
+        var preview = _selectedMod?.Name ?? (animationOnly ? "Select an animation mod" : "Select a mod");
         using var combo = ImRaii.Combo("##Mod", preview);
         if (!combo.Success)
             return;
@@ -2765,7 +2779,10 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGui.InputTextWithHint("##ModFilter", "Search mods...", ref _modFilter, 128);
         ImGui.Separator();
 
-        var visibleMods = _plugin.Penumbra.Mods.Where(m => string.IsNullOrWhiteSpace(_modFilter) || m.Name.Contains(_modFilter, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var visibleMods = mods.Where(m => (string.IsNullOrWhiteSpace(_modFilter) || m.Name.Contains(_modFilter, StringComparison.OrdinalIgnoreCase))
+            && (!animationOnly || _plugin.AnimationPort.IsAnimationMod(m,localAnimationOnly))).ToArray();
+        if (animationOnly && visibleMods.Length==0)
+            RavaFitUiChrome.DrawMutedText(localAnimationOnly ? "No matching mods with animation files." : "No matching animation mods.");
         DrawPinnedSearchResults("##ModResults", visibleMods.Length, () =>
         {
             foreach (var mod in visibleMods)

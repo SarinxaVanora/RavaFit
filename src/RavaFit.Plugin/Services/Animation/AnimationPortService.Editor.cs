@@ -10,15 +10,14 @@ internal sealed record EditableAnimationChoice(int ContainerIndex,string GamePat
 
 internal sealed class EditableAnimationSession
 {
-    internal EditableAnimationSession(PenumbraModInfo mod,EditableAnimationChoice choice,string sourceHash,string targetHash,
+    internal EditableAnimationSession(PenumbraModInfo mod,EditableAnimationChoice choice,string sourceHash,
         IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceRig,IReadOnlyList<AnimationTargetSkeletonSnapshot> targetRig,EditableAnimationTimeline timeline)
     {
-        Mod=mod; Choice=choice; SourceHash=sourceHash; TargetHash=targetHash; SourceRig=sourceRig; TargetRig=targetRig; Timeline=timeline;
+        Mod=mod; Choice=choice; SourceHash=sourceHash; SourceRig=sourceRig; TargetRig=targetRig; Timeline=timeline;
     }
     internal PenumbraModInfo Mod {get;}
     public EditableAnimationChoice Choice {get;}
     internal string SourceHash {get;}
-    internal string TargetHash {get;}
     internal IReadOnlyList<AnimationTargetSkeletonSnapshot> SourceRig {get;}
     internal IReadOnlyList<AnimationTargetSkeletonSnapshot> TargetRig {get;}
     public string SourceGamePath=>Choice.GamePath;
@@ -56,14 +55,14 @@ internal sealed partial class AnimationPortService
             var entry=ResolveEditorChoice(root,choice);
             var source=SafeResolve(mod.ModRoot,entry.Source.SourceReference);
             byte[] sourceBytes=await File.ReadAllBytesAsync(source,token).ConfigureAwait(false);
-            byte[] targetBytes=ReadEditorTarget(choice.GamePath,mod);
-            var header=PapTargetHeader.Read(targetBytes);
-            var sourceRace=CharacterRaceCatalog.FromCode(AnimationPathPlan.RaceCode(choice.GamePath))!;
+            var identity=ReadEditorSource(choice.GamePath,sourceBytes,mod);
+            var header=identity.AuthoredHeader;
+            var sourceRace=CharacterRaceCatalog.FromCode(identity.MappedRaceCode)!;
             var targetRace=CharacterRaceCatalog.FromCode(header.RaceCode)!;
             var cache=new Dictionary<string,IReadOnlyList<AnimationSkeletonCandidate>>(StringComparer.OrdinalIgnoreCase);
             var pair=await GetAutomaticSkeletonPairAsync(source,sourceRace,targetRace,cache,token).ConfigureAwait(false);
             var timeline=await _retargeter.LoadEditorTimelineAsync(source,pair.Source,pair.Target,header,token).ConfigureAwait(false);
-            return new(mod,choice,Convert.ToHexString(SHA256.HashData(sourceBytes)),Convert.ToHexString(SHA256.HashData(targetBytes)),pair.Source,pair.Target,timeline);
+            return new(mod,choice,Convert.ToHexString(SHA256.HashData(sourceBytes)),pair.Source,pair.Target,timeline);
         }
         finally {Busy=false;_gate.Release();}
     }
@@ -85,11 +84,9 @@ internal sealed partial class AnimationPortService
             var entry=ResolveEditorChoice(root,choice);
             var source=SafeResolve(mod.ModRoot,entry.Source.SourceReference);
             var sourceBytes=await File.ReadAllBytesAsync(source,token).ConfigureAwait(false);
-            var targetBytes=ReadEditorTarget(choice.GamePath,mod);
-            if(Convert.ToHexString(SHA256.HashData(sourceBytes))!=session.SourceHash
-                || Convert.ToHexString(SHA256.HashData(targetBytes))!=session.TargetHash)
+            if(Convert.ToHexString(SHA256.HashData(sourceBytes))!=session.SourceHash)
                 throw new InvalidDataException("This animation changed while the editor was open. Load it again before saving.");
-            var header=PapTargetHeader.Read(targetBytes);
+            var header=ReadEditorSource(choice.GamePath,sourceBytes,mod).AuthoredHeader;
             var parent=Directory.GetParent(mod.ModRoot)?.FullName ?? throw new InvalidOperationException("The selected mod has no parent folder.");
             var baseName=SanitizeDirectoryName(Path.GetFileName(mod.ModRoot)+" - Edited animation");
             string name=mod.Name+" - Edited animation";
@@ -157,14 +154,24 @@ internal sealed partial class AnimationPortService
             && entry.Source.SourceReference==choice.SourceReference)
             ?? throw new InvalidDataException("This animation option changed. Select it again.");
 
-    private byte[] ReadEditorTarget(string path,PenumbraModInfo mod)
+    private AnimationEditorSource.Identity ReadEditorSource(string path,byte[] sourceBytes,PenumbraModInfo mod)
     {
-        if(!_skeletons.GameFileExists(path)||!(_papLoadTable.Value?.Resolve(path)??path).Equals(path,StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("This animation does not have a supported game replacement.");
-        var race=CharacterRaceCatalog.FromCode(AnimationPathPlan.RaceCode(path))!;
-        if((LalafellContentGuard.IsLalafell(race)||(_papLoadTable.Value is {} table&&LoadsForLalafell(path,table)))
+        var identity=AnimationEditorSource.Read(path,sourceBytes);
+        var mapped=CharacterRaceCatalog.FromCode(identity.MappedRaceCode)!;
+        var authored=CharacterRaceCatalog.FromCode(identity.AuthoredHeader.RaceCode)!;
+        // A mod-local editing operation does not create a new race redirect.
+        // Still enforce the same content guard for both authored and mapped
+        // actors and any game-proven shared route.
+        var table=_papLoadTable.Value;
+        bool sharedLalafell=false;
+        if(table is not null)
+        {
+            try { sharedLalafell=LoadsForLalafell(table.Resolve(identity.GamePath),table,identity.GamePath); }
+            catch(InvalidDataException ex) { _log.Debug(ex,"The existing animation's optional shared route could not be resolved."); }
+        }
+        if((LalafellContentGuard.IsLalafell(mapped)||LalafellContentGuard.IsLalafell(authored)||sharedLalafell)
             && LalafellContentGuard.InspectAnimation(mod).Blocked)
             throw new InvalidOperationException("This animation cannot be edited for the selected character.");
-        return _skeletons.ReadGameFileBytes(path);
+        return identity;
     }
 }

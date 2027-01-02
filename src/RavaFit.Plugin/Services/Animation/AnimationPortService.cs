@@ -35,12 +35,10 @@ internal sealed partial class AnimationPortService
     // Game data is stable for the lifetime of the running client; keep only parsed headers,
     // never complete PAP payloads. A mod file is always re-read for a new source selection.
     private readonly ConcurrentDictionary<string, PapTargetHeader> _replacementGameHeaders = new(StringComparer.OrdinalIgnoreCase);
-    private string _inspectionMetaPath = string.Empty;
-    private DateTime _inspectionWriteUtc;
-    private long _inspectionLength = -1;
-    private AnimationModInspection? _inspection;
+    private readonly Dictionary<string,(DateTime WriteUtc,long Length,AnimationModInspection Result)> _inspections =
+        new(StringComparer.OrdinalIgnoreCase);
 
-    private sealed record AnimationModInspection(IReadOnlyList<CharacterRaceIdentity> Sources, IReadOnlyList<string> GamePaths, string? Issue);
+    private sealed record AnimationModInspection(IReadOnlyList<CharacterRaceIdentity> Sources, IReadOnlyList<string> GamePaths, IReadOnlyList<string> LocalGamePaths, string? Issue);
     private enum AnimationSourceKind { ModFile, GameFile }
     private sealed record SelectedAnimationSource(AnimationSourceKind Kind, string SourceReference, string SourceRaceCode, string TargetRelative, string TargetGamePath);
 
@@ -67,6 +65,10 @@ internal sealed partial class AnimationPortService
 
     public IReadOnlyList<CharacterRaceIdentity> GetSourceCharacters(PenumbraModInfo? mod)
         => mod is null ? [] : Inspect(mod).Sources;
+
+    public bool IsAnimationMod(PenumbraModInfo? mod, bool localFilesOnly = false)
+        => mod is not null && Inspect(mod) is { Issue: null } inspection
+            && (localFilesOnly ? inspection.LocalGamePaths : inspection.GamePaths).Count > 0;
 
     public string? GetPortabilityIssue(PenumbraModInfo? mod)
         => mod is null ? null : Inspect(mod).Issue;
@@ -352,39 +354,28 @@ internal sealed partial class AnimationPortService
         try
         {
             var info = new FileInfo(metaPath);
-            if (!info.Exists) return new AnimationModInspection([], [], "The selected mod has no meta.json.");
+            if (!info.Exists) return new AnimationModInspection([], [], [], "The selected mod has no meta.json.");
             lock (_inspectionGate)
             {
-                if (_inspection is not null
-                    && string.Equals(_inspectionMetaPath, info.FullName, StringComparison.OrdinalIgnoreCase)
-                    && _inspectionWriteUtc == info.LastWriteTimeUtc
-                    && _inspectionLength == info.Length)
-                {
-                    return _inspection;
-                }
+                if (_inspections.TryGetValue(info.FullName,out var cached)
+                    && cached.WriteUtc==info.LastWriteTimeUtc&&cached.Length==info.Length)
+                    return cached.Result;
 
-                var root = ReadMeta(mod);
-                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                CollectHumanPapGamePaths(root, paths);
-                var sources = paths.Select(AnimationPathPlan.RaceCode).Distinct(StringComparer.OrdinalIgnoreCase).Select(CharacterRaceCatalog.FromCode)
-                    .Where(identity => identity is not null)
-                    .Cast<CharacterRaceIdentity>()
-                    .OrderBy(identity => identity.DisplayName, StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
-                var fileVersion = ReadInt(root, "FileVersion");
-                var issue = fileVersion != 4 ? "Select a Penumbra V4 mod." : null;
-
-                _inspectionMetaPath = info.FullName;
-                _inspectionWriteUtc = info.LastWriteTimeUtc;
-                _inspectionLength = info.Length;
-                _inspection = new AnimationModInspection(sources, paths.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray(), issue);
-                return _inspection;
+                var root=ReadMeta(mod);
+                var paths=AnimationEditorSource.MappedPlayerAnimations(root);
+                var sources=paths.Select(AnimationPathPlan.RaceCode).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Select(CharacterRaceCatalog.FromCode).OfType<CharacterRaceIdentity>()
+                    .OrderBy(identity=>identity.DisplayName,StringComparer.OrdinalIgnoreCase).ToArray();
+                var issue=ReadInt(root,"FileVersion")!=4 ? "Select a Penumbra V4 mod." : null;
+                var result=new AnimationModInspection(sources,paths,AnimationEditorSource.MappedPlayerAnimations(root,localFilesOnly:true),issue);
+                _inspections[info.FullName]=(info.LastWriteTimeUtc,info.Length,result);
+                return result;
             }
         }
         catch (Exception ex)
         {
             _log.Debug(ex, "RavaFit could not inspect animation metadata in {Mod}", mod.Name);
-            return new AnimationModInspection([], [], ex.Message);
+            return new AnimationModInspection([], [], [], ex.Message);
         }
     }
 
