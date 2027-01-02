@@ -130,11 +130,12 @@ internal sealed partial class ConversionService
                 modelInputs.Add(new { source_glb = glb, output_glb = Path.Combine(dir, "untouched.glb"),
                     model_slot = context.Slot, read_only = true });
             }
-            SetProgress(ConversionStage.Fitting, 0.30f, "Checking outfit motion and correcting weights");
+            SetProgress(ConversionStage.Fitting, 0.30f, _solver.ContactRepairReady ? "Checking outfit fit and movement" : "Checking outfit movement");
             using var reply = await _solver.CallAsync("correct_outfit_weights", new
             {
                 models = modelInputs,
                 body_glbs = bodyGlbs,
+                repair_contact = _solver.ContactRepairReady,
             }, token).ConfigureAwait(false);
             var response = reply.RootElement;
             if (!response.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
@@ -144,13 +145,15 @@ internal sealed partial class ConversionService
             {
                 _log.Information("RavaFit quick weight correction {Status}: {Report}", status ?? "unknown", response.GetRawText());
                 SetProgress(ConversionStage.Complete, 1f, "Complete");
-                return status == "no_improvement" ? "No safe weight-only improvement was found. Your outfit is unchanged."
-                    : "RavaFit couldn't verify this outfit's native weights and movement. No mods were changed; see the log for details.";
+                return status == "no_improvement" ? "No safe fit or weight improvement was found. Your outfit is unchanged."
+                    : "RavaFit couldn't verify this outfit's fit and movement. No mods were changed; see the log for details.";
             }
-            if (!response.GetProperty("report").TryGetProperty("geometry_unchanged", out var geometry) || !geometry.GetBoolean())
-                throw new InvalidDataException("The weight-only result did not certify unchanged geometry.");
+            if (!response.GetProperty("report").TryGetProperty("geometry_unchanged", out var geometry) ||
+                geometry.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new InvalidDataException("The repair result did not identify its geometry changes.");
+            var contactCorrected = !geometry.GetBoolean();
             var changed = response.GetProperty("models").EnumerateArray().Where(m => m.GetProperty("changed").GetBoolean()).ToArray();
-            if (changed.Length == 0) throw new InvalidDataException("No certified native weight changes were returned.");
+            if (changed.Length == 0) throw new InvalidDataException("No certified native outfit changes were returned.");
             var changes = new List<WeightWork>();
             var changedIndices = new HashSet<int>();
             foreach (var item in changed)
@@ -160,12 +163,16 @@ internal sealed partial class ConversionService
                 var index = item.GetProperty("index").GetInt32();
                 if (index < 0 || index >= work.Count || !changedIndices.Add(index)
                     || (item.TryGetProperty("read_only", out var readOnly) && readOnly.GetBoolean()))
-                    throw new InvalidDataException("The weight-only result referenced an unexpected model.");
+                    throw new InvalidDataException("The outfit repair referenced an unexpected model.");
                 var entry = work[index];
                 var proof = item.GetProperty("native_verification");
-                if (!proof.GetProperty("rest_and_non_skin_bytes_preserved").GetBoolean() || !File.Exists(entry.OutputMdl)
+                var untouched = proof.GetProperty("rest_and_non_skin_bytes_preserved").GetBoolean();
+                var positionCertified = contactCorrected && proof.TryGetProperty("topology_and_other_bytes_preserved", out var unchanged)
+                    && unchanged.GetBoolean() && proof.TryGetProperty("changed_native_positions", out var positions)
+                    && positions.GetInt32() > 0;
+                if ((!untouched && !positionCertified) || !File.Exists(entry.OutputMdl)
                     || new FileInfo(entry.OutputMdl).Length != new FileInfo(entry.SourceMdl).Length)
-                    throw new InvalidDataException("Native model rest geometry could not be verified. No mods were changed.");
+                    throw new InvalidDataException("Native model changes could not be verified. No mods were changed.");
                 changes.Add(entry);
             }
             // Stale active files must not be modified after a long calculation.
@@ -174,7 +181,7 @@ internal sealed partial class ConversionService
             foreach (var entry in work)
                 if (!SHA256.HashData(await File.ReadAllBytesAsync(entry.Source.PhysicalPath, token).ConfigureAwait(false)).AsSpan().SequenceEqual(entry.OriginalHash))
                     throw new InvalidOperationException("An original model changed during weight correction. No mods were changed.");
-            SetProgress(ConversionStage.Building, 0.80f, "Saving reversible weight options");
+            SetProgress(ConversionStage.Building, 0.80f, "Saving reversible outfit corrections");
             var options = new List<(PenumbraModInfo Mod, WeightCorrectionOption Option)>();
             foreach (var mod in changes.GroupBy(w => w.Source.Mod.Directory, StringComparer.OrdinalIgnoreCase))
             {
@@ -183,21 +190,21 @@ internal sealed partial class ConversionService
                 foreach (var entry in mod)
                 {
                     var file = await _store.WriteAsync(owner.ModRoot, entry.Source.Model.GamePath,
-                        "Corrected outfit weights", await File.ReadAllBytesAsync(entry.OutputMdl, token).ConfigureAwait(false), token).ConfigureAwait(false);
+                        contactCorrected ? "Corrected outfit fit" : "Corrected outfit weights", await File.ReadAllBytesAsync(entry.OutputMdl, token).ConfigureAwait(false), token).ConfigureAwait(false);
                     generated.Add(file);
                     redirects.Add(new WeightCorrectionRedirect(entry.Source.GroupKey, entry.Source.OptionKey, entry.Source.Model.GamePath,
                         entry.Source.Model.RelativePath, file.RelativePath));
                 }
-                var option = await _writer.AppendWeightCorrectionAsync(Path.Combine(owner.ModRoot, "meta.json"), redirects, token).ConfigureAwait(false);
+                var option = await _writer.AppendWeightCorrectionAsync(Path.Combine(owner.ModRoot, "meta.json"), redirects, token, contactCorrected).ConfigureAwait(false);
                 foreach (var file in generated.Where(f => f.AbsolutePath.StartsWith(owner.ModRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
                              StringComparison.OrdinalIgnoreCase))) committed.Add(file.AbsolutePath);
                 options.Add((owner, option));
                 var reload = await _penumbra.ReloadAsync(owner, token).ConfigureAwait(false);
                 if (!reload.Success)
-                    throw new InvalidOperationException("The weight options were saved, but Penumbra could not reload the mod.");
+                    throw new InvalidOperationException("The outfit correction options were saved, but Penumbra could not reload the mod.");
             }
             if (!await stillWearing().ConfigureAwait(false))
-                return "Corrected weight options were saved, but your outfit changed. Enable them manually in Penumbra.";
+                return "Outfit correction options were saved, but your outfit changed. Enable them manually in Penumbra.";
             foreach (var (mod, option) in options)
                 await _penumbra.ApplyQuickSettingsAsync(snapshot.Actor.ActorIndex, snapshot.Actor.CollectionId, mod,
                     option.GroupName, [option.OptionName], token).ConfigureAwait(false);
@@ -209,10 +216,12 @@ internal sealed partial class ConversionService
             }
             await _penumbra.RedrawActorAsync(snapshot.Actor.ActorIndex).ConfigureAwait(false);
             SetProgress(ConversionStage.Complete, 1f, "Complete");
-            _log.Information("RavaFit native weight-only correction accepted: {Report}", response.GetRawText());
+            _log.Information("RavaFit native outfit correction accepted: {Report}", response.GetRawText());
             return (blocked == 0
-                ? $"Corrected weights on {changes.Count} outfit piece(s). Rest geometry and original files are unchanged. Switch off the correction in Penumbra to undo it."
-                : $"Saved and selected corrected weights, but {blocked} model redirect(s) are overridden by other active mods. Check Penumbra priorities. Original files are unchanged.");
+                ? (contactCorrected
+                    ? $"Corrected local skin contact and/or weights on {changes.Count} outfit piece(s). Original files are unchanged. Switch off the correction in Penumbra to undo it."
+                    : $"Corrected weights on {changes.Count} outfit piece(s). Rest geometry and original files are unchanged. Switch off the correction in Penumbra to undo it.")
+                : $"Saved and selected outfit corrections, but {blocked} model redirect(s) are overridden by other active mods. Check Penumbra priorities. Original files are unchanged.");
         }
         catch (Exception ex)
         {

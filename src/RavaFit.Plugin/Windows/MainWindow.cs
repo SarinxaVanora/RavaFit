@@ -587,16 +587,19 @@ internal sealed partial class MainWindow : Window, IDisposable
             && _plugin.Penumbra.ModsEnabled && _plugin.Solver.ConversionReady
             && _plugin.CharacterRace.Current is not null && _plugin.ModelBridge.Status.Available;
         var space = MathF.Max(1f, ImGui.GetContentRegionAvail().X - 2 * ImGui.GetStyle().ItemSpacing.X);
-        var wide = space * 0.48f >= ImGui.CalcTextSize("Correct current outfit weights").X + 2 * ImGui.GetStyle().FramePadding.X;
+        var repairLabel = _plugin.Solver.ContactRepairReady ? "Correct outfit fit & weights" : "Correct current outfit weights";
+        var wide = space * 0.48f >= ImGui.CalcTextSize(repairLabel).X + 2 * ImGui.GetStyle().FramePadding.X;
         using (ImRaii.Disabled(!canStart || !_plugin.Solver.WeightRepairReady))
         {
-            if (ImGui.Button("Correct current outfit weights", new Vector2(wide ? space * 0.48f : -1f, 0)))
+            if (ImGui.Button(repairLabel, new Vector2(wide ? space * 0.48f : -1f, 0)))
                 StartQuickOutfit(null, null);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(_plugin.Solver.WeightRepairReady
-                ? "Correct movement weights while keeping the outfit shape exactly as it is."
-                : "Install the latest runtime to use weight correction.");
+                ? (_plugin.Solver.ContactRepairReady
+                    ? "Repair local skin contact and movement weights while preserving the outfit design."
+                    : "Correct movement weights while keeping the original shape. Update RavaFit assets for local fit correction.")
+                : "Install the latest runtime to correct outfit fit and movement.");
         if (wide) ImGui.SameLine();
         using (ImRaii.Disabled(!canStart || !_plugin.Bodies.Ready))
         {

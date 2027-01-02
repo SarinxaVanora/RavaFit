@@ -6,6 +6,7 @@ and non-LOD0 bytes remain untouched. An unproven mapping fails closed.
 """
 from collections import Counter
 from pathlib import Path
+import struct
 import numpy as np
 from scipy.spatial import cKDTree
 from native_body_graft import (_parse, _parse_mesh_name, _parse_decl_elements,
@@ -135,12 +136,94 @@ def prepare(source_mdl, glb, all_names, garment_names):
     return model,maps,caps
 
 
-def write(model, maps, glb, solved, destination):
+def position_supported(model, maps):
+    """Native Float3 (+ optional unchanged fourth component) is exact."""
+    for m in maps:
+        entries=[e for e in _parse_decl_elements(model['declarations'][m]) if e[3]==0]
+        if len(entries)!=1 or entries[0][2] not in (2,3) or entries[0][0]>2:return False
+    return True
+
+
+def _expand_model_bounds(model, old_positions, moved, allowed):
+    """Expand only verified derived world/model boxes when needed.
+
+    Bone-local boxes, shape data, other metadata and positions not edited
+    by this operation are immutable. An ambiguous layout fails closed if
+    the garment would extend the original model envelope.
+    """
+    if not len(moved):return
+    moved=np.asarray(moved,dtype='f4')
+    low=old_positions.min(0);high=old_positions.max(0)
+    expansion=(moved.min(0)<low)|(moved.max(0)>high)
+    _,shape_end=_read_shapes(model)
+    hdr=model['model_data'];voff=model['lods'][0]['voff']
+    start=voff-32*(4+hdr['BoneCount']);data=model['data']
+    valid_layout=not hdr['FurnitureBBoxCount'] and start>=shape_end+4
+    if valid_layout:
+        map_bytes=struct.unpack_from('<I',data,shape_end)[0]
+        valid_layout=0<=start-shape_end-4-map_bytes<=16 and map_bytes%2==0
+    if not valid_layout:
+        if expansion.any():raise ValueError('Local correction would extend an unverified native model envelope.')
+    else:
+        for offset in (start,start+32):
+            view=np.ndarray((8,),dtype='<f4',buffer=data,offset=offset)
+            if (not np.isfinite(view).all() or view[3]!=1 or view[7]!=1 or
+                np.any(view[:3]>view[4:7]) or
+                np.any(view[:3]>low+.0005) or np.any(view[4:7]<high-.0005)):
+                if expansion.any():raise ValueError('Native model bounding-box evidence is ambiguous.')
+                continue
+            for axis in range(3):
+                lo=min(view[axis],moved[:,axis].min())
+                hi=max(view[4+axis],moved[:,axis].max())
+                for i,value in ((axis,lo),(4+axis,hi)):
+                    if view[i]!=value:
+                        view[i]=value;allowed[offset+i*4:offset+(i+1)*4]=True
+    # Radius is independently stored with world-model header metadata. Only
+    # increase if a moved vertex genuinely exceeds its certified old radius.
+    radius=hdr['Radius'];oldr=float(np.linalg.norm(old_positions,axis=1).max())
+    newr=float(np.linalg.norm(moved,axis=1).max())
+    if newr>radius and newr>oldr:
+        if not np.isfinite(radius) or radius<=0 or oldr>radius+1e-6:
+            raise ValueError('Native model radius could not be certified.')
+        off=model['model_data_offset']-4
+        struct.pack_into('<f',data,off,np.nextafter(np.float32(newr),np.float32(np.inf)))
+        allowed[off:off+4]=True
+
+
+def write(model, maps, glb, solved, destination, positions=None):
     before = bytes(model['data'])
     allowed = np.zeros(len(before), dtype=bool)
-    changed_native=0
+    changed_native=0;changed_positions=0;positions=positions or {}
+    moved_points=[]
+    old_positions=(np.vstack([_position_array(model,i) for i in range(len(model['infos'][0]))]) if positions else None)
     for m, row in maps.items():
-        proposed={}
+        proposed={};position_rows={}
+        if positions and any(n in positions for n in row['mapping']):
+            if not position_supported(model,{m:row}):raise ValueError('Unsupported native position encoding.')
+            block,off,_,_,_=next(e for e in _parse_decl_elements(model['declarations'][m]) if e[3]==0)
+            info=model['infos'][0][m];stride=info['stride'][block]
+            start=model['lods'][0]['voff']+info['vdo'][block]+off
+            if stride<off+12:raise ValueError('Invalid native position stream.')
+            view=np.ndarray((info['vcount'],3),dtype='<f4',buffer=model['data'],offset=start,strides=(stride,4))
+            for n,(mapping,_) in row['mapping'].items():
+                original=glb.data(n)['V'];q=positions.get(n,original)
+                for i,ids in enumerate(mapping):
+                    moved=not np.array_equal(q[i],original[i])
+                    for ni in ids:
+                        ni=int(ni)
+                        desired=np.asarray(q[i],dtype='f4') if moved else view[ni].copy()
+                        if ni in position_rows and not np.array_equal(position_rows[ni],desired):
+                            raise ValueError('Coincident native vertex fans disagree on candidate positions.')
+                        position_rows[ni]=desired
+            for i,pos in position_rows.items():
+                if np.array_equal(view[i],pos):continue
+                if i in row.get('morph_locked',()):raise ValueError('Native morph replacement position is protected.')
+                if not np.isfinite(pos).all() or np.linalg.norm(view[i]-pos)>.0030001:
+                    raise ValueError('Native position exceeded the local correction bound.')
+                view[i]=pos;changed_positions+=1;moved_points.append(pos.copy())
+                allowed[start+i*stride:start+i*stride+12]=True
+            for i,pos in position_rows.items():
+                if not np.array_equal(view[i],pos):raise ValueError('Native position round trip failed.')
         for n,(mapping,cols) in row['mapping'].items():
             d=glb.data(n); w=solved.get(n,d['W'])
             for i,ids in enumerate(mapping):
@@ -168,10 +251,16 @@ def write(model, maps, glb, solved, destination):
             row['joints'][i]=j;row['weights'][i]=a;changed_native+=1
             for off,stride in [(row['joint_offset'],row['joint_stride']),(row['weight_offset'],row['weight_stride'])]:
                 start=off+i*stride;allowed[start:start+row['capacity']]=True
+    bounds_allowed=np.zeros(len(before),dtype=bool)
+    if changed_positions:
+        _expand_model_bounds(model,old_positions,moved_points,bounds_allowed)
+    allowed|=bounds_allowed
     after=bytes(model['data'])
     actual=np.frombuffer(before,dtype=np.uint8)!=np.frombuffer(after,dtype=np.uint8)
-    if np.any(actual & ~allowed) or not changed_native or not actual.any():
+    if np.any(actual & ~allowed) or not (changed_native or changed_positions) or not actual.any():
         raise ValueError('Native weight byte proof failed.')
     Path(destination).write_bytes(after)
     return dict(changed_native_vertices=changed_native,changed_native_bytes=int(actual.sum()),
-                original_size=len(before),rest_and_non_skin_bytes_preserved=True)
+                original_size=len(before),rest_and_non_skin_bytes_preserved=not changed_positions,
+                changed_native_positions=changed_positions,changed_native_bounds_bytes=int(np.count_nonzero(actual&bounds_allowed)),
+                topology_and_other_bytes_preserved=True)

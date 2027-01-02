@@ -1,11 +1,11 @@
 """Standalone, native same-body garment weight repair.
 
-Only skinning rows are candidates. As-authored rest shape, embedded skin,
+By default only skinning rows are candidates. An opt-in bounded local contact repair may also move garment positions; embedded skin,
 materials/morphs and independent garment controls are immutable. Because
 the current outfit's *posed* motion may already be defective, compare its
 rest-visible authored coverage against actual native body-valid motion.
 Accept strictly only where visible skin/layer clipping improves without a
-new local regression or seam opening. The solver never refits clothing.
+new local regression or seam opening. The solver never performs a global refit.
 """
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -185,17 +185,17 @@ def _native_effective_changes(original, candidate):
     return result
 
 
-def _stage_glb(export, source, output, glb, changes):
+def _stage_glb(export, source, output, glb, changes, positions=None):
     """Patch precisely the changed skin rows; all other binary bytes remain exact."""
     ed=export.GLBEditor(source)
-    original=bytes(ed.bin);allowed=np.zeros(len(original),bool);changed_accessors=set()
+    original=bytes(ed.bin);allowed=np.zeros(len(original),bool);changed_accessors=set();positions=positions or {}
     # Refuse writable accessors shared with independent mesh domains. A
     # primitive within the same vertex domain is intentionally shared.
     owners={}
     for n in glb.mesh_names():
         _,domains,_=mesh_domains(glb,n)
         for i,d in enumerate(domains):
-            for a in (*d.joints_accessors,*d.weights_accessors):
+            for a in (*d.joints_accessors,*d.weights_accessors,d.position_accessor):
                 if a is not None:owners.setdefault(a,set()).add((n,i))
     for name,w in changes.items():
         d=glb.data(name);base=d['W']
@@ -231,6 +231,25 @@ def _stage_glb(export, source, output, glb, changes):
                     changed_accessors.add(a)
                 J[rows]=order[:,part];W[rows]=encoded
                 ed.write_accessor(ja,J);ed.write_accessor(wa,W)
+    for name,q in positions.items():
+        v=glb.data(name)['V']
+        _,domains,_=mesh_domains(glb,name)
+        for i,dm in enumerate(domains):
+            sl=slice(dm.start,dm.start+dm.count)
+            rows=np.flatnonzero(np.any(q[sl]!=v[sl],axis=1))
+            if not len(rows):continue
+            a=dm.position_accessor
+            if len(owners.get(a,()))!=1 or a in changed_accessors:raise ValueError('Shared writable position accessor is ambiguous.')
+            meta=ed.js['accessors'][a];view=ed.js['bufferViews'][meta['bufferView']]
+            arr=ed.accessor(a)
+            if arr.shape!=(dm.count,3) or arr.dtype!=np.dtype('f4'):raise ValueError('Unsupported exported position encoding.')
+            start=view.get('byteOffset',0)+meta.get('byteOffset',0);stride=view.get('byteStride',12)
+            for r in rows:
+                off=start+int(r)*stride;allowed[off:off+12]=True
+            arr[rows]=q[sl][rows]
+            if 'min' in meta:meta['min']=np.minimum(meta['min'],arr.min(0)).tolist()
+            if 'max' in meta:meta['max']=np.maximum(meta['max'],arr.max(0)).tolist()
+            ed.write_accessor(a,arr);changed_accessors.add(a)
     if np.any((np.frombuffer(original,dtype=np.uint8)!=np.frombuffer(ed.bin,dtype=np.uint8)) & ~allowed):
         raise ValueError('Weight edit changed unrelated GLB bytes.')
     # Ensure overlapping accessors cannot alias a non-weight attribute.
@@ -246,11 +265,11 @@ def _stage_glb(export, source, output, glb, changes):
             raise ValueError('Skin edit overlaps a geometry, material or morph accessor.')
     ed.save(output)
     check=export.GLB(output)
-    if check.js!=glb.js:raise ValueError('Weight-only edit changed GLB structure.')
+    if check.js!=ed.js or (not positions and check.js!=glb.js):raise ValueError('Repair edit changed GLB structure on serialization.')
     for name in glb.mesh_names():
         a=glb.data(name);b=check.data(name)
         expected=changes.get(name,a['W'])
-        if (not np.array_equal(a['V'],b['V']) or not np.array_equal(a['F'],b['F'])
+        if (not np.array_equal(positions.get(name,a['V']),b['V']) or not np.array_equal(a['F'],b['F'])
             or not np.allclose(expected,b['W'],rtol=0,atol=2e-6)):
             raise ValueError('Serialized weight-only GLB failed exact rest/skin verification.')
     export._validate_xiv_weighted_bone_budget(export.GLBEditor(output))
@@ -276,6 +295,7 @@ def repair(payload,export):
         rows.append(dict(index=index,source_glb=str(src),output_glb=str(out),model_slot=str(row.get('model_slot') or 'Outfit'),
                          source_mdl=str(native_src) if native_src else None,output_mdl=str(native_out) if native_out else None,read_only=bool(row.get('read_only')),changed=False))
     if seen & sources:raise ValueError('Weight repair cannot overwrite an original model.')
+    contact_enabled=payload.get('repair_contact') is True
     skipped=[]
     def result(status,report):
         if skipped:report=dict(report,skipped_empty_exports=skipped)
@@ -343,28 +363,77 @@ def repair(payload,export):
         complete=_combine(body.values())
         if complete is None:return unavailable('No usable actual native body surface was available for motion checking.')
         proposed,proposal_report=_propose(domains,complete,rig,names,parents,caps,palette,{row["index"] for row in rows if row["read_only"]})
-        if not proposed:return result('no_improvement',dict(reason='No justified anatomical weight change found.',proposals=proposal_report))
+        contact={}
+        if contact_enabled:
+            from . import outfit_contact_repair
+            read_only={r['index'] for r in rows if r['read_only']}
+            unsupported={m for m,(model,maps) in native_plans.items() if not native.position_supported(model,maps)}
+            contact=outfit_contact_repair.propose(domains,complete[0][complete[1]],read_only,unsupported)
+        if not proposed and not contact:return result('no_improvement',dict(reason='No justified anatomical weight or local skin contact change found.',proposals=proposal_report))
         poses=native_pose_pairs(rig,names,rig,names,distal=True)+compound_pose_pairs(rig,names,rig,names,extended=True)
         valid,validity=select(poses,body,body,rig,rig,names,names,progress=_progress,same_body_repair=True)
         if validity.get('status')!='body_valid' or not valid:return unavailable('No independently body-valid native motion probes.')
         whole={m:complete for m,_ in domains}
-        _progress(f'Checking {len(proposed)} garment regions on their current native rig.')
-        chosen=representative_probes(valid,domains,proposed,rig)
+        _progress(f'Checking {len(set(proposed)|set(contact))} candidate garment regions on their current native rig.')
+        chosen=representative_probes(valid,domains,{**{k:domains[k]["WT"] for k in contact},**proposed},rig)
         witnesses={};context={}
         def capture(keys,offsets,rows):witnesses.update(keys=keys,offsets=offsets,rows=rows)
-        _,baseline=guard(domains,{},valid,whole,whole,body,body,rig,lambda k:caps[k],
-            strict=True,source_visibility_at_rest=True,progress=_progress,audit_only=True,
-            witness_sink=capture,shared_context=context,selected_probes=chosen)
-        if not witnesses.get('rows'):
-            return result('no_improvement',dict(reason='No visible motion clipping had usable local weight witnesses.',body_pose_validity=validity,motion=baseline))
-        proposed=_localize(domains,proposed,witnesses['keys'],witnesses['offsets'],witnesses['rows'],caps,complete)
-        if not proposed:return result('no_improvement',dict(reason='The observed clipping does not have a supported local weight repair.',motion=baseline,body_pose_validity=validity))
-        accepted,audit=guard(domains,proposed,valid,whole,whole,body,body,rig,lambda k:caps[k],
-            strict=True,source_visibility_at_rest=True,progress=_progress,
-            shared_context=context,selected_probes=chosen)
-        report=dict(proposals=proposal_report,body_pose_validity=validity,motion=audit,baseline_motion=baseline)
-        if not accepted or audit.get('status')!='accepted':
-            return result('no_improvement',dict(report,reason='No weight-only proposal improved visible motion without a regression.'))
+        baseline={'status':'not_needed_no_weight_candidates'}
+        if proposed:
+            _,baseline=guard(domains,{},valid,whole,whole,body,body,rig,lambda k:caps[k],
+                strict=True,source_visibility_at_rest=True,progress=_progress,audit_only=True,
+                witness_sink=capture,shared_context=context,selected_probes=chosen)
+            if witnesses.get('rows'):
+                proposed=_localize(domains,proposed,witnesses['keys'],witnesses['offsets'],witnesses['rows'],caps,complete)
+            else:proposed={}
+        positions={};contact_report={};contact_attempt=None
+        if contact:
+            # A new weight field can confound an otherwise safe local contact
+            # correction. If the combined proposal fails, retry only that
+            # same static repair on the original native weights before falling
+            # back to the existing weight-only workflow.
+            for field in ((proposed,{}) if proposed else ({},)):
+                joint={}
+                positions,audit=guard(domains,field,valid,whole,whole,body,body,rig,lambda k:caps[k],
+                    strict=True,source_visibility_at_rest=True,progress=_progress,position_proposed=contact,
+                    joint_weight_sink=joint.update,allow_neutral_motion=True,contact_raster_margin=not bool(field),shared_context=context,selected_probes=chosen)
+                contact_attempt=audit
+                contact_report=outfit_contact_repair.qualify(domains,positions,complete[0][complete[1]])
+                if contact_report and audit.get('status')=='accepted':
+                    accepted=joint
+                    break
+                positions={};contact_report={}
+            if not positions:
+                # Independent static components are not allowed to veto one
+                # another. Keep all chart variants and physical joins atomic;
+                # prioritize the best measured static improvement and stop
+                # at the first verified motion-safe group.
+                parts=outfit_contact_repair.components(domains,contact)
+                if len(parts)>1:
+                    body_tri=complete[0][complete[1]]
+                    ranked=[]
+                    for part in parts:
+                        evidence=outfit_contact_repair.qualify(domains,part,body_tri)
+                        if evidence:ranked.append((sum(x['crossing_faces_removed']for x in evidence.values()),part))
+                    for _,part in sorted(ranked,key=lambda r:-r[0]):
+                        joint={}
+                        positions,audit=guard(domains,{},valid,whole,whole,body,body,rig,lambda k:caps[k],
+                            strict=True,source_visibility_at_rest=True,progress=_progress,position_proposed=part,
+                            joint_weight_sink=joint.update,allow_neutral_motion=True,contact_raster_margin=True,shared_context=context,selected_probes=chosen)
+                        contact_attempt=audit
+                        contact_report=outfit_contact_repair.qualify(domains,positions,body_tri)
+                        if contact_report and audit.get('status')=='accepted':
+                            accepted=joint
+                            break
+                        positions={};contact_report={}
+        if not positions:
+            if not proposed:return result('no_improvement',dict(reason='No safe local contact or weight correction survived verification.',motion=contact_attempt or baseline,body_pose_validity=validity))
+            accepted,audit=guard(domains,proposed,valid,whole,whole,body,body,rig,lambda k:caps[k],
+                strict=True,source_visibility_at_rest=True,progress=_progress,
+                shared_context=context,selected_probes=chosen)
+        report=dict(proposals=proposal_report,body_pose_validity=validity,motion=audit,baseline_motion=baseline,contact=contact_report)
+        if not (accepted or positions) or audit.get('status')!='accepted':
+            return result('no_improvement',dict(report,reason='No proposal improved skin contact or visible motion without a regression.'))
         # After rollback, independent controls, native palettes and mass are
         # validated again before touching even a temporary output.
         complete_active=complete[2].max(0)>1e-8
@@ -382,7 +451,12 @@ def repair(payload,export):
             local=native_donor_weights(q,names,original['joint_names'])
             effective=_native_effective_changes(original['W'],local)
             if effective is not None:finals.setdefault(m,{})[n]=effective
-        if not finals:return result('no_improvement',dict(report,reason='No changed native weight rows survived qualification.'))
+        final_positions={}
+        for (m,n),q in positions.items():
+            if rows[m]['read_only']:raise ValueError('Read-only geometry was included in accepted contact field.')
+            final_positions.setdefault(m,{})[n]=q
+            finals.setdefault(m,{})
+        if not finals:return result('no_improvement',dict(report,reason='No changed native rows survived qualification.'))
         def temporary(path):
             target=Path(path);target.parent.mkdir(parents=True,exist_ok=True)
             with NamedTemporaryFile(dir=target.parent,prefix='weight-repair-',suffix=target.suffix,delete=False) as f:p=Path(f.name)
@@ -390,18 +464,19 @@ def repair(payload,export):
         native_reports={}
         for m,changes in finals.items():
             row=rows[m];g=glbs[m]
-            _stage_glb(export,row['source_glb'],temporary(row['output_glb']),g,changes)
+            _stage_glb(export,row['source_glb'],temporary(row['output_glb']),g,changes,final_positions.get(m))
             if row['source_mdl']:
                 model,maps=native_plans[m]
-                native_reports[str(m)]=native.write(model,maps,g,changes,temporary(row['output_mdl']))
+                native_reports[str(m)]=native.write(model,maps,g,changes,temporary(row['output_mdl']),final_positions.get(m))
         for tmp,target in pending:
             if target.exists():raise ValueError('A weight repair output appeared during validation.')
             tmp.replace(target);published.append(target)
         for m,changes in finals.items():
             row=rows[m];row['changed']=True
-            row['changed_meshes']=list(changes);row['changed_vertices']=sum(int(np.any(v!=glbs[m].data(n)['W'],axis=1).sum())for n,v in changes.items())
+            row['changed_meshes']=sorted(set(changes)|set(final_positions.get(m,{})));row['changed_vertices']=sum(int(np.any(v!=glbs[m].data(n)['W'],axis=1).sum())for n,v in changes.items())
+            row['changed_position_vertices']=sum(int(np.any(q!=glbs[m].data(n)['V'],axis=1).sum())for n,q in final_positions.get(m,{}).items())
             if str(m) in native_reports:row['native_verification']=native_reports[str(m)]
-        return result('accepted',dict(report,native_verification=native_reports,geometry_unchanged=True))
+        return result('accepted',dict(report,native_verification=native_reports,geometry_unchanged=not bool(final_positions)))
     except (ValueError,KeyError,IndexError,TypeError,NotImplementedError,struct.error,np.linalg.LinAlgError,OSError) as exc:
         # All output destinations were required absent. Delete only newly
         # published files from this operation on an incomplete transaction.

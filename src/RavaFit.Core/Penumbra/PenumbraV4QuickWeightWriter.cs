@@ -10,7 +10,7 @@ public sealed record WeightCorrectionOption(string GroupName, string OptionName,
 public sealed partial class PenumbraV4Writer
 {
     public async Task<WeightCorrectionOption> AppendWeightCorrectionAsync(string metaPath,
-        IReadOnlyList<WeightCorrectionRedirect> redirects, CancellationToken token = default)
+        IReadOnlyList<WeightCorrectionRedirect> redirects, CancellationToken token = default, bool contactCorrected = false)
     {
         if (redirects.Count == 0) throw new InvalidOperationException("No corrected models to save.");
         metaPath = Path.GetFullPath(metaPath);
@@ -58,13 +58,13 @@ public sealed partial class PenumbraV4Writer
             files[path] = NormalizeRelativePath(redirect.CorrectedRelativePath);
         }
         var page = GetOrCreateRacePage(document, groups, "Quick Outfit Tools");
-        var groupName = UniqueGroupName(groups, "Corrected outfit weights");
+        var groupName = UniqueGroupName(groups, contactCorrected ? "Corrected outfit fit" : "Corrected outfit weights");
         var max = groups.OfType<JsonObject>().Select(g => ReadInt(g, "Priority") ?? 0).DefaultIfEmpty(0).Max();
         var id = Guid.NewGuid();
         var on = new JsonObject
         {
             ["Id"] = id.ToString("D"), ["Name"] = "On",
-            ["Description"] = "Use the corrected weights with the original outfit.",
+            ["Description"] = contactCorrected ? "Use the locally corrected fit and weights with the original outfit." : "Use the corrected weights with the original outfit.",
             ["Files"] = files, ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray(),
         };
         var condition = CombineConditions("And", conditions.ToArray());
@@ -72,7 +72,7 @@ public sealed partial class PenumbraV4Writer
         groups.Add(new JsonObject
         {
             ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = groupName, ["Type"] = "Single",
-            ["Description"] = "Improve movement without changing the original outfit shape. Switch off to restore the original.",
+            ["Description"] = contactCorrected ? "Improve local skin contact and movement while preserving the outfit design. Switch off to restore the original." : "Improve movement without changing the original outfit shape. Switch off to restore the original.",
             ["RavaFitMarker"] = "RavaFit weight correction", ["Page"] = page,
             ["Priority"] = max == int.MaxValue ? max : max + 1,
             ["DefaultSettings"] = 0, ["Options"] = new JsonArray(new JsonObject

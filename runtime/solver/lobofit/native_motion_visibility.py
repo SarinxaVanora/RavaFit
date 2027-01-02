@@ -204,7 +204,7 @@ def representative_probes(poses,domains,fields,target_rig):
 
 
 def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retained_target,
-          target_rig,capacity,*,progress=None,size=256,max_rounds=5,strict=False,witness_sink=None,shared_context=None,pose_workers=None,observation_sink=None,position_proposed=None,selected_probes=None,audit_only=False,joint_weight_sink=None,source_visibility_at_rest=False):
+          target_rig,capacity,*,progress=None,size=256,max_rounds=5,strict=False,witness_sink=None,shared_context=None,pose_workers=None,observation_sink=None,position_proposed=None,selected_probes=None,audit_only=False,joint_weight_sink=None,source_visibility_at_rest=False,allow_neutral_motion=False,contact_raster_margin=False):
     """Qualify source-visible body and layer motion on actual native meshes.
 
     The full native probe set still checks physical seams. Visible checks use
@@ -253,7 +253,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                      tuple(id(p)for p in poses),tuple(id(part)for part in retained_source.values()),size,source_visibility_at_rest)
     identity=(source_identity,tuple((k,id(domains[k]['Q']))for k in keys),
               tuple((m,id(source_skin[m]),id(target_skin[m]))for m in source_skin if m in target_skin),
-              tuple(id(part)for part in retained_target.values()))
+              tuple(id(part)for part in retained_target.values()),contact_raster_margin)
     if context.get('source_identity')!=source_identity:
         context.clear();context['source_identity']=source_identity
     if context.get('identity')!=identity:
@@ -271,7 +271,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
     body_domains={k for k in keys if k[0] in source_skin and k[0] in target_skin}
     selected=representative_probes(poses,domains,fields,target_rig) if selected_probes is None else sorted(set(selected_probes))
     if not selected:return {},{'status':'no_supported_visible_motion_probe','poses':len(poses)}
-    angles=range(0,360,60);collect_witness=witness_sink is not None or observation_sink is not None
+    angles=range(0,360,60);collect_witness=witness_sink is not None or observation_sink is not None or contact_raster_margin
     # Cache only immutable source visibility IDs (int32), projection
     # parameters and baseline witness summaries. No posed triangle arrays
     # are retained across passes; the bounded source ID cache is ~44 MiB
@@ -299,10 +299,14 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
         if len(faces):
             u,c=np.unique(faces,return_counts=True)
             for f,n in zip(u,c):counter[int(f)]=counter.get(int(f),0)+int(n)
-    def visible(scene,body_ids,layer_faces,pairsets,frames,collect=False):
+    def visible(scene,body_ids,layer_faces,pairsets,frames,collect=False,fixed_camera=None):
         result={'body':{},'layer':{},'layer_partners':{},'garment':0,'depth_witnesses':[]}
         for angle,(sid,sxy,_) in frames.items():
-            tid,txy,d=_view(scene,float(angle),size);result['garment']+=int(np.count_nonzero((tid>=0)&(tid<N)))
+            if fixed_camera is None:tid,txy,d=_view(scene,float(angle),size)
+            else:
+                txy,d,_=_projection(scene,float(angle),size,frame=fixed_camera[angle])
+                tid=raster(txy,scene@d,size,size)
+            result['garment']+=int(np.count_nonzero((tid>=0)&(tid<N)))
             if len(body_ids):
                 cur=raster(txy[body_ids],scene[body_ids]@d,size,size)
                 py,px=np.where((cur>=0)&(tid>=N));face=body_ids[cur[py,px]]
@@ -398,6 +402,35 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                 baseline_cache[index]=prior[2]
                 for k,v in prior[3].items():body_before_cache[index,k]=v
                 for (k,j),v in prior[4].items():layer_before_cache[index,k,j]=v
+        def prove_remote_unchanged(values):
+            """Certify physical identity before tolerating a remote raster sample."""
+            if (not contact_raster_margin or not changed or source_skin is not target_skin
+                    or retained_source is not retained_target):return values
+            old_counts=values['before']['body'];new_counts=values['after']['body']
+            candidates=[f for f,n in new_counts.items() if n>old_counts.get(f,0)]
+            if not candidates:return values
+            lo=[];hi=[]
+            for k in changed:
+                moved=np.any(before[k]!=after[k],axis=(1,2))
+                if moved.any():
+                    lo.append(np.minimum(before[k][moved].min(1),after[k][moved].min(1)))
+                    hi.append(np.maximum(before[k][moved].max(1),after[k][moved].max(1)))
+            if not lo:return values
+            lo=np.vstack(lo);hi=np.vstack(hi);proof={}
+            for face in candidates:
+                owner=int(np.searchsorted(offsets,face,side='right')-1)
+                if not 0<=owner<len(keys):continue
+                k=keys[owner];fi=face-off[k]
+                triangle=before[k][fi]
+                if not np.array_equal(triangle,after[k][fi]):continue
+                delta=np.maximum(np.maximum(lo-triangle.max(0),triangle.min(0)-hi),0)
+                distance=float(np.linalg.norm(delta,axis=1).min())
+                # The same posed face meets the exact same posed target skin.
+                # No changed triangle even approaches its 50mm neighbourhood,
+                # hence no newly introduced local physical penetration.
+                if distance>.05:proof[int(face)]=distance
+            values['remote_unchanged_skin']=proof
+            return values
         if not changed:
             # Exactly identical posed vertices cannot change occlusion.
             # Still account for the entire scene's existing contacts; a
@@ -410,9 +443,18 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             values["before"]=baseline_cache[index]
             previous=after_visibility_cache.get(index)
             if previous is not None and previous[0]==signature:
-                values["after"]=previous[1];return values
+                values["after"]=previous[1];return prove_remote_unchanged(values)
             modes=[("after",after)]
         else:modes=[("before",before),("after",after)]
+        # In local contact-only repair the geometry moves by at most 3mm,
+        # so the original camera's existing 7% border is sufficient. Keep
+        # the same original projection for both scenes: recomputing a
+        # viewport scale from a changed hip extent can otherwise shift a
+        # raster sample half a metre away on a byte-identical chest mesh.
+        fixed_camera=None
+        if contact_raster_margin:
+            original_scene=np.vstack([np.vstack(list(before.values())),skin])
+            fixed_camera={angle:_projection(original_scene,float(angle),size)[2] for angle in frames}
         for mode,geometry in modes:
             scene=np.vstack([np.vstack(list(geometry.values())),skin])
             body=[];pairs={};faces={};box=domain_bounds(geometry);raw_body={};raw_layers={}
@@ -455,7 +497,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                 pairs.setdefault(k,set()).update((i*N+l).tolist());pairs.setdefault(j,set()).update((l*N+i).tolist())
                 faces.setdefault(k,set()).update(i.tolist());faces.setdefault(j,set()).update(l.tolist())
             with_witness=collect_witness and (mode=="after" or not changed)
-            values[mode]=visible(scene,np.asarray(sorted(body),int),faces,pairs,frames,collect=with_witness)
+            values[mode]=visible(scene,np.asarray(sorted(body),int),faces,pairs,frames,collect=with_witness,fixed_camera=fixed_camera)
             if mode=="after" or not changed:
                 # Dictionaries own only exact face identities and compact
                 # visibility summaries, not each pose's vertex/triangle arrays.
@@ -468,9 +510,9 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             if mode=="before":baseline_cache[index]=values[mode]
             else:after_visibility_cache[index]=(signature,values[mode])
         if not changed:values["after"]=values["before"]
-        return values
+        return prove_remote_unchanged(values)
     def inspect(fields):
-        bad={k:set()for k in fields};history=[];body_gain=layer_gain=0;seam_count=0;depth_witnesses=[]
+        bad={k:set()for k in fields};history=[];body_gain=layer_gain=0;seam_count=0;depth_witnesses=[];contact_tolerance_used=False
         # The rest coordinates are immutable. If a physical join's weight
         # rows are exactly the baseline rows, no native pose can open a new
         # seam there. Only actually changed joins require posing; batch
@@ -524,6 +566,39 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                     if strict and aft<=bef and neighbouring_pixel_redistribution(region,net,region_voxels,region_lookup):continue
                     if gain<=threshold and not(total_bad and gain>=2):continue
                     owner=int(np.searchsorted(offsets,face,side='right')-1)
+                    # Optional strictly bounded raster redistribution ONLY for
+                    # a local position repair on untouched native weights.
+                    # Source-space evidence, depth and aggregate pose counts
+                    # must all support one microscopic shifted skin sample.
+                    if (contact_raster_margin and geometry_mode and strict and not contact_tolerance_used
+                        and typ=='body' and n==1 and gain==1
+                        and all(np.array_equal(w,baseline[k]) for k,w in fields.items())
+                        and all(sum(new[t].values())<=sum(old[t].values()) and
+                                sum(new[t].values())/max(new['garment'],1)<=sum(old[t].values())/max(old['garment'],1)
+                                for t in ('body','layer'))):
+                        losses=[f for f,c in old[typ].items() if c>new[typ].get(f,0)]
+                        distances=np.linalg.norm(source_centres[losses]-source_centres[face],axis=1) if losses else np.empty(0)
+                        depth=[w[-1] for w in new['depth_witnesses'] if w[0]==face and w[1]>=N]
+                        remote=values.get('remote_unchanged_skin',{}).get(face)
+                        if remote is not None:
+                            contact_tolerance_used=True
+                            rec['tolerated_contact_redistribution']=dict(samples=1,
+                                maximum_penetration_change_mm=0.0,nearest_moved_triangle_mm=remote*1000,
+                                proof='exact_unchanged_posed_face_and_skin')
+                            continue
+                        if depth and distances.size and min(distances)<=.027 and max(depth)<=.00108:
+                            contact_tolerance_used=True
+                            rec['tolerated_contact_redistribution']=dict(samples=1,
+                                maximum_penetration_mm=max(0,float(max(depth)-.00008))*1000,
+                                nearest_lost_sample_mm=float(min(distances))*1000)
+                            continue
+                    if contact_raster_margin:
+                        depth=[w[-1] for w in new['depth_witnesses'] if w[0]==face and w[1]>=N]
+                        losses=[f for f,c in old[typ].items() if c>new[typ].get(f,0)]
+                        distance=min(np.linalg.norm(source_centres[losses]-source_centres[face],axis=1)) if losses else None
+                        rec.setdefault('rejected_contact_samples',[]).append(dict(face=int(face),domain=str(keys[owner]) if 0<=owner<len(keys) else None,
+                            type=typ,samples=int(n),region_gain=int(gain),depth_mm=max(depth)*1000 if depth else None,
+                            nearest_lost_sample_mm=float(distance)*1000 if distance is not None else None))
                     if 0<=owner<len(keys):
                         k=keys[owner]
                         bad.setdefault(k,set()).update(domains[k]['F'][face-off[k]].tolist())
@@ -554,8 +629,10 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                 remaining_visible_skin_samples=sum(p['remaining_visible_samples']['body'] for p in metrics),
                 remaining_visible_layer_samples=sum(p['remaining_visible_samples']['layer'] for p in metrics),scope='whole_native_outfit')
         if not nbad:
+            if (contact_raster_margin and any(p.get('tolerated_contact_redistribution') for p in metrics) and body_gain<=0):
+                return {},dict(status='no_visible_motion_gain',poses=len(selected),history=records)
             if ((not strict and (body_gain<=0 or (geometry_mode and layer_gain<0))) or
-                (strict and (body_gain<0 or layer_gain<0 or (body_gain==0 and layer_gain==0)))):
+                (strict and (body_gain<0 or layer_gain<0 or (body_gain==0 and layer_gain==0 and not allow_neutral_motion)))):
                 return {},dict(status='no_visible_motion_gain',poses=len(selected),history=records)
             if witness_sink is not None:witness_sink(keys,offsets,depth_witnesses)
             return accepted_field(),dict(status='accepted',poses=len(selected),native_seam_poses=len(poses),history=records,
@@ -612,7 +689,7 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             records.append(dict(epoch=len(records),visible_regression_vertices=nbad,
                 skin_sample_improvement=body_gain,layer_sample_improvement=layer_gain,
                 seam_witnesses=seams,poses=metrics))
-            if not nbad and min(body_gain,layer_gain)>=0 and body_gain+layer_gain>0:
+            if not nbad and min(body_gain,layer_gain)>=0 and (body_gain+layer_gain>0 or allow_neutral_motion) and not (contact_raster_margin and any(p.get('tolerated_contact_redistribution') for p in metrics) and body_gain<=0):
                 return accepted_field(),dict(status='accepted',poses=len(selected),native_seam_poses=len(poses),history=records,
                     visible_skin_improvement=body_gain,visible_layer_improvement=layer_gain,final_seam_witnesses=seams,
                     remaining_visible_skin_samples=sum(p['remaining_visible_samples']['body']for p in metrics),

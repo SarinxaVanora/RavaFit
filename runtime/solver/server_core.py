@@ -121,6 +121,7 @@ def _health():
     split_parts_ready = False
     piercing_ready = False
     outfit_weight_repair_ready = False
+    outfit_contact_repair_ready = False
 
     try:
         production = _load_production_module()
@@ -161,6 +162,12 @@ def _health():
         outfit_weight_repair_ready = False
 
     try:
+        from lobofit.outfit_contact_repair import propose as contact_propose, qualify as contact_qualify
+        outfit_contact_repair_ready = outfit_weight_repair_ready and callable(contact_propose) and callable(contact_qualify)
+    except BaseException:
+        outfit_contact_repair_ready = False
+
+    try:
         from native_body_graft import graft_native_body as native_graft
         native_body_graft_ready = callable(native_graft)
     except BaseException as ex:
@@ -197,6 +204,7 @@ def _health():
         "conversion_error": conversion_error,
         "capabilities": {
             "correct_outfit_weights": outfit_weight_repair_ready,
+            "correct_outfit_contact": outfit_contact_repair_ready,
             "catalogue": True,
             "import_body": True,
             "prepare_cache": True,

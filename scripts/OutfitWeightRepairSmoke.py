@@ -23,7 +23,9 @@ POSITIONS = [
 WEIGHTS = [(230, 25, 0, 0), (153, 102, 0, 0)]
 
 
-def fixture_glb(path):
+def fixture_glb(path, contact=False):
+    positions = [POSITIONS[0], [(0,.002,-.001),(.025,.002,.001),(0,.027,.001)]] if contact else POSITIONS
+    weights_by_mesh = [WEIGHTS[0],WEIGHTS[0]] if contact else WEIGHTS
     blob = bytearray()
     views, accessors, meshes = [], [], []
     nodes = [dict(name=JOINTS[0], children=[1]), dict(name=JOINTS[1])]
@@ -43,7 +45,7 @@ def fixture_glb(path):
 
     identity = tuple(float(i % 5 == 0) for i in range(16))
     skin = add([identity] * 2, "16f", 5126, "MAT4")
-    for i, (vertices, weights) in enumerate(zip(POSITIONS, WEIGHTS)):
+    for i, (vertices, weights) in enumerate(zip(positions, weights_by_mesh)):
         attrs = dict(
             POSITION=add(vertices, "3f", 5126, "VEC3"),
             NORMAL=add([(0., 0., 1.)] * 3, "3f", 5126, "VEC3"),
@@ -72,14 +74,16 @@ def fixture_glb(path):
     # Independent whitelist of the writable garment skin accessors.
     skin_attrs = meshes[1]["primitives"][0]["attributes"]
     writable = set()
-    for kind in ("JOINTS_0", "WEIGHTS_0"):
+    for kind in (("POSITION",) if contact else ("JOINTS_0", "WEIGHTS_0")):
         view = views[accessors[skin_attrs[kind]]["bufferView"]]
         start = 28 + len(encoded) + view["byteOffset"]
         writable.update(range(start, start+view["byteLength"]))
     return writable
 
 
-def fixture_mdl(path):
+def fixture_mdl(path, contact=False):
+    positions = [POSITIONS[0], [(0,.002,-.001),(.025,.002,.001),(0,.027,.001)]] if contact else POSITIONS
+    weights_by_mesh = [WEIGHTS[0],WEIGHTS[0]] if contact else WEIGHTS
     # Minimal FFXIV v6 model, 2 meshes, 1 populated LOD, shared two-bone
     # palette, native 20-byte vertex stride and 8-byte packed skin rows.
     declaration = bytearray(136)
@@ -94,7 +98,7 @@ def fixture_mdl(path):
                         2, 0, 0, 0, 0, 0)
     voff = 68+2*136+8+len(paths)+4+len(model)+3*60+2*36+2*16+2*4+2*4+len(palette)
     vertex = b"".join(struct.pack("<3f8B", *p, *w, 0, 1, 0, 0)
-                      for surface, w in zip(POSITIONS, WEIGHTS) for p in surface)
+                      for surface, w in zip(positions, weights_by_mesh) for p in surface)
     indices = struct.pack("<6H", 0, 1, 2, 0, 1, 2)
     ioff = voff+len(vertex)
     lod = struct.pack("<HHffHHHHHHHH8i", 0, 2, 0., 0., *([0]*8),
@@ -117,7 +121,7 @@ def fixture_mdl(path):
     struct.pack_into("<HH", data, 12, 2, 2)
     data[64] = 1
     path.write_bytes(data)
-    writable = {voff + 60 + i*20 + j for i in range(3) for j in range(12, 20)}
+    writable = {voff + 60 + i*20 + j for i in range(3) for j in (range(12) if contact else range(12, 20))}
     return writable
 
 
@@ -151,10 +155,18 @@ def main():
         empty.write_bytes(struct.pack("<4sIIII",b"glTF",2,20+len(doc),len(doc),0x4E4F534A)+doc)
         empty_out = temp/"empty-output.glb"
         context = dict(source_glb=str(empty),output_glb=str(empty_out),model_slot="Accessory",read_only=True)
+        contact_glb, contact_mdl = temp/"contact.glb", temp/"contact.mdl"
+        fixed_glb, fixed_mdl = temp/"contact-fixed.glb", temp/"contact-fixed.mdl"
+        contact_glb_allowed = fixture_glb(contact_glb, contact=True)
+        contact_mdl_allowed = fixture_mdl(contact_mdl, contact=True)
+        contact_before_glb, contact_before_mdl = contact_glb.read_bytes(), contact_mdl.read_bytes()
+        contact_model = dict(model, source_glb=str(contact_glb), source_mdl=str(contact_mdl),
+                             output_glb=str(fixed_glb), output_mdl=str(fixed_mdl))
         requests = [
             dict(id=1, method="health"),
             dict(id=2, method="correct_outfit_weights", payload=dict(models=[context,model],body_glbs=dict(Feet=str(empty)))),
             dict(id=3, method="correct_outfit_weights", payload=dict(models=[readonly])),
+            dict(id=4, method="correct_outfit_weights", payload=dict(models=[contact_model], repair_contact=True)),
         ]
         # Match packaged Windows SolverHost invocation. Development Linux uses
         # inherited PYTHONPATH, as in the existing conversion smoke tests.
@@ -166,9 +178,9 @@ def main():
         lines = proc.stdout.splitlines()
         assert len(lines) == len(requests), repr(proc.stdout[:3000])
         replies = [json.loads(line) for line in lines]
-        assert [row["id"] for row in replies] == [1, 2, 3], replies
-        health, result, readonly_result = replies
-        assert health["ok"] and health["capabilities"]["correct_outfit_weights"], health
+        assert [row["id"] for row in replies] == [1, 2, 3, 4], replies
+        health, result, readonly_result, contact_result = replies
+        assert health["ok"] and health["capabilities"]["correct_outfit_weights"] and health["capabilities"]["correct_outfit_contact"], health
         assert result["ok"] and result["status"] == "accepted", (result, proc.stderr[-4000:])
         # Windows may expand a short/aliased temp directory in Path.resolve().
         # Compare the actual canonical file identity, not its spelling.
@@ -188,7 +200,19 @@ def main():
         assert proof["original_size"] == len(before_mdl), proof
         assert readonly_result["ok"] and readonly_result["status"] == "no_improvement", readonly_result
         assert not readonly_result["changed_models"] and not read_glb.exists() and not read_mdl.exists()
+        assert contact_result["ok"] and contact_result["status"] == "accepted", (contact_result, proc.stderr[-4000:])
+        assert not contact_result["report"]["geometry_unchanged"]
+        assert contact_result["report"]["contact"]
+        assert contact_result["report"]["motion"]["final_seam_witnesses"] == 0
+        contact_proof = contact_result["models"][0]["native_verification"]
+        assert contact_proof["topology_and_other_bytes_preserved"]
+        assert contact_proof["changed_native_positions"] > 0
+        assert contact_glb.read_bytes() == contact_before_glb and contact_mdl.read_bytes() == contact_before_mdl
+        check_only_bytes_changed(contact_before_glb, fixed_glb.read_bytes(), contact_glb_allowed)
+        contact_bytes = check_only_bytes_changed(contact_before_mdl, fixed_mdl.read_bytes(), contact_mdl_allowed)
+        assert contact_proof["changed_native_bytes"] == contact_bytes
         print("PACKAGED_QUICK_OUTFIT_WEIGHT_REPAIR_OK", mdl_count, "native skin bytes changed", flush=True)
+        print("PACKAGED_QUICK_OUTFIT_CONTACT_REPAIR_OK", contact_bytes, "native position bytes changed", flush=True)
 
 
 if __name__ == "__main__":

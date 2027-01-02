@@ -46,6 +46,7 @@ internal sealed class SolverHostService : IDisposable
     public bool ConversionReady { get; private set; }
     public bool RaceProxyReady { get; private set; }
     public bool WeightRepairReady { get; private set; }
+    public bool ContactRepairReady { get; private set; }
     public string FitProgress
     {
         get
@@ -224,6 +225,8 @@ internal sealed class SolverHostService : IDisposable
                 && proxyCapability.ValueKind == JsonValueKind.True;
             WeightRepairReady = ConversionReady && reply.RootElement.TryGetProperty("capabilities", out var weightCapabilities)
                 && weightCapabilities.TryGetProperty("correct_outfit_weights", out var weightCapability) && weightCapability.ValueKind == JsonValueKind.True;
+            ContactRepairReady = WeightRepairReady && reply.RootElement.TryGetProperty("capabilities", out var contactCapabilities)
+                && contactCapabilities.TryGetProperty("correct_outfit_contact", out var contactCapability) && contactCapability.ValueKind == JsonValueKind.True;
             if (Ready && ConversionReady)
             {
                 Status = "Ready";
@@ -259,6 +262,7 @@ internal sealed class SolverHostService : IDisposable
             ConversionReady = false;
             RaceProxyReady = false;
             WeightRepairReady = false;
+            ContactRepairReady = false;
             Status = "Offline";
             LastError = ex.Message;
             _log.Debug(ex, "RavaFit SolverHost probe failed.");
@@ -435,6 +439,7 @@ internal sealed class SolverHostService : IDisposable
             ConversionReady = false;
             RaceProxyReady = false;
             WeightRepairReady = false;
+            ContactRepairReady = false;
             Status = "Restarting";
             LastError = string.Empty;
         }

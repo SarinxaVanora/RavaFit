@@ -101,6 +101,20 @@ def test_native_byte_patch_keeps_all_other_data_and_morph_tables(tmp_path):
     with pytest.raises(ValueError,match='morph replacement'):
         native.write(model,maps,view,{'mesh 0.0':q},tmp_path/'invalid.mdl')
     assert not (tmp_path/'invalid.mdl').exists()
+    model,maps,_=native.prepare(mdl,view,view.mesh_names(),view.mesh_names())
+    moved=d['V'].copy();moved[2,0]+=.001
+    dest=tmp_path/'contact.mdl'
+    evidence=native.write(model,maps,view,{},dest,{'mesh 0.0':moved})
+    assert evidence['changed_native_positions']==1
+    assert evidence['topology_and_other_bytes_preserved'] and not evidence['rest_and_non_skin_bytes_preserved']
+    changed=np.flatnonzero(np.frombuffer(before,np.uint8)!=np.frombuffer(dest.read_bytes(),np.uint8))
+    assert set(changed).issubset(set(range(i+40,i+52)))
+    np.testing.assert_array_equal(native._position_array(native._parse(dest),0),moved.astype('f4'))
+    model,maps,_=native.prepare(mdl,view,view.mesh_names(),view.mesh_names())
+    moved=d['V'].copy();moved[0,2]+=.001
+    with pytest.raises(ValueError,match='morph replacement position'):
+        native.write(model,maps,view,{},tmp_path/'invalid-position.mdl',{'mesh 0.0':moved})
+
 
 
 def _json_only_glb(path, doc=None):
