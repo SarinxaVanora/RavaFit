@@ -9,7 +9,7 @@ new local regression or seam opening. The solver never refits clothing.
 """
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import sys
+import json, struct, sys
 import numpy as np
 from .rig import landmarks, reduce_weights
 from .motion_skin import native_pose_pairs, compound_pose_pairs, native_donor_weights, surface, sample, pose_probes
@@ -30,6 +30,52 @@ def _progress(message):
 def _is_attachment(material):
     m=str(material or '').casefold()
     return bool(excluded_anatomical_material(m) or any(x in m for x in ('pierc','pube','nail')))
+
+
+def _load_geometry(export,path,native_path=None):
+    """A valid empty export has no surfaces to include in the pose audit.
+
+    Penumbra can export a JSON-only GLB for hidden/empty equipment slots.
+    Do not feed that to the native reader (which requires a BIN chunk), and
+    do not confuse a missing buffer on *populated* geometry with an empty slot.
+    """
+    path=Path(path)
+    with path.open('rb') as stream:
+        header=stream.read(20)
+        if len(header)!=20:raise ValueError(f'Truncated equipped model export: {path.name}')
+        magic,version,length,json_length,kind=struct.unpack('<4sIIII',header)
+        if (magic!=b'glTF' or version!=2 or length!=path.stat().st_size or
+                kind!=0x4e4f534a or json_length%4 or json_length>length-20):
+            raise ValueError(f'Invalid equipped model GLB header: {path.name}')
+        doc=json.loads(stream.read(json_length).decode('utf8').rstrip('\x00 '))
+        if not isinstance(doc,dict) or doc.get('asset',{}).get('version')!='2.0':
+            raise ValueError(f'Invalid equipped model GLB document: {path.name}')
+        chunk=stream.read(8)
+        if chunk:
+            if len(chunk)!=8:raise ValueError(f'Truncated equipped model GLB chunk: {path.name}')
+            bsize,bkind=struct.unpack('<II',chunk)
+            if bkind!=0x004e4942 or bsize%4 or bsize>length-28-json_length:
+                raise ValueError(f'Invalid equipped model binary buffer: {path.name}')
+        else:bsize=0
+        buffers=doc.get('buffers') or []
+        if any(not isinstance(buf,dict) or buf.get('uri') or not isinstance(buf.get('byteLength'),int)
+                or buf['byteLength']<0 or buf['byteLength']>bsize for buf in buffers):
+            raise ValueError(f'Equipped model has a missing or unsupported geometry buffer: {path.name}')
+        meshes=doc.get('meshes') or []
+        if not isinstance(meshes,list):raise ValueError(f'Invalid equipped model mesh list: {path.name}')
+        if not meshes:
+            if any('mesh' in node for node in doc.get('nodes',[])):
+                raise ValueError(f'Equipped model references missing geometry: {path.name}')
+            # A writable native input must also agree that there are no rendered
+            # native triangles. Never interpret a failed export as safe to omit.
+            if native_path is not None:
+                mdl=native._parse(native_path)
+                if any(row['vcount']>0 and row['icount']>=3 for lod in mdl['infos'] for row in lod):
+                    raise ValueError(f'Equipped native model contains geometry missing from its export: {path.name}')
+            return None
+        if not bsize:
+            raise ValueError(f'Equipped model has meshes but no geometry buffer: {path.name}')
+    return export.GLB(path)
 
 
 def _rig_consensus(models):
@@ -215,17 +261,34 @@ def repair(payload,export):
         rows.append(dict(index=index,source_glb=str(src),output_glb=str(out),model_slot=str(row.get('model_slot') or 'Outfit'),
                          source_mdl=str(native_src) if native_src else None,output_mdl=str(native_out) if native_out else None,read_only=bool(row.get('read_only')),changed=False))
     if seen & sources:raise ValueError('Weight repair cannot overwrite an original model.')
+    skipped=[]
     def result(status,report):
+        if skipped:report=dict(report,skipped_empty_exports=skipped)
         return dict(ok=True,status=status,changed_models=[r['output_glb']for r in rows if r['changed']],models=rows,report=report)
     def unavailable(reason):return result('unavailable',dict(reason=str(reason)))
     pending=[];published=[]
     try:
-        glbs={r['index']:export.GLB(r['source_glb']) for r in rows}
-        fallback={str(slot):export.GLB(str(Path(path).resolve())) for slot,path in (payload.get('body_glbs') or {}).items()}
+        glbs={};fallback={}
+        for row in rows:
+            g=_load_geometry(export,row['source_glb'],row['source_mdl'])
+            if g is None:
+                row['skipped_empty']=True
+                skipped.append(dict(index=row['index'],model_slot=row['model_slot'],read_only=row['read_only']))
+                _progress(f"Skipping empty equipped export {row['index']} ({row['model_slot']}); no geometry to audit.")
+            else:glbs[row['index']]=g
+        for slot,path in (payload.get('body_glbs') or {}).items():
+            g=_load_geometry(export,path)
+            if g is None:
+                skipped.append(dict(body_slot=str(slot)))
+                _progress(f"Skipping empty body support export ({slot}).")
+            else:fallback[str(slot)]=g
+        if not glbs:return result('no_improvement',dict(reason='No equipped model has geometry to correct.'))
         rig,names,parents=_rig_consensus([*glbs.values(),*fallback.values()])
         body={};body_slots=set();domains={};caps={};palette={};native_plans={}
         for row in rows:
-            m=row['index'];g=glbs[m];all_meshes=g.mesh_names()
+            m=row['index']
+            if m not in glbs:continue
+            g=glbs[m];all_meshes=g.mesh_names()
             skin=[n for n in all_meshes if export._is_obvious_embedded_body_material(g.data(n).get('material'))]
             ornaments=[n for n in all_meshes if _is_attachment(g.data(n).get('material'))]
             embedded=surface(g,skin,names)
@@ -322,7 +385,7 @@ def repair(payload,export):
             row['changed_meshes']=list(changes);row['changed_vertices']=sum(int(np.any(v!=glbs[m].data(n)['W'],axis=1).sum())for n,v in changes.items())
             if str(m) in native_reports:row['native_verification']=native_reports[str(m)]
         return result('accepted',dict(report,native_verification=native_reports,geometry_unchanged=True))
-    except (ValueError,KeyError,IndexError,NotImplementedError,np.linalg.LinAlgError,OSError) as exc:
+    except (ValueError,KeyError,IndexError,TypeError,NotImplementedError,struct.error,np.linalg.LinAlgError,OSError) as exc:
         # All output destinations were required absent. Delete only newly
         # published files from this operation on an incomplete transaction.
         for p in published:p.unlink(missing_ok=True)

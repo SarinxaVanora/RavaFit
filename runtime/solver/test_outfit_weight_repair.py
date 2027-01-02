@@ -101,3 +101,60 @@ def test_native_byte_patch_keeps_all_other_data_and_morph_tables(tmp_path):
     with pytest.raises(ValueError,match='morph replacement'):
         native.write(model,maps,view,{'mesh 0.0':q},tmp_path/'invalid.mdl')
     assert not (tmp_path/'invalid.mdl').exists()
+
+
+def _json_only_glb(path, doc=None):
+    doc=doc if doc is not None else dict(asset={'version':'2.0'},scenes=[{'nodes':[]}],scene=0)
+    encoded=json.dumps(doc,separators=(',',':')).encode();encoded+=b' '*((-len(encoded))%4)
+    path.write_bytes(struct.pack('<4sIIII',b'glTF',2,20+len(encoded),len(encoded),0x4e4f534a)+encoded)
+
+
+def test_empty_context_does_not_change_weight_result_or_original_indices(tmp_path):
+    source=tmp_path/'source.glb';fixture_glb(source)
+    empty=tmp_path/'empty.glb';_json_only_glb(empty)
+    baseline_out=tmp_path/'baseline.glb'
+    model=dict(source_glb=str(source),output_glb=str(baseline_out),model_slot='Chest')
+    baseline=server_core.METHODS['correct_outfit_weights']({'models':[model]})
+    assert baseline['status']=='accepted',baseline
+    empty_out=tmp_path/'empty-out.glb';corrected=tmp_path/'corrected.glb'
+    read_only=dict(source_glb=str(empty),output_glb=str(empty_out),model_slot='Accessory',read_only=True)
+    result=server_core.METHODS['correct_outfit_weights']({'models':[read_only,dict(model,output_glb=str(corrected))],
+           'body_glbs':{'Feet':str(empty)}})
+    assert result['status']=='accepted',result
+    assert result['models'][0]['skipped_empty'] and not result['models'][0]['changed']
+    assert result['models'][1]['index']==1 and result['models'][1]['changed']
+    assert result['report']['skipped_empty_exports']==[dict(index=0,model_slot='Accessory',read_only=True),dict(body_slot='Feet')]
+    assert result['changed_models']==[str(corrected)]
+    assert corrected.read_bytes()==baseline_out.read_bytes()
+    assert not empty_out.exists()
+
+
+def test_all_empty_outfit_reports_no_improvement(tmp_path):
+    source=tmp_path/'empty.glb';_json_only_glb(source)
+    out=tmp_path/'out.glb'
+    result=server_core.METHODS['correct_outfit_weights']({'models':[dict(source_glb=str(source),output_glb=str(out))]})
+    assert result['status']=='no_improvement' and not out.exists()
+    assert result['models'][0]['skipped_empty']
+
+
+@pytest.mark.parametrize('doc',[
+    dict(asset={'version':'2.0'},meshes=[dict(primitives=[dict(attributes={'POSITION':0})])]),
+    dict(asset={'version':'2.0'},buffers=[dict(byteLength=36)]),
+    dict(asset={'version':'2.0'},nodes=[dict(mesh=0)]),
+])
+def test_missing_geometry_is_not_mistaken_for_empty_context(tmp_path,doc):
+    source=tmp_path/'broken.glb';_json_only_glb(source,doc)
+    out=tmp_path/'out.glb'
+    result=server_core.METHODS['correct_outfit_weights']({'models':[dict(source_glb=str(source),output_glb=str(out),read_only=True)]})
+    assert result['status']=='unavailable',result
+    assert not result['models'][0].get('skipped_empty') and not out.exists()
+
+
+def test_empty_mutable_export_cannot_hide_real_native_geometry(tmp_path):
+    from test_native_body_graft import _write_mdl
+    source=tmp_path/'empty.glb';_json_only_glb(source)
+    mdl=tmp_path/'source.mdl';out=tmp_path/'out.glb';out_mdl=tmp_path/'out.mdl'
+    _write_mdl(mdl,[dict(vcount=3,icount=3,mat=0,positions=[[0,0,0],[1,0,0],[0,1,0]],indices=[0,1,2])],['mt_garment.mtrl'])
+    result=server_core.METHODS['correct_outfit_weights']({'models':[dict(source_glb=str(source),output_glb=str(out),source_mdl=str(mdl),output_mdl=str(out_mdl))]})
+    assert result['status']=='unavailable',result
+    assert not out.exists() and not out_mdl.exists()

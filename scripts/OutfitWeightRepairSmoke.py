@@ -143,9 +143,17 @@ def main():
         model = dict(source_glb=str(glb), output_glb=str(out_glb), model_slot="Chest",
                      source_mdl=str(mdl), output_mdl=str(out_mdl))
         readonly = dict(model, output_glb=str(read_glb), output_mdl=str(read_mdl), read_only=True)
+        # Hidden equipment can legitimately export a JSON document without a
+        # binary geometry chunk. This must not abort the actual garment solve.
+        empty = temp/"empty-context.glb"
+        doc = json.dumps(dict(asset=dict(version="2.0"),scenes=[dict(nodes=[])],scene=0)).encode()
+        doc += b" " * (-len(doc) % 4)
+        empty.write_bytes(struct.pack("<4sIIII",b"glTF",2,20+len(doc),len(doc),0x4E4F534A)+doc)
+        empty_out = temp/"empty-output.glb"
+        context = dict(source_glb=str(empty),output_glb=str(empty_out),model_slot="Accessory",read_only=True)
         requests = [
             dict(id=1, method="health"),
-            dict(id=2, method="correct_outfit_weights", payload=dict(models=[model])),
+            dict(id=2, method="correct_outfit_weights", payload=dict(models=[context,model],body_glbs=dict(Feet=str(empty)))),
             dict(id=3, method="correct_outfit_weights", payload=dict(models=[readonly])),
         ]
         # Match packaged Windows SolverHost invocation. Development Linux uses
@@ -167,7 +175,11 @@ def main():
         assert [Path(p).resolve() for p in result["changed_models"]] == [out_glb.resolve()], result
         assert result["report"]["motion"]["visible_skin_improvement"] > 0, result
         assert result["report"]["motion"]["final_seam_witnesses"] == 0, result
-        proof = result["models"][0]["native_verification"]
+        assert result["models"][0]["skipped_empty"] and not result["models"][0]["changed"]
+        assert not empty_out.exists()
+        assert result["models"][1]["index"] == 1
+        assert len(result["report"]["skipped_empty_exports"]) == 2
+        proof = result["models"][1]["native_verification"]
         assert proof["rest_and_non_skin_bytes_preserved"], proof
         assert glb.read_bytes() == before_glb and mdl.read_bytes() == before_mdl
         check_only_bytes_changed(before_glb, out_glb.read_bytes(), glb_allowed)
