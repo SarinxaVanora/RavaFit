@@ -35,7 +35,8 @@ internal sealed record VanillaAnimationVariant(string SourceRaceCode, IReadOnlyL
 
 internal sealed record VanillaAnimationAsset(string Id, string Name, string Category, IReadOnlyList<VanillaAnimationVariant> Variants, string SearchText)
 {
-    public string DisplayName => $"{Category} · {Name}";
+    public string DisplayName => Name;
+    public bool IsNamedFamily => !Id.Contains(":role:", StringComparison.Ordinal) && !Id.Contains(":pap:", StringComparison.Ordinal);
 }
 
 internal sealed class VanillaAssetService
@@ -250,12 +251,6 @@ internal sealed class VanillaAssetService
                 var definition = emote;
                 if (!string.IsNullOrWhiteSpace(emote.Command))
                     definition = emote with { Name = $"{emote.Name} ({emote.Command})" };
-                if (emotes.Count(other => string.Equals(other.Name, emote.Name, StringComparison.CurrentCultureIgnoreCase)) > 1)
-                {
-                    var context = !string.IsNullOrWhiteSpace(emote.Command) ? emote.Command
-                        : emote.Timelines.FirstOrDefault(timeline => !string.IsNullOrWhiteSpace(timeline.Key))?.Key ?? $"#{emote.RowId}";
-                    definition = emote with { Name = $"{emote.Name} · {context}" };
-                }
                 var selections = resolver.Resolve(definition);
                 if (selections.Count == 0) continue;
                 resolvedEmotes++;

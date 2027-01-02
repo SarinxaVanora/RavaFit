@@ -50,6 +50,23 @@ internal sealed partial class ModelPreviewTextureService
         return byPart;
     }
 
+    internal IReadOnlyDictionary<int, PreviewMaterial> LoadActorMaterials(
+        PreviewResourceContext context, string gamePath, IReadOnlyDictionary<int, string> names,
+        CancellationToken token)
+    {
+        var textures = new Dictionary<string, PreviewTexture?>(StringComparer.OrdinalIgnoreCase);
+        var byName = new Dictionary<string, PreviewMaterial>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<int, PreviewMaterial>();
+        foreach (var (index, name) in names)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!byName.TryGetValue(name, out var material))
+                byName[name] = material = LoadMaterial(context, gamePath, name, textures, token);
+            result[index] = material;
+        }
+        return result;
+    }
+
     private PreviewMaterial LoadMaterial(PreviewResourceContext context, string modelGamePath, string materialReference,
         Dictionary<string, PreviewTexture?> textures, CancellationToken token)
     {
@@ -193,7 +210,7 @@ internal sealed partial class ModelPreviewTextureService
         }
         // Don't accidentally display an inactive option of this very mod, even
         // if its active collection currently overrides the same game path.
-        if (selected.Swapped || context.IsMentionedByMod(gamePath)) return (selected.GamePath, null);
+        if (context.IsActorSnapshot || selected.Swapped || context.IsMentionedByMod(gamePath)) return (selected.GamePath, null);
         var live = _penumbra.ResolvePlayerPath(selected.GamePath);
         if (Path.IsPathRooted(live) && File.Exists(live)) return (selected.GamePath, live);
         return (PreviewResourceContext.Normalize(live), null);

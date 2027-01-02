@@ -42,6 +42,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         Port,
         Cleanup,
+        Studio,
     }
 
     private enum VisibilityCreationMode
@@ -131,14 +132,12 @@ internal sealed partial class MainWindow : Window, IDisposable
     private string? _swapTargetRaceOverride;
     private string? _animationSourceRaceOverride;
     private string? _animationTargetRaceOverride;
-    private string _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
-    private bool _animationSkirtPhysics;
-    private bool _animationTailPhysics;
-    private string? _animationPhysicsRigKey;
-    private Task<(SecondaryMotionOptions Chains, string? Error)>? _animationPhysicsRigCheck;
-    private bool _animationPhysicsRigCheckRequested;
+    private bool _animationIgnoreStartup;
+    private bool _animationSeamlessLoop;
+    private string? _animationSourceChoiceId;
+    private string? _animationSourceChoiceCacheKey;
+    private IReadOnlyList<AnimationSourceChoice> _animationSourceChoices = [];
 
-    private string _animationSourceSkeletonId = AnimationSkeletonService.StandardChoiceId;
     private string _rigImportPath = string.Empty;
     private bool _rigImportBusy;
     private readonly FileDialogManager _rigFileDialog = new();
@@ -233,7 +232,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private bool _resetScrollThisFrame;
     private double _conversionBusyStartedAt = -1d;
 
-    internal bool AssetDependentOperationInProgress => _bodyImportBusy || _rigImportBusy || _quickOutfitBusy
+    internal bool AssetDependentOperationInProgress => _bodyImportBusy || _rigImportBusy || _quickOutfitBusy || _studioBusy
         || _customiseInspecting || _customisePiercingBodiesLoading
         || _outfitRows.Values.Concat(_swapRows.Values).Any(row => row.Analysing)
         || _accessoryRows.Values.Concat(_swapAccessoryRows.Values).Any(row => row.Analysing);
@@ -252,6 +251,9 @@ internal sealed partial class MainWindow : Window, IDisposable
     public void Dispose()
     {
         _quickOutfitCancellation?.Cancel();
+        _studioPreviewCancellation?.Cancel();
+        _studioPreviewCancellation?.Dispose();
+        _studioPreview?.Dispose();
         _rigFileDialog.Reset();
         CancelAnimationTargetChoices();
         ResetCustomisePreviewData();
@@ -352,6 +354,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     private void ActivateAnimationSubTab(AnimationSubTab tab)
     {
         if (_animationSubTab == tab) return;
+        if (_animationSubTab == AnimationSubTab.Studio) _studioPlaying = false;
         _animationSubTab = tab;
         RequestScrollTop();
     }
@@ -452,7 +455,7 @@ internal sealed partial class MainWindow : Window, IDisposable
                 if (install && !_plugin.AssetUpdateSafe)
                     RavaFitUiChrome.DrawMutedWrappedText("Finish the current RavaFit operation before changing runtime assets.");
                 else if (!RavaFitDistribution.IsConfigured)
-                    RavaFitUiChrome.DrawMutedWrappedText("Set the GitHub manifest URL in RavaFitDistribution.cs, then rebuild the plugin.");
+                    RavaFitUiChrome.DrawMutedWrappedText("The update source is unavailable. Check that you have the latest RavaFit plugin.");
             }
         }
         ImGuiHelpers.ScaledDummy(7f);
@@ -850,7 +853,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         EnsureCustomiseInspection();
         RavaFitUiChrome.DrawSectionTitle("Visibility toggles");
-        RavaFitUiChrome.DrawMutedWrappedText("Pick the regions you want to toggle. Colours match the list and preview.");
+        RavaFitUiChrome.DrawMutedWrappedText("Pick the parts you want to show or hide. Colours match the preview.");
         ImGuiHelpers.ScaledDummy(6f);
         DrawCustomiseMeshParts();
         ImGuiHelpers.ScaledDummy(8f);
@@ -917,13 +920,13 @@ internal sealed partial class MainWindow : Window, IDisposable
             RavaFitUiChrome.DrawMutedWrappedText("This model cannot be split: a split needs at least two separate authored regions and a usable material.");
             return;
         }
-        RavaFitUiChrome.DrawMutedText("Keep at least one region on the source model.");
+        RavaFitUiChrome.DrawMutedText("Keep at least one part on the original item.");
         ImGuiHelpers.ScaledDummy(8f);
         DrawCustomiseAccessoryPicker();
         ImGuiHelpers.ScaledDummy(6f);
         ImGui.SetNextItemWidth(-1);
         ImGui.InputTextWithHint("##CustomiseAccessoryOptionName", "New mod name", ref _customiseAccessoryOptionName, 128);
-        RavaFitUiChrome.DrawMutedWrappedText("The new mod includes its own models, materials and texture replacements, so it does not rely on the original mod. Body models are not moved onto the accessory.");
+        RavaFitUiChrome.DrawMutedWrappedText("The new accessory works independently of the original mod.");
         ImGuiHelpers.ScaledDummy(7f);
         var ready = !_plugin.Customise.Busy && !_customiseInspecting && AccessorySplitPlan.CanSplit(parts, _customiseSelectedParts)
             && _customiseAccessoryTarget is not null && !string.IsNullOrWhiteSpace(_customiseAccessoryOptionName);
@@ -1002,7 +1005,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
         if (_customiseAccessoryAssets.Count == 0)
         {
-            RavaFitUiChrome.DrawMutedWrappedText("No unused accessory in a different slot has an exact model and material variant for the source race.");
+            RavaFitUiChrome.DrawMutedWrappedText("No compatible accessory is available in another slot for this character.");
             return;
         }
         var preview = _customiseAccessoryTarget?.Asset.DisplayName ?? "Choose compatible accessory target";
@@ -1326,7 +1329,8 @@ internal sealed partial class MainWindow : Window, IDisposable
             DrawCustomisePartPreview(previewHeight);
             ImGui.EndTable();
         }
-        RavaFitUiChrome.DrawMutedText("Selected model in rest pose; native materials with preview lighting (not the game's full shader or live dyes). Drag to rotate, middle-drag to pan, wheel to zoom.");
+        RavaFitUiChrome.DrawMutedText("Drag to rotate · Middle-drag to move · Scroll to zoom");
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Preview lighting may differ from how the outfit looks in-game.");
     }
 
     private void DrawCustomisePartList(float height)
@@ -1898,38 +1902,13 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         DrawResponsiveSegmentTabs([
             ("Port animations", _animationSubTab == AnimationSubTab.Port, (Action)(() => ActivateAnimationSubTab(AnimationSubTab.Port))),
-            ("Remove sounds / VFX", _animationSubTab == AnimationSubTab.Cleanup, (Action)(() => ActivateAnimationSubTab(AnimationSubTab.Cleanup))),
+            ("Edit animation", _animationSubTab == AnimationSubTab.Cleanup, (Action)(() => ActivateAnimationSubTab(AnimationSubTab.Cleanup))),
+            ("Animation editor", _animationSubTab == AnimationSubTab.Studio, (Action)(() => ActivateAnimationSubTab(AnimationSubTab.Studio))),
         ], 150f);
         ImGuiHelpers.ScaledDummy(8f);
-        if (_animationSubTab == AnimationSubTab.Cleanup) DrawAnimationCleanupTab();
+        if (_animationSubTab == AnimationSubTab.Cleanup) DrawAnimationEditTab();
+        else if (_animationSubTab == AnimationSubTab.Studio) DrawAnimationStudioTab();
         else DrawAnimationPortContent();
-    }
-
-    private void DrawAnimationCleanupTab()
-    {
-        RavaFitUiChrome.DrawSectionTitle("Remove sounds / VFX", "Remove the extras you do not want.");
-        using (RavaFitUiChrome.BeginCard("##RavaFitAnimationCleanupCard"))
-        {
-            if (ImGui.BeginTable("##AnimationCleanupSource", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
-            {
-                ImGui.TableSetupColumn("##AnimationCleanupLabel", ImGuiTableColumnFlags.WidthFixed, GetFieldColumnWidth());
-                ImGui.TableSetupColumn("##AnimationCleanupValue", ImGuiTableColumnFlags.WidthStretch, 1f);
-                DrawFieldRow("Mod", DrawModPicker);
-                ImGui.EndTable();
-            }
-            ImGuiHelpers.ScaledDummy(7f);
-            ImGui.TextColored(ErrorColour, "This is permanent.");
-            RavaFitUiChrome.DrawMutedWrappedText("Pick the Sound/VFX options you want gone. Anything tied to the animation itself is left alone.");
-            ImGuiHelpers.ScaledDummy(7f);
-            DrawCleanupCandidateList(_cleanupCandidates, _animationCleanupSelected, ref _animationCleanupFilter, candidate => (candidate.Kinds & (ModOptionKind.Sound | ModOptionKind.Vfx)) != 0 && (candidate.Kinds & ModOptionKind.Animation) == 0, "##AnimationCleanup");
-            DrawCleanupRemovalControls(_animationCleanupSelected, "animation");
-            if (_plugin.Cleanup.Busy && !string.IsNullOrWhiteSpace(_plugin.Cleanup.Status))
-            {
-                ImGuiHelpers.ScaledDummy(5f);
-                RavaFitUiChrome.DrawMutedText(_plugin.Cleanup.Status);
-            }
-            DrawMessage();
-        }
     }
 
     private void DrawAnimationPortContent()
@@ -1969,35 +1948,33 @@ internal sealed partial class MainWindow : Window, IDisposable
                 else
                 {
                     DrawFieldRow("Mod", DrawModPicker);
-                    if (sourceCharacters.Length > 1) DrawFieldRow("Source", DrawAnimationSourcePicker);
+                    if (sourceCharacters.Length > 1) DrawFieldRow("Source character", DrawAnimationSourcePicker);
+                    if (GetAnimationSourceIdentity() is { } source)
+                        DrawFieldRow("Animation", () => DrawModAnimationSourcePicker(source));
                 }
-                DrawFieldRow("Target race / gender", DrawAnimationTargetPicker);
+                DrawFieldRow("Target character", DrawAnimationTargetPicker);
+                ImGui.EndTable();
+            }
+            var canIgnoreStartup = GetAnimationSourceIdentity() is { } selectedSource
+                && GetAnimationSourceGamePaths(selectedSource) is { Count: > 0 } sourcePaths
+                && sourcePaths.Any(AnimationPathPlan.IsStartup) && sourcePaths.Any(AnimationPathPlan.IsLoop);
+            if (!canIgnoreStartup) _animationIgnoreStartup = false;
+            using (ImRaii.Disabled(!canIgnoreStartup))
+                ImGui.Checkbox(ImGui.GetContentRegionAvail().X < 230f ? "Ignore startup##Startup" : "Ignore startup animation##Startup", ref _animationIgnoreStartup);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Port only the continuing movement. Keep the destination's own startup animation.");
+            ImGui.Checkbox("Make animation loop", ref _animationSeamlessLoop);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Find a repeating movement and smooth the join. Only destinations that repeat in the game will be offered.");
+            if (ImGui.BeginTable("##RavaFitAnimationDestinationField", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
+            {
+                ImGui.TableSetupColumn("##AnimationLabel", ImGuiTableColumnFlags.WidthFixed, GetFieldColumnWidth());
+                ImGui.TableSetupColumn("##AnimationValue", ImGuiTableColumnFlags.WidthStretch, 1f);
                 DrawFieldRow("Replace animation", DrawAnimationTargetFamilyPicker);
-                if (!_animationUseVanilla) DrawFieldRow("Source skeleton", DrawAnimationSourceSkeletonPicker);
-                DrawFieldRow("Target skeleton", DrawAnimationSkeletonPicker);
                 ImGui.EndTable();
             }
             DrawAnimationRedirectPreview();
-            using (ImRaii.Disabled(_plugin.AnimationPort.Busy))
-            {
-                ImGui.Checkbox("Add skirt physics to animation", ref _animationSkirtPhysics);
-                ImGui.Checkbox("Add tail physics to animation", ref _animationTailPhysics);
-            }
-            if (_animationSkirtPhysics || _animationTailPhysics)
-                RavaFitUiChrome.DrawMutedWrappedText("Bakes native skirt/tail bone motion from the selected full-body clip. Requires a compatible animated target rig; this does not simulate garment mesh collisions.");
-            if (_animationTailPhysics && !AnimationSkeletonService.RaceHasVisibleVanillaTail(GetAnimationTargetIdentity()))
-                RavaFitUiChrome.DrawMutedWrappedText("This race has no visible vanilla tail. If the selected rig contains a usable tail chain, the baked keys can drive a modded tail weighted to that chain.");
-            if (!_animationSkirtPhysics && !_animationTailPhysics)
-                _animationPhysicsRigCheckRequested = false;
-
-            RavaFitUiChrome.DrawMutedWrappedText("Retargeting normalizes scale keys to the target skeleton. Physics-only baking on the same native rig keeps authored transforms.");
             if (!_animationUseVanilla) DrawCreatorPermissionsNotice();
-            if (LalafellContentGuard.IsLalafell(GetAnimationTargetIdentity()))
-            {
-                RavaFitUiChrome.DrawMutedWrappedText("Lalafell animation ports are SFW only. Vanilla is fine.");
-                ImGuiHelpers.ScaledDummy(5f);
-            }
-
             if (_animationUseVanilla && _vanillaAnimationLoading)
             {
                 ImGuiHelpers.ScaledDummy(5f);
@@ -2006,7 +1983,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             else if (!_animationUseVanilla && _selectedMod is not null && sourceCharacters.Length == 0)
             {
                 ImGuiHelpers.ScaledDummy(5f);
-                RavaFitUiChrome.DrawMutedText(_plugin.AnimationPort.GetPortabilityIssue(_selectedMod) ?? "No player animations found in this mod.");
+                RavaFitUiChrome.DrawMutedText("No usable player animations found in this mod.");
             }
 
             ImGuiHelpers.ScaledDummy(7f);
@@ -2067,7 +2044,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGui.InputTextWithHint("##VanillaAnimationFilter", "Search emote, walk, idle or pose...", ref _vanillaAnimationFilter, 128);
         ImGui.Separator();
 
-        var visibleAnimations = _vanillaAnimationAssets.Where(asset => string.IsNullOrWhiteSpace(_vanillaAnimationFilter)
+        var visibleAnimations = _vanillaAnimationAssets.Where(asset => asset.IsNamedFamily).Where(asset => string.IsNullOrWhiteSpace(_vanillaAnimationFilter)
             || asset.Name.Contains(_vanillaAnimationFilter, StringComparison.CurrentCultureIgnoreCase)
             || asset.Category.Contains(_vanillaAnimationFilter, StringComparison.CurrentCultureIgnoreCase)
             || asset.SearchText.Contains(_vanillaAnimationFilter, StringComparison.CurrentCultureIgnoreCase)
@@ -2078,6 +2055,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             {
                 if (!SelectComboOption($"{asset.DisplayName}##vanilla-animation-{asset.Id}", string.Equals(asset.Id, _vanillaAnimation?.Id, StringComparison.OrdinalIgnoreCase))) continue;
                 _vanillaAnimation = asset;
+                _animationIgnoreStartup = false;
                 _animationSourceRaceOverride = PickDefaultVanillaAnimationSourceRace(asset)?.Code;
                 _vanillaAnimationFilter = string.Empty;
             }
@@ -2129,9 +2107,10 @@ internal sealed partial class MainWindow : Window, IDisposable
         {
             var identity = variant.SourceRace;
             if (identity is null) continue;
-            var label = $"{identity.DisplayName} ({variant.GamePaths.Count} PAP{(variant.GamePaths.Count == 1 ? string.Empty : "s")})";
+            var label = identity.DisplayName;
             if (!SelectComboOption(label, string.Equals(selected?.SourceRaceCode, variant.SourceRaceCode, StringComparison.OrdinalIgnoreCase))) continue;
             _animationSourceRaceOverride = variant.SourceRaceCode;
+            _animationIgnoreStartup = false;
         }
     }
 
@@ -2141,7 +2120,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         var available = _plugin.AnimationPort.GetSourceCharacters(_selectedMod);
         if (CharacterRaceCatalog.FromCode(_animationSourceRaceOverride) is { } selected && available.Any(x => string.Equals(x.Code, selected.Code, StringComparison.OrdinalIgnoreCase)))
             return selected;
-        return available.Count == 1 ? available[0] : null;
+        return available.FirstOrDefault(x => x.Code == _plugin.CharacterRace.Current?.Code) ?? available.FirstOrDefault();
     }
 
     private CharacterRaceIdentity GetAnimationTargetIdentity()
@@ -2163,6 +2142,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         {
             if (!SelectComboOption(identity.DisplayName, string.Equals(current?.Code, identity.Code, StringComparison.OrdinalIgnoreCase))) continue;
             _animationSourceRaceOverride = identity.Code;
+            _animationIgnoreStartup = false;
         }
     }
 
@@ -2171,7 +2151,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         var current = _plugin.CharacterRace.Current;
         var target = GetAnimationTargetIdentity();
         var preview = _animationTargetRaceOverride is null
-            ? current is null ? $"{target.DisplayName} (fallback)" : $"Current character - {current.DisplayName}"
+            ? current is null ? target.DisplayName : $"Current character - {current.DisplayName}"
             : target.DisplayName;
 
         ImGui.SetNextItemWidth(-1);
@@ -2184,7 +2164,6 @@ internal sealed partial class MainWindow : Window, IDisposable
             {
                 _animationTargetRaceOverride = null;
                 _animationTargetFamily = null;
-                _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
             }
             ImGui.Separator();
         }
@@ -2194,7 +2173,6 @@ internal sealed partial class MainWindow : Window, IDisposable
             if (!SelectComboOption(identity.DisplayName, string.Equals(_animationTargetRaceOverride, identity.Code, StringComparison.OrdinalIgnoreCase))) continue;
             _animationTargetRaceOverride = identity.Code;
             _animationTargetFamily = null;
-            _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
         }
     }
 
@@ -2209,9 +2187,49 @@ internal sealed partial class MainWindow : Window, IDisposable
             : GetAnimationTargetIdentity();
     }
 
+    private IReadOnlyList<AnimationSourceChoice> GetModAnimationSourceChoices(CharacterRaceIdentity source)
+    {
+        StartLoadVanillaAnimationCatalogue();
+        if (_vanillaAnimationLoading) return [];
+        var mod = _selectedMod;
+        var version = mod is null ? 0L : File.GetLastWriteTimeUtc(Path.Combine(mod.ModRoot, "meta.json")).Ticks;
+        var key = $"{mod?.ModRoot}|{source.Code}|{version}|{_vanillaAnimationAssets.Count}";
+        if (_animationSourceChoiceCacheKey != key)
+        {
+            _animationSourceChoiceCacheKey = key;
+            _animationSourceChoices = _plugin.AnimationPort.GetSourceAnimations(mod, source.Code, _vanillaAnimationAssets);
+            if (!_animationSourceChoices.Any(choice => choice.Id == _animationSourceChoiceId))
+                _animationSourceChoiceId = _animationSourceChoices.Count == 1 ? _animationSourceChoices[0].Id : null;
+        }
+        return _animationSourceChoices;
+    }
+
+    private AnimationSourceChoice? GetModAnimationSourceChoice(CharacterRaceIdentity source)
+    {
+        var choices = GetModAnimationSourceChoices(source);
+        return choices.FirstOrDefault(choice => choice.Id == _animationSourceChoiceId)
+            ?? (choices.Count == 1 ? choices[0] : null);
+    }
+
+    private void DrawModAnimationSourcePicker(CharacterRaceIdentity source)
+    {
+        var choices = GetModAnimationSourceChoices(source);
+        var selected = GetModAnimationSourceChoice(source);
+        if (_vanillaAnimationLoading) { ImGui.TextDisabled("Loading animations..."); return; }
+        ImGui.SetNextItemWidth(-1);
+        using var combo = ImRaii.Combo("##ModAnimationSource", selected?.Name ?? "Choose animation");
+        if (!combo.Success) return;
+        foreach (var choice in choices)
+            if (SelectComboOption($"{choice.Name}##{choice.Id}", selected?.Id == choice.Id))
+            {
+                _animationSourceChoiceId = choice.Id;
+                _animationIgnoreStartup = false;
+            }
+    }
+
     private IReadOnlyList<string> GetAnimationSourceGamePaths(CharacterRaceIdentity source)
         => _animationUseVanilla ? GetSelectedVanillaAnimationVariant()?.GamePaths ?? []
-            : _plugin.AnimationPort.GetSourceGamePaths(_selectedMod, source.Code);
+            : GetModAnimationSourceChoice(source)?.Paths ?? [];
 
     private void CancelAnimationTargetChoices()
     {
@@ -2245,6 +2263,7 @@ internal sealed partial class MainWindow : Window, IDisposable
 
         var target = GetAnimationTargetIdentity();
         var sourcePaths = GetAnimationSourceGamePaths(source).ToArray();
+        if (sourcePaths.Length == 0) { CancelAnimationTargetChoices(); return; }
         var mod = _animationUseVanilla ? null : _selectedMod;
         var sourceKey = mod is null ? _vanillaAnimation?.Id : mod.ModRoot;
         var samePaths = _animationUseVanilla
@@ -2253,24 +2272,29 @@ internal sealed partial class MainWindow : Window, IDisposable
         // Source metadata edits and changes to either selected race invalidate the
         // same-animation option and any previously selected replacement.
         var metadataVersion = mod is null ? 0L : File.GetLastWriteTimeUtc(Path.Combine(mod.ModRoot, "meta.json")).Ticks;
-        var key = $"{_animationUseVanilla}|{sourceKey}|{metadataVersion}|{source.Code}|{target.Code}|{string.Join('|', sourcePaths)}";
+        var key = $"{_animationUseVanilla}|{sourceKey}|{metadataVersion}|{source.Code}|{target.Code}|{_animationIgnoreStartup}|{_animationSeamlessLoop}|{string.Join('|', sourcePaths)}";
         if (key == _animationTargetChoicesKey) return;
+        var previousDestination = _animationTargetFamily?.Id;
         CancelAnimationTargetChoices();
         _animationTargetChoicesKey = key;
         var cancellation = new CancellationTokenSource();
         _animationTargetChoicesCancellation = cancellation;
         var token = cancellation.Token;
         var assets = _vanillaAnimationAssets;
+        var ignoreStartup = _animationIgnoreStartup;
+        var seamlessLoop = _animationSeamlessLoop;
         _ = Task.Run(() =>
         {
             try
             {
                 var choices = _plugin.AnimationPort.GetReplacementChoices(mod, sourcePaths, source.Code,
-                    target.Code, samePaths, assets, token);
+                    target.Code, samePaths, assets, token, ignoreStartup, seamlessLoop);
                 _uiActions.Enqueue(() =>
                 {
                     if (token.IsCancellationRequested || _animationTargetChoicesKey != key) return;
                     _animationTargetChoices = choices;
+                    if (previousDestination is not null)
+                        _animationTargetFamily = choices.Options.FirstOrDefault(option => option.Asset.Id == previousDestination)?.Asset;
                 });
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -2295,7 +2319,11 @@ internal sealed partial class MainWindow : Window, IDisposable
         EnsureAnimationTargetChoices();
         if (_animationTargetChoices is not { } choices)
         {
-            if (_animationTargetChoicesError is { } error) RavaFitUiChrome.DrawMutedWrappedText(error);
+            if (_animationTargetChoicesError is { } error)
+            {
+                RavaFitUiChrome.DrawMutedWrappedText("Could not read this animation.");
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip(error);
+            }
             else ImGui.TextDisabled(GetAnimationSourceIdentity() is null ? "Select a source animation" : "Checking compatible replacements...");
             return;
         }
@@ -2306,14 +2334,13 @@ internal sealed partial class MainWindow : Window, IDisposable
             return;
         }
 
-        var preview = _animationTargetFamily?.DisplayName ?? (canUseSame ? "Same animation on target race" : "Select a compatible replacement...");
+        var preview = _animationTargetFamily?.DisplayName ?? (canUseSame ? "Same animation" : "Choose replacement...");
         ImGui.SetNextItemWidth(-1);
         using var combo = ImRaii.Combo("##RavaFitAnimationTargetFamily", preview);
         if (!combo.Success) return;
-        if (canUseSame && SelectComboOption("Same animation on target race", _animationTargetFamily is null))
+        if (canUseSame && SelectComboOption("Same animation", _animationTargetFamily is null))
         {
             _animationTargetFamily = null;
-            _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
             _animationTargetFamilyFilter = string.Empty;
         }
         ImGui.SetNextItemWidth(-1);
@@ -2328,7 +2355,6 @@ internal sealed partial class MainWindow : Window, IDisposable
                 var asset = option.Asset;
                 if (!SelectComboOption($"{asset.DisplayName}##replace-animation-{asset.Id}", string.Equals(asset.Id, _animationTargetFamily?.Id, StringComparison.Ordinal))) continue;
                 _animationTargetFamily = asset;
-                _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
                 _animationTargetFamilyFilter = string.Empty;
             }
         });
@@ -2339,38 +2365,16 @@ internal sealed partial class MainWindow : Window, IDisposable
         if (GetSelectedAnimationTargetPlan() is not { } mappings) return;
         var target = GetAnimationTargetIdentity();
         var physical = GetAnimationPhysicalTargetIdentity();
+        var destinationName = _animationTargetFamily?.DisplayName
+            ?? (_animationUseVanilla ? _vanillaAnimation?.DisplayName
+                : GetAnimationSourceIdentity() is { } source ? GetModAnimationSourceChoice(source)?.Name : null)
+            ?? "Same animation";
+        RavaFitUiChrome.DrawMutedWrappedText($"Replaces {destinationName} for {target.DisplayName}.");
         if (physical.Code != target.Code)
-            RavaFitUiChrome.DrawMutedWrappedText($"Shared game route: {target.DisplayName} loads {physical.DisplayName} PAPs. Output uses the {physical.DisplayName} skeleton and affects all characters loading these shared paths, not only {target.DisplayName}.");
-        var destinationName = _animationTargetFamily?.DisplayName ?? (_animationUseVanilla ? _vanillaAnimation?.DisplayName : null)
-            ?? AnimationDestinationLabel.ExplicitName(null, mappings.Values);
-        RavaFitUiChrome.DrawMutedWrappedText($"Actual replacement: {destinationName}. {mappings.Count} exact {physical.DisplayName} game PAP path(s):");
-        foreach (var path in mappings.Values.Take(3)) RavaFitUiChrome.DrawMutedWrappedText(path);
-        if (mappings.Count > 3)
         {
-            RavaFitUiChrome.DrawMutedText($"… and {mappings.Count - 3} more (hover to review)");
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", mappings.Values));
-        }
-        ImGuiHelpers.ScaledDummy(5f);
-    }
-
-    private void DrawAnimationSourceSkeletonPicker()
-    {
-        if (GetAnimationSourceIdentity() is not { } source) return;
-        DrawRigChoice("##AnimationSourceRig", ref _animationSourceSkeletonId, [source.Code], includeResolved: false);
-    }
-
-    private void DrawAnimationSkeletonPicker()
-    {
-        var target = GetAnimationPhysicalTargetIdentity();
-        var choices = _plugin.AnimationSkeletons.GetChoices(target);
-        var current = choices.FirstOrDefault(x => string.Equals(x.Id, _animationSkeletonChoiceId, StringComparison.OrdinalIgnoreCase));
-        ImGui.SetNextItemWidth(-1);
-        using var combo = ImRaii.Combo("##AnimationSkeleton", current?.DisplayName ?? "Select compatible skeleton");
-        if (!combo.Success) return;
-        foreach (var choice in choices)
-        {
-            if (!SelectComboOption(choice.DisplayName, string.Equals(current?.Id, choice.Id, StringComparison.OrdinalIgnoreCase))) continue;
-            _animationSkeletonChoiceId = choice.Id;
+            RavaFitUiChrome.DrawMutedWrappedText("This animation is also used by other characters. Hover for details.");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"The game uses the same animation for {target.DisplayName} and {physical.DisplayName}. The new mod may affect both when enabled.");
         }
     }
 
@@ -2398,43 +2402,20 @@ internal sealed partial class MainWindow : Window, IDisposable
         DrawMessage();
     }
 
-    private SecondaryMotionOptions RequestedAnimationPhysics()
-        => (_animationSkirtPhysics ? SecondaryMotionOptions.Skirt : SecondaryMotionOptions.None)
-            | (_animationTailPhysics ? SecondaryMotionOptions.Tail : SecondaryMotionOptions.None);
-
-    private string? AnimationPhysicsPreflight(CharacterRaceIdentity target)
-    {
-        var requested = RequestedAnimationPhysics();
-        if (requested == SecondaryMotionOptions.None) return null;
-        string key = target.Code + "|" + _animationSkeletonChoiceId;
-        if (!_animationPhysicsRigCheckRequested || _animationPhysicsRigKey != key || _animationPhysicsRigCheck is null)
-        {
-            _animationPhysicsRigCheckRequested = true;
-            _animationPhysicsRigKey = key;
-            string choice = _animationSkeletonChoiceId;
-            _animationPhysicsRigCheck = Task.Run(() => _plugin.AnimationSkeletons.InspectSecondaryMotionAsync(target, choice));
-        }
-        if (!_animationPhysicsRigCheck.IsCompletedSuccessfully)
-            return "Checking the selected native physics chains...";
-        var result = _animationPhysicsRigCheck.Result;
-        return result.Error is { } error ? "Could not check the selected physics rig: " + error
-            : AnimationSkeletonService.SecondaryMotionIssue(requested, result.Chains, target);
-    }
-
     private bool CanPortAnimation(out string reason)
     {
         if (_animationUseVanilla)
         {
             if (_vanillaAnimation is null)
             {
-                reason = _vanillaAnimationLoading ? "Building the vanilla player-animation catalogue." : "Select a vanilla player animation.";
+                reason = _vanillaAnimationLoading ? "Loading animations..." : "Choose an animation.";
                 return false;
             }
             var variant = GetSelectedVanillaAnimationVariant();
             if (variant?.SourceRace is null || variant.GamePaths.Count == 0
                 || variant.GamePaths.Any(path => !XivAnimationSkeletonIdentity.IsHumanPlayerAnimationPapGamePath(path)))
             {
-                reason = "Choose one of the base-race variants available for this animation.";
+                reason = "Choose the source character.";
                 return false;
             }
         }
@@ -2447,7 +2428,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             }
             if (_plugin.AnimationPort.GetPortabilityIssue(_selectedMod) is { } portabilityIssue)
             {
-                reason = portabilityIssue;
+                reason = "This mod could not be read as a player animation.";
                 return false;
             }
         }
@@ -2456,29 +2437,17 @@ internal sealed partial class MainWindow : Window, IDisposable
             reason = _animationUseVanilla ? "Choose the base race for this vanilla animation." : (_plugin.AnimationPort.GetSourceCharacters(_selectedMod).Count > 1 ? "Choose the source character." : "No human animations found.");
             return false;
         }
-        if (!_animationUseVanilla && GetAnimationSourceIdentity() is { } authored && !_plugin.Skeletons.Supports(_animationSourceSkeletonId, [authored.Code]))
+        if (GetAnimationSourceIdentity() is { } selected && GetAnimationSourceGamePaths(selected).Count == 0)
         {
-            reason = "Choose a source skeleton for the authored race.";
-            return false;
-        }
-        var target = GetAnimationPhysicalTargetIdentity();
-        if (!_plugin.AnimationSkeletons.GetChoices(target).Any(x => string.Equals(x.Id, _animationSkeletonChoiceId, StringComparison.OrdinalIgnoreCase)))
-        {
-            reason = "Choose a target skeleton.";
-            return false;
-        }
-        if (AnimationPhysicsPreflight(target) is { } physicsIssue)
-        {
-            reason = physicsIssue;
+            reason = "Choose the animation you want to port.";
             return false;
         }
         if (GetSelectedAnimationTargetPlan() is null)
         {
-            reason = _animationTargetChoicesError ?? (_animationTargetChoices is null
-                ? "Checking compatible replacements..."
-                : _animationTargetChoices.Options.Count > 0
-                    ? "Choose a compatible replacement animation."
-                    : _animationTargetChoices.SameAnimationIssue);
+            reason = _animationTargetChoicesError is not null ? "Could not read the animation."
+                : _animationTargetChoices is null ? "Checking compatible replacements..."
+                : _animationTargetChoices.Options.Count > 0 ? "Choose a compatible replacement animation."
+                : "No compatible replacements for this character.";
             return false;
         }
         reason = string.Empty;
@@ -2491,25 +2460,26 @@ internal sealed partial class MainWindow : Window, IDisposable
         if (GetSelectedAnimationTargetPlan() is null || GetAnimationSourceIdentity() is not { } source) return;
         var target = GetAnimationPhysicalTargetIdentity();
         var requestedActor = GetAnimationTargetIdentity();
-        var destinationLabel = _animationTargetFamily?.DisplayName ?? (_animationUseVanilla ? _vanillaAnimation?.DisplayName : null);
-        var routes = _animationTargetFamily is null ? null : _animationTargetChoices?.Options.FirstOrDefault(option =>
-            string.Equals(option.Asset.Id, _animationTargetFamily.Id, StringComparison.Ordinal))?.RouteRequests;
-        var skeleton = _animationSkeletonChoiceId;
-        var authoredSkeleton = _animationSourceSkeletonId;
+        var destinationLabel = _animationTargetFamily?.DisplayName
+            ?? (_animationUseVanilla ? _vanillaAnimation?.DisplayName : GetModAnimationSourceChoice(source)?.Name);
+        var routes = _animationTargetFamily is null ? _animationTargetChoices?.SameAnimationRouteRequests
+            : _animationTargetChoices?.Options.FirstOrDefault(option =>
+                string.Equals(option.Asset.Id, _animationTargetFamily.Id, StringComparison.Ordinal))?.RouteRequests;
         var targetPaths = GetExplicitAnimationTargetPaths()?.ToArray();
-        var secondaryMotion = (_animationSkirtPhysics ? RavaFit.Core.Animation.SecondaryMotionOptions.Skirt : RavaFit.Core.Animation.SecondaryMotionOptions.None)
-            | (_animationTailPhysics ? RavaFit.Core.Animation.SecondaryMotionOptions.Tail : RavaFit.Core.Animation.SecondaryMotionOptions.None);
+        var sourcePaths = GetAnimationSourceGamePaths(source).ToArray();
+        var ignoreStartup = _animationIgnoreStartup;
+        var seamlessLoop = _animationSeamlessLoop;
         if (_animationUseVanilla)
         {
-            if (_vanillaAnimation is null || GetSelectedVanillaAnimationVariant() is not { } variant) return;
-            var gamePaths = variant.GamePaths.ToArray();
+            if (_vanillaAnimation is null) return;
             var familyName = _vanillaAnimation.Name;
             _ = RunUiTask(async () =>
             {
-                var result = await _plugin.AnimationPort.PortVanillaAsync(gamePaths, source, target, skeleton, familyName, targetPaths, secondaryMotion: secondaryMotion, targetDisplayName: destinationLabel, requestedTargetCharacter: requestedActor, routeRequests: routes).ConfigureAwait(false);
-                _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'." + (result.SkirtTracks + result.TailTracks > 0
-                    ? $" Baked {result.SkirtTracks} skirt and {result.TailTracks} tail transform tracks."
-                        + (result.SecondaryMotionPartialPaps > 0 ? $" {result.SecondaryMotionPartialPaps} PAP(s) lacked one or more supported motion channels (e.g. upper-body companion)." : "") : ""), false));
+                var result = await _plugin.AnimationPort.PortVanillaAsync(sourcePaths, source, target,
+                    AnimationSkeletonService.AutomaticChoiceId, familyName, targetPaths,
+                    targetDisplayName: destinationLabel, requestedTargetCharacter: requestedActor,
+                    routeRequests: routes, ignoreStartup: ignoreStartup, seamlessLoop: seamlessLoop).ConfigureAwait(false);
+                _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'. Enable it in Penumbra to use the animation.", false));
             });
             return;
         }
@@ -2517,10 +2487,12 @@ internal sealed partial class MainWindow : Window, IDisposable
         var mod = _selectedMod;
         _ = RunUiTask(async () =>
         {
-            var result = await _plugin.AnimationPort.PortAsync(mod, source, target, skeleton, targetPaths, sourceSkeletonChoiceId: authoredSkeleton, secondaryMotion: secondaryMotion, targetDisplayName: destinationLabel, requestedTargetCharacter: requestedActor, routeRequests: routes).ConfigureAwait(false);
-            _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'." + (result.SkirtTracks + result.TailTracks > 0
-                    ? $" Baked {result.SkirtTracks} skirt and {result.TailTracks} tail transform tracks."
-                        + (result.SecondaryMotionPartialPaps > 0 ? $" {result.SecondaryMotionPartialPaps} PAP(s) lacked one or more supported motion channels (e.g. upper-body companion)." : "") : ""), false));
+            var result = await _plugin.AnimationPort.PortAsync(mod, source, target,
+                AnimationSkeletonService.AutomaticChoiceId, targetPaths,
+                sourceSkeletonChoiceId: AnimationSkeletonService.AutomaticChoiceId,
+                targetDisplayName: destinationLabel, requestedTargetCharacter: requestedActor, routeRequests: routes,
+                selectedSourcePaths: sourcePaths, ignoreStartup: ignoreStartup, seamlessLoop: seamlessLoop).ConfigureAwait(false);
+            _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'. Enable it in Penumbra to use the animation.", false));
         });
     }
 
@@ -2543,7 +2515,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         var current = _plugin.CharacterRace.Current;
         var target = GetSwapTargetIdentity();
         var preview = _swapTargetRaceOverride is null
-            ? current is null ? $"{target.DisplayName} (fallback)" : $"Current character - {current.DisplayName}"
+            ? current is null ? target.DisplayName : $"Current character - {current.DisplayName}"
             : target.DisplayName;
 
         ImGui.SetNextItemWidth(-1);
@@ -3508,7 +3480,8 @@ internal sealed partial class MainWindow : Window, IDisposable
         using (ImRaii.Disabled(_plugin.Conversion.Busy))
             ImGui.Checkbox("Export imperfect fits for testing", ref _allowClearancePreview);
         if (_allowClearancePreview)
-            RavaFitUiChrome.DrawMutedWrappedText("Preview only: measured clipping may be exported with warnings into separate options. Invalid meshes, weights and seams are still rejected.");
+            RavaFitUiChrome.DrawMutedWrappedText("Preview only: some clipping may remain.");
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Allows small fit problems in a separate preview option. Broken models will still be rejected.");
     }
 
     private string GetRaceSwapOutputOptionName(BodyVariantInfo target, CharacterRaceIdentity identity)
@@ -3917,13 +3890,14 @@ internal sealed partial class MainWindow : Window, IDisposable
                         try
                         {
                             var imported = await Task.Run(() => _plugin.Skeletons.Import(path)).ConfigureAwait(false);
-                            _uiActions.Enqueue(() => SetMessage($"Imported {imported.Count} skeleton variants. Select the matching rig while converting.", false));
+                            _uiActions.Enqueue(() => SetMessage($"Imported {imported.Count} reference skeletons. RavaFit will choose the matching one automatically.", false));
                         }
                         finally { _uiActions.Enqueue(() => _rigImportBusy = false); }
                     });
                 }
             }
-            RavaFitUiChrome.DrawMutedWrappedText($"{_plugin.Skeletons.BuiltInCount} built-in and {_plugin.Skeletons.Variants.Count - _plugin.Skeletons.BuiltInCount} imported skeleton variants. Reference rigs are independent of Penumbra activation. The target must match the rig used in-game.");
+            RavaFitUiChrome.DrawMutedWrappedText($"{_plugin.Skeletons.BuiltInCount} built-in and {_plugin.Skeletons.Variants.Count - _plugin.Skeletons.BuiltInCount} imported skeletons.");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("These are fitting references. Importing them does not activate a skeleton mod in Penumbra.");
             DrawMessage();
             ImGuiHelpers.ScaledDummy(6f);
             if (ImGui.BeginTable("##ReferenceRigList", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.RowBg | ImGuiTableFlags.NoSavedSettings))
@@ -4181,8 +4155,11 @@ internal sealed partial class MainWindow : Window, IDisposable
                 : $"  ·  {elapsed.Seconds:00}s elapsed";
         }
         RavaFitUiChrome.DrawMutedText(text);
-        if (progress.Stage == ConversionStage.Fitting && !string.IsNullOrWhiteSpace(_plugin.Solver.FitProgress))
-            RavaFitUiChrome.DrawMutedText(_plugin.Solver.FitProgress);
+        if (progress.Stage == ConversionStage.Fitting && ImGui.IsItemHovered() && !string.IsNullOrWhiteSpace(_plugin.Solver.FitProgress))
+        {
+            using var help = ImRaii.Tooltip();
+            ImGui.TextWrapped(_plugin.Solver.FitProgress);
+        }
         if (progress.Stage == ConversionStage.Complete && !string.IsNullOrWhiteSpace(_plugin.Conversion.LastWarning))
         {
             ImGui.PushStyleColor(ImGuiCol.Text, WarningColour);
@@ -4218,6 +4195,12 @@ internal sealed partial class MainWindow : Window, IDisposable
         var detail = progress.Detail?.Trim() ?? string.Empty;
         var split = detail.Split(" — ", 2, StringSplitOptions.TrimEntries);
         var context = split.Length > 1 ? split[0] : string.Empty;
+        if (context.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+        {
+            var pieces = context.Split(' ', 2);
+            var slot = GetModelContainerSlot(pieces[^1]) ?? "outfit piece";
+            context = pieces.Length == 2 ? $"{pieces[0]} · {slot}" : slot;
+        }
         return progress.Stage switch
         {
             ConversionStage.Preparing => string.IsNullOrWhiteSpace(context) ? "Preparing outfit..." : $"Preparing {context}...",
@@ -4246,7 +4229,13 @@ internal sealed partial class MainWindow : Window, IDisposable
         ImGuiHelpers.ScaledDummy(6f);
         ImGui.PushStyleColor(ImGuiCol.Text, _uiMessageError ? ErrorColour : SuccessColour);
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + MathF.Max(1f, ImGui.GetContentRegionAvail().X));
-        ImGui.TextWrapped(_uiMessage);
+        var technical = _uiMessageError && (_uiMessage.Contains(".py:", StringComparison.OrdinalIgnoreCase)
+            || _uiMessage.Contains("Exception:", StringComparison.Ordinal)
+            || _uiMessage.Contains("Havok payload", StringComparison.OrdinalIgnoreCase)
+            || _uiMessage.Contains("native transform payload", StringComparison.OrdinalIgnoreCase)
+            || _uiMessage.Contains("PAP header", StringComparison.OrdinalIgnoreCase));
+        ImGui.TextWrapped(technical ? "RavaFit couldn't complete this operation. Hover for details or check the log." : _uiMessage);
+        if (technical && ImGui.IsItemHovered()) ImGui.SetTooltip(_uiMessage);
         ImGui.PopTextWrapPos();
         ImGui.PopStyleColor();
     }
@@ -4363,8 +4352,9 @@ internal sealed partial class MainWindow : Window, IDisposable
         ResetSwapRows(keepTargets: false);
         _swapTargetRaceOverride = null;
         _animationSourceRaceOverride = null;
+        _animationSourceChoiceId = null;
+        _animationIgnoreStartup = false;
         _animationTargetRaceOverride = null;
-        _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
         _customiseSelection = null;
         _customisePiercingBody = null;
         _customiseParts = [];
@@ -4394,11 +4384,12 @@ internal sealed partial class MainWindow : Window, IDisposable
         ResetOutfitRows(keepTargets: !modChanged);
         ResetSwapRows(keepTargets: !modChanged);
         _animationSourceRaceOverride = null;
+        _animationSourceChoiceId = null;
+        _animationIgnoreStartup = false;
         if (modChanged)
         {
             _swapTargetRaceOverride = null;
             _animationTargetRaceOverride = null;
-            _animationSkeletonChoiceId = AnimationSkeletonService.StandardChoiceId;
             _selectionFilter = string.Empty;
             _bodyFilter = string.Empty;
             _bodyFilterOwner = string.Empty;
@@ -4773,6 +4764,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
         catch (Exception ex)
         {
+            Plugin.Log.Error(ex, "RavaFit operation failed");
             _uiActions.Enqueue(() => SetMessage(ex.Message, true));
         }
     }

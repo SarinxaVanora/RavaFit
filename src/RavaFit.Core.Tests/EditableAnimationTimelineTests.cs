@@ -1,0 +1,85 @@
+using System.Numerics;
+using System.Buffers.Binary;
+using System.Text;
+using RavaFit.Core.Animation;
+using Xunit;
+
+namespace RavaFit.Core.Tests;
+public sealed class EditableAnimationTimelineTests
+{
+    static AnimationPose Pose(float x)=>new(new(x,0,0),Quaternion.Identity,Vector3.One);
+    static EditableAnimationTimeline Clip(bool timing=true)=>new(4,["root","arm","unanimated"],[-1,0,0],
+        [Pose(0),Pose(0),Pose(42)],[1,0],Enumerable.Range(0,5).SelectMany(i=>new[]{Pose(i),Pose(i*10)}).ToArray(),
+        [0,10,20,30,40],1,timing);
+    [Fact]
+    public void PreviewUsesNativeMappingsAndRestForUnanimatedBones()
+    {
+        var clip=Clip(); var sampled=clip.Sample(1.5f);
+        Assert.Equal(15,sampled[0].Translation.X); Assert.Equal(1.5f,sampled[1].Translation.X);
+        Assert.Equal(42,sampled[2].Translation.X);
+        clip.SetPose(2,0,Pose(9));
+        Assert.Equal(9,clip.Sample(2)[1].Translation.X);
+        Assert.True(clip.HasChanges);
+        Assert.Equal(1,clip.TrackBoneIndices[0]);
+    }
+    [Fact]
+    public void TrimAndSpeedPreserveExactlySelectedSamples()
+    {
+        var clip=Clip(); clip.Trim(1,3);
+        Assert.Equal(3,clip.FrameCount); Assert.Equal(2,clip.DurationSeconds);
+        Assert.Equal(new float[]{10,20,30},clip.CopyFloats());
+        Assert.Equal(1,clip.GetPose(0,0).Translation.X);
+        clip.ChangeSpeed(2); Assert.Equal(1,clip.DurationSeconds);
+        Assert.Equal(2,clip.Sample(.5f)[1].Translation.X);
+        clip.Reset(); Assert.Equal(5,clip.FrameCount); Assert.False(clip.HasChanges);
+    }
+    [Fact]
+    public void RemoveRangeKeepsUnaffectedFramesAndFloatCurves()
+    {
+        var clip=Clip();clip.RemoveRange(1,3);
+        Assert.Equal(3,clip.FrameCount);Assert.Equal(2,clip.DurationSeconds);
+        Assert.Equal(new float[]{0,30,40},clip.CopyFloats());
+        Assert.Equal(3,clip.GetPose(1,0).Translation.X);
+        var copy=clip.Clone();copy.SetPose(0,0,Pose(99));Assert.Equal(0,clip.GetPose(0,0).Translation.X);
+        copy.Reset();Assert.Equal(5,copy.FrameCount);
+    }
+    [Fact]
+    public void UnsafeTimingIsBlockedButPoseChangesRemainAvailable()
+    {
+        var clip=Clip(false);
+        Assert.Throws<InvalidOperationException>(()=>clip.Trim(1,2));
+        Assert.Throws<InvalidOperationException>(()=>clip.RemoveRange(1,2));
+        Assert.Throws<InvalidOperationException>(()=>clip.ChangeSpeed(2));
+        clip.SetPose(2,1,Pose(99)); Assert.True(clip.HasChanges);
+    }
+    [Fact]
+    public void ManualLoopPreservesDurationAndClosesActualSamples()
+    {
+        var clip=Clip();var before=clip.DurationSeconds;
+        clip.MakeLoop(false);
+        Assert.Equal(before,clip.DurationSeconds);
+        Assert.Equal(clip.GetPose(0,0).Translation,clip.GetPose(clip.FrameCount-1,0).Translation);
+        Assert.Equal(clip.CopyFloats()[0],clip.CopyFloats()[^1]);
+    }
+    [Fact]
+    public void TimingResizeRetainsLookupAndRejectsDelayedCommands()
+    {
+        const int h=12,r=28,a=44,t=72,c=96,ids=120,name=126;
+        var b=new byte[name+5];
+        void I32(int p,int x)=>BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(p),x);
+        void I16(int p,short x)=>BinaryPrimitives.WriteInt16LittleEndian(b.AsSpan(p),x);
+        void Item(int p,string magic,int size){Encoding.ASCII.GetBytes(magic).CopyTo(b,p);I32(p+4,size);}
+        Item(0,"TMLB",b.Length); I32(8,5);Item(h,"TMDH",16);I16(h+12,60);
+        Item(r,"TMAL",16);I32(r+8,ids-r-8);I32(r+12,1);
+        Item(a,"TMAC",28);I16(a+8,2);I32(a+20,ids+2-a-8);I32(a+24,1);
+        Item(t,"TMTR",24);I16(t+8,3);I32(t+12,ids+4-t-8);I32(t+16,1);
+        Item(c,"C009",24);I16(c+8,4);I32(c+12,60);I32(c+20,name-c-8);
+        I16(ids,2);I16(ids+2,3);I16(ids+4,4);Encoding.ASCII.GetBytes("test\0").CopyTo(b,name);
+        var resized=PapEditableTiming.Resize(b,"test",3);
+        Assert.Equal(90,BinaryPrimitives.ReadInt32LittleEndian(resized.AsSpan(c+12)));
+        Assert.Equal((short)90,BinaryPrimitives.ReadInt16LittleEndian(resized.AsSpan(h+12)));
+        Assert.Equal(new[]{"test"},PapTimelineBinding.ReadAnimationReferences(resized,1));
+        I16(c+10,2);
+        Assert.False(PapEditableTiming.CanResize(b,"test"));
+    }
+}

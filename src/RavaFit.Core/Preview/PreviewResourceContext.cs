@@ -7,10 +7,11 @@ namespace RavaFit.Core.Preview;
 /// <summary>Resource overlay for the model explicitly chosen in Customise, not whatever option is currently worn.</summary>
 public sealed class PreviewResourceContext
 {
-    private readonly PenumbraV4Document _document;
+    private readonly PenumbraV4Document? _document;
+    private readonly Dictionary<string, string> _live = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (string Target, bool Swap)> _resources = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _allModPaths = new(StringComparer.OrdinalIgnoreCase);
-    private PreviewResourceContext(PenumbraV4Document document) => _document = document;
+    private PreviewResourceContext(PenumbraV4Document? document) => _document = document;
 
     public static PreviewResourceContext Create(PenumbraV4Document document, string groupKey, string optionKey,
         IReadOnlyDictionary<string, IReadOnlyCollection<string>>? active)
@@ -31,6 +32,15 @@ public sealed class PreviewResourceContext
                 if (!ReferenceEquals(option, selected)) result.Add(option.Node, true);
         }
         result.Add(selected.Node, true);
+        return result;
+    }
+
+    public static PreviewResourceContext FromActorResources(IReadOnlyDictionary<string, HashSet<string>> resources)
+    {
+        var result = new PreviewResourceContext(null);
+        foreach (var (actual, aliases) in resources)
+            foreach (var alias in aliases)
+                result._live.TryAdd(Normalize(alias), actual);
         return result;
     }
 
@@ -80,20 +90,23 @@ public sealed class PreviewResourceContext
         }
     }
 
-    public bool IsMapped(string gamePath) => _resources.ContainsKey(Normalize(gamePath));
+    public bool IsActorSnapshot => _document is null;
+    public bool IsMapped(string gamePath) => _resources.ContainsKey(Normalize(gamePath)) || _live.ContainsKey(Normalize(gamePath));
     public bool IsMentionedByMod(string gamePath) => _allModPaths.Contains(Normalize(gamePath));
     public IReadOnlyList<string> FindMapped(string filename) =>
-        _resources.Keys.Where(path => Path.GetFileName(path).Equals(filename, StringComparison.OrdinalIgnoreCase)).ToArray();
+        _resources.Keys.Concat(_live.Keys).Where(path => Path.GetFileName(path).Equals(filename, StringComparison.OrdinalIgnoreCase)).ToArray();
 
     public (string GamePath, string? Physical, bool Swapped) Resolve(string gamePath)
     {
         var current = Normalize(gamePath);
+        if (_live.TryGetValue(current, out var actual))
+            return Path.IsPathRooted(actual) ? (current, actual, false) : (Normalize(actual), null, true);
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (_resources.TryGetValue(current, out var redirect))
         {
             if (!visited.Add(current)) throw new InvalidDataException("Circular preview resource swap: " + current);
             if (!redirect.Swap)
-                return (current, _document.ResolvePhysicalPath(new ModelRedirect(current, redirect.Target, false)), visited.Count > 1);
+                return (current, _document!.ResolvePhysicalPath(new ModelRedirect(current, redirect.Target, false)), visited.Count > 1);
             current = Normalize(redirect.Target);
         }
         return (current, null, visited.Count > 0);

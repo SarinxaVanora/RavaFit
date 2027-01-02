@@ -112,6 +112,58 @@ public sealed class SecondaryMotionTests
         Assert.Equal(output.ChangedTailTracks, repeated.ChangedTailTracks);
     }
 
+    [Fact]
+    public void ClosedDanceLoopKeepsSecondaryMotionContinuousRatherThanResettingEveryRepeat()
+    {
+        short[] tracks = [0, 1, 2, 4, 8, 11];
+        var frames = Clip(tracks);
+        var output = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, frames, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail, loop: true);
+        Assert.NotEmpty(output.ChangedSkirtTracks);
+        Assert.NotEmpty(output.ChangedTailTracks);
+        bool motionAtBoundary = false;
+        int width = output.Tracks.Length;
+        foreach (int slot in output.ChangedSkirtTracks.Concat(output.ChangedTailTracks))
+        {
+            var first = output.Frames[slot].Rotation;
+            var last = output.Frames[(Frames - 1) * width + slot].Rotation;
+            Assert.True(MathF.Abs(Quaternion.Dot(first, last)) > 0.99999f);
+            var baseline = slot < tracks.Length ? frames[slot] : Rest[output.Tracks[slot]];
+            motionAtBoundary |= MathF.Abs(Quaternion.Dot(Quaternion.Normalize(baseline.Rotation), first)) < .999999f;
+            var prev = output.Frames[(Frames - 2) * width + slot].Rotation;
+            var next = output.Frames[width + slot].Rotation;
+            var beforeStep = 2 * MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(prev, last)), 0f, 1f));
+            var afterStep = 2 * MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(first, next)), 0f, 1f));
+            Assert.True(MathF.Abs(beforeStep - afterStep) < .04f, $"Loop step lengths {beforeStep} vs {afterStep}");
+        }
+        Assert.True(motionAtBoundary);
+        // Every non-secondary original channel is preserved, and all local translations/scales survive.
+        var changed = output.ChangedSkirtTracks.Concat(output.ChangedTailTracks).ToHashSet();
+        for (int frame = 0; frame < Frames; frame++)
+            for (int slot = 0; slot < tracks.Length; slot++)
+            {
+                var original = frames[frame * tracks.Length + slot];
+                var actual = output.Frames[frame * width + slot];
+                Assert.Equal(original.Translation, actual.Translation);
+                Assert.Equal(original.Scale, actual.Scale);
+                if (!changed.Contains(slot)) Assert.Equal(original.Rotation, actual.Rotation);
+            }
+    }
+
+    [Fact]
+    public void LoopFlagDoesNotOverwriteOpenAuthoredTransitionEndpoints()
+    {
+        short[] tracks = [0, 1, 2, 4, 8];
+        var frames = Clip(tracks);
+        frames[(Frames - 1) * tracks.Length + 1] = P(.12f, 1, 0);
+        var ordinary = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, frames, Frames, Duration,
+            SecondaryMotionOptions.Tail);
+        var flagged = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, frames, Frames, Duration,
+            SecondaryMotionOptions.Tail, loop: true);
+        Assert.Equal(ordinary.Tracks, flagged.Tracks);
+        Assert.Equal(ordinary.Frames, flagged.Frames);
+    }
+
     [Theory]
     [InlineData(SecondaryMotionOptions.Skirt)]
     [InlineData(SecondaryMotionOptions.Tail)]

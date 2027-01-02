@@ -29,7 +29,7 @@ public static class SecondaryMotionBaker
 
     public static Result Bake(
         IReadOnlyList<string?> names, IReadOnlyList<short> parents, IReadOnlyList<Pose> referencePose,
-        short[] tracks, Pose[] frames, int frameCount, float duration, SecondaryMotionOptions options)
+        short[] tracks, Pose[] frames, int frameCount, float duration, SecondaryMotionOptions options, bool loop = false)
     {
         Result Unchanged() => new(tracks, frames, [], []);
         if (options == SecondaryMotionOptions.None || frameCount < 3 || duration <= 0 || !float.IsFinite(duration))
@@ -49,6 +49,7 @@ public static class SecondaryMotionBaker
         var slots = new Dictionary<int, int>();
         for (int i = 0; i < tracks.Length; i++) if (tracks[i] >= 0) slots[tracks[i]] = i;
         var candidates = FindCandidates(names, parents, order, restWorld, options);
+        var closedLoop = loop && HasClosedPose(frames, tracks.Length, frameCount);
         if (candidates.Count == 0) return Unchanged();
 
         // Temporary candidate channels carry native target rest values only when the real clip
@@ -149,18 +150,15 @@ public static class SecondaryMotionBaker
             float limit = length * MathF.Tan(maxAngle);
             int substeps = Math.Max(1, (int)MathF.Ceiling(dt / (1f / 120f)));
             float subdt = dt / substeps;
-            for (var frame = 1; frame < frameCount - 1; frame++)
+            Vector3 Drive(int frame, int previous, int next)
             {
-                var acceleration = (tips[frame + 1] - 2f * tips[frame] + tips[frame - 1]) / (dt * dt);
+                var acceleration = (tips[next] - 2f * tips[frame] + tips[previous]) / (dt * dt);
                 // Limit impulses from low-rate or discontinuous source keys before integration.
                 acceleration = ClampLength(acceleration, 120f * length);
                 var drive = -acceleration * (candidate.Kind == SecondaryMotionOptions.Tail ? 0.75f : 0.45f)
                     + ClampLength(legPush[frame], limit) * (omega * omega);
                 if (candidate.Kind == SecondaryMotionOptions.Tail)
                 {
-                    // The native rest curve is the gravity-equilibrated shape. The change in
-                    // transverse gravitational load as the tail turns drives extra sag, without
-                    // applying a constant invented force to the stationary rest pose.
                     var g = new Vector3(0, -9.81f, 0);
                     var restDirection = Vector3.Normalize(restTip - restWorld[idx].Position);
                     var currentDirection = Vector3.Normalize(tips[frame] - pivots[frame]);
@@ -168,6 +166,10 @@ public static class SecondaryMotionBaker
                         drive += 0.35f * ((g - Vector3.Dot(g, currentDirection) * currentDirection)
                             - (g - Vector3.Dot(g, restDirection) * restDirection));
                 }
+                return drive;
+            }
+            void Integrate(Vector3 drive)
+            {
                 for (var sub = 0; sub < substeps; sub++)
                 {
                     velocity += (drive - omega * omega * offset - damping * velocity) * subdt;
@@ -175,16 +177,57 @@ public static class SecondaryMotionBaker
                     if (offset.LengthSquared() > limit * limit)
                     {
                         offset = ClampLength(offset, limit);
-                        // Prevent windup while limited at the angular joint stop.
                         float along = Vector3.Dot(velocity, offset);
                         if (along > 0) velocity -= offset * (along / offset.LengthSquared());
                     }
                 }
-                // Smoothly return to authored endpoints (zero generated angular displacement
-                // and zero slope). Closed source loops remain closed and transitions gain no pop.
-                float edge = MathF.Min(frame, frameCount - 1 - frame) / MathF.Max(1f, (frameCount - 1) * 0.12f);
-                float e = Math.Clamp(edge, 0f, 1f);
-                float envelope = e * e * (3f - 2f * e);
+            }
+
+            Vector3[]? cycle = null;
+            if (closedLoop)
+            {
+                // The final sample duplicates the first authored pose. Integrate a circular
+                // acceleration field and warm the spring to periodic equilibrium, rather than
+                // forcing it to rest at the start of every dance repetition.
+                var count = frameCount - 1;
+                var drives = new Vector3[count];
+                for (var frame = 0; frame < count; frame++)
+                    drives[frame] = Drive(frame, (frame + count - 1) % count, (frame + 1) % count);
+                var tolerance = MathF.Max(1e-7f, length * 1e-5f);
+                for (var warm = 0; warm < 64; warm++)
+                {
+                    var previousOffset = offset; var previousVelocity = velocity;
+                    foreach (var drive in drives) Integrate(drive);
+                    if (warm >= 1 && Vector3.Distance(offset, previousOffset) <= tolerance
+                        && Vector3.Distance(velocity, previousVelocity) <= tolerance * omega) break;
+                }
+                cycle = new Vector3[frameCount];
+                for (var frame = 0; frame < count; frame++)
+                {
+                    Integrate(drives[frame]);
+                    cycle[frame] = offset;
+                }
+                cycle[^1] = cycle[0];
+            }
+
+            // Non-loop clips preserve authored endpoints and transition timing.
+            var firstFrame = closedLoop ? 0 : 1;
+            var lastFrame = closedLoop ? frameCount : frameCount - 1;
+            for (var frame = firstFrame; frame < lastFrame; frame++)
+            {
+                float envelope;
+                if (cycle is not null)
+                {
+                    offset = cycle[frame];
+                    envelope = 1f;
+                }
+                else
+                {
+                    Integrate(Drive(frame, frame - 1, frame + 1));
+                    float edge = MathF.Min(frame, frameCount - 1 - frame) / MathF.Max(1f, (frameCount - 1) * 0.12f);
+                    float e = Math.Clamp(edge, 0f, 1f);
+                    envelope = e * e * (3f - 2f * e);
+                }
                 var from = tips[frame] - pivots[frame];
                 if (from.LengthSquared() < 1e-10f) continue;
                 var localFrom = Vector3.Transform(from, Quaternion.Inverse(rotations[frame]));
@@ -216,6 +259,20 @@ public static class SecondaryMotionBaker
         var outputSlots = selected.Select((bone, slot) => (bone, slot)).Where(x => x.bone >= 0).ToDictionary(x => x.bone, x => x.slot);
         return new Result(selected.Select(static x => checked((short)x)).ToArray(), output,
             changedSkirt.Select(x => outputSlots[x]).ToArray(), changedTail.Select(x => outputSlots[x]).ToArray());
+    }
+
+    private static bool HasClosedPose(Pose[] samples, int width, int frameCount)
+    {
+        for (var track = 0; track < width; track++)
+        {
+            var a = samples[track];
+            var b = samples[(frameCount - 1) * width + track];
+            if (Vector3.DistanceSquared(a.Translation, b.Translation) > 1e-8f
+                || Vector3.DistanceSquared(a.Scale, b.Scale) > 1e-8f
+                || MathF.Abs(Quaternion.Dot(Normalize(a.Rotation), Normalize(b.Rotation))) < 0.999999f)
+                return false;
+        }
+        return true;
     }
 
     /// <summary>Determine which requested chains actually exist and have measurable native segments.</summary>

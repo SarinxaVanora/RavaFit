@@ -83,6 +83,115 @@ public static partial class AnimationPathPlan
         return result;
     }
 
+    public static bool IsStartup(string path) => Normalize(path).EndsWith("_start.pap", StringComparison.Ordinal);
+    public static bool IsLoop(string path) => Normalize(path).EndsWith("_loop.pap", StringComparison.Ordinal);
+
+    /// <summary>Startup can be omitted only when a real continuing animation is present.</summary>
+    public static string[] SelectSourcePhases(IEnumerable<string> paths, bool ignoreStartup)
+    {
+        var source = paths.Select(Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (!ignoreStartup || !source.Any(IsStartup)) return source;
+        var loops = source.Where(IsLoop).ToArray();
+        if (loops.Length == 0)
+            throw new InvalidDataException("This animation has no continuing movement to port without its startup.");
+        return loops;
+    }
+
+    /// <summary>Match the selected animation's actual phases against a complete named destination.
+    /// Extra destination phases are not overwritten; a source startup can only replace a startup.
+    /// A loop-only source may replace a loop even when the destination has its own startup.
+    /// Multiple possible matching PAPs are never resolved by arbitrary enumeration order.</summary>
+    public static IReadOnlyDictionary<string, string> BuildFamily(
+        IEnumerable<string> sourcePaths, string sourceRace, string targetRace,
+        IEnumerable<string>? explicitTargetPaths = null, bool ignoreStartup = false,
+        Func<string, bool>? exists = null, bool requireLoopDestination = false)
+    {
+        var sources = SelectSourcePhases(sourcePaths, ignoreStartup);
+        if (explicitTargetPaths is null)
+        {
+            var same = Build(sources, sourceRace, targetRace, null, exists);
+            if (requireLoopDestination && !same.Values.Any(IsLoop))
+                throw new InvalidDataException("Choose an animation that repeats in the game.");
+            return same;
+        }
+        var targets = explicitTargetPaths.Select(Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (requireLoopDestination && !sources.Any(IsLoop))
+            targets = targets.Where(IsLoop).ToArray();
+        if (sources.Length == 0 || sources.Any(path => RaceCode(path) != sourceRace)
+            || targets.Length == 0 || targets.Any(path => RaceCode(path) != targetRace))
+            throw new InvalidDataException("The selected animation has no compatible source or destination.");
+        var available = targets.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var source in sources)
+        {
+            var exact = RewriteRace(source, targetRace);
+            if (available.Remove(exact)) result[source] = exact;
+        }
+        foreach (var source in sources.Where(path => !result.ContainsKey(path))
+            .OrderBy(path => Phase(path).EndsWith(":single", StringComparison.Ordinal) ? 1 : 0))
+        {
+            var candidates = available.Where(path => MatchFamilyPhase(source, path)).ToArray();
+            var exactPhase = candidates.Where(path => Phase(source) == Phase(path)).ToArray();
+            if (exactPhase.Length > 0) candidates = exactPhase;
+            // Prefer the same resident/job directory when several roles share a phase.
+            var sameRoot = candidates.Where(path => FamilyRoot(source) == FamilyRoot(path)).ToArray();
+            if (sameRoot.Length > 0) candidates = sameRoot;
+            if (candidates.Length != 1)
+                throw new InvalidDataException("The destination cannot match every part of the selected animation unambiguously.");
+            result[source] = candidates[0];
+            available.Remove(candidates[0]);
+        }
+        if (exists is not null && result.Values.Any(path => !exists(path)))
+            throw new FileNotFoundException("A required destination animation is not available.");
+        if (requireLoopDestination && !result.Values.Any(IsLoop))
+            throw new InvalidDataException("Choose an animation that repeats in the game.");
+        return result;
+    }
+
+    public static IReadOnlyDictionary<string, string>? TryBuildFamily(
+        IEnumerable<string> sourcePaths, string sourceRace, string targetRace,
+        IEnumerable<string>? explicitTargetPaths, bool ignoreStartup, out string reason,
+        Func<string, bool>? exists = null, Action<string, string>? validatePair = null, bool requireLoopDestination = false)
+    {
+        try
+        {
+            var plan = BuildFamily(sourcePaths, sourceRace, targetRace, explicitTargetPaths, ignoreStartup, exists, requireLoopDestination);
+            if (validatePair is not null)
+                foreach (var pair in plan) validatePair(pair.Key, pair.Value);
+            reason = string.Empty;
+            return plan;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            reason = ex.Message;
+            return null;
+        }
+    }
+
+    public static string FamilyKey(string path)
+    {
+        var name = Normalize(path);
+        var relative = PlayerPapRegex().Match(name).Groups["relative"].Value;
+        foreach (var phase in new[] { "_start.pap", "_loop.pap", "_end.pap", "_stop.pap" })
+            if (relative.EndsWith(phase, StringComparison.Ordinal)) return relative[..^phase.Length];
+        return relative;
+    }
+
+    private static string FamilyRoot(string path)
+        => PlayerPapRegex().Match(Normalize(path)).Groups["relative"].Value.Split('/')[0];
+
+    private static bool MatchFamilyPhase(string source, string target)
+    {
+        if (PathRole(source) != PathRole(target)) return false;
+        var sourcePhase = Phase(source);
+        var targetPhase = Phase(target);
+        if (sourcePhase == targetPhase) return true;
+        // A single authored motion can replace a continuing loop, but cannot
+        // be silently installed as only the startup or ending of an emote.
+        return sourcePhase.EndsWith(":single", StringComparison.Ordinal)
+            && targetPhase.EndsWith(":loop", StringComparison.Ordinal);
+    }
+
     /// <summary>Use the same redirect and optional PAP compatibility rules when presenting choices
     /// and when converting. An incompatible candidate is not an exceptional UI event.</summary>
     public static IReadOnlyDictionary<string, string>? TryBuildCompatible(

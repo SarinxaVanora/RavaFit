@@ -16,8 +16,9 @@ using RavaFit.Core.Skeletons;
 
 namespace RavaFit.Services.Animation;
 
-internal sealed class AnimationSkeletonService
+internal sealed partial class AnimationSkeletonService
 {
+    public const string AutomaticChoiceId = "automatic";
     public const string StandardChoiceId = SkeletonLibrary.Vanilla;
     public const string CurrentChoiceId = "current";
 
