@@ -132,3 +132,108 @@ def test_sparse_native_compound_pose_is_exact_dense_einsum():
     expected=np.einsum('vj,jni->vni',w,mat)
     assert np.array_equal(blend_native_matrices(w,mat),expected)
     assert np.array_equal(posed_native(v,w,('compound',mat)),np.einsum('vni,vi->vn',expected,np.c_[v,np.ones(len(v))])[:,:3])
+
+def test_quick_rest_repair_reuses_exact_source_and_baseline_across_retries(monkeypatch):
+    """Reuse immutable rest images/baseline, never a modified candidate's image."""
+    from lobofit import native_motion_visibility as mv
+    source=np.array([[-.05,-.05,-.004],[.1,-.05,.02],[-.05,.1,.02]],np.float32)
+    candidate=source.copy();candidate[0,2]=.0003
+    f=np.array([[0,1,2]]);w=np.ones((3,1));key=('m','mesh')
+    domains={key:dict(V=source,Q=source.copy(),F=f,WS=w,WT=w,joint_names=['j'])}
+    skin=np.array([[-.1,-.1,0.],[.2,-.1,0.],[-.1,.2,0.]],np.float32)
+    body={'m':(skin,f,w.copy())}
+    pose=('j',np.zeros(3),[0],np.eye(3),np.zeros(3))
+    move=('j',np.zeros(3),[0],np.eye(3),np.array([0.,.025,0.]))
+    poses=[(pose,pose),(move,move)]
+    kw=dict(size=64,max_rounds=1,strict=True,selected_probes=[0,1],source_visibility_at_rest=True)
+    context={};calls=[];real=mv.crossed_domains
+    def counted(*args):calls.append(1);return real(*args)
+    monkeypatch.setattr(mv,'crossed_domains',counted)
+    def run(cache, fixed=False, target=None):
+        return mv.guard(domains,{},poses,body,body if target is None else target,body,body,None,lambda _:1,
+            shared_context=cache,position_proposed={key:candidate},allow_neutral_motion=True,contact_raster_margin=fixed,**kw)
+    q,r=run(context)
+    rest=context['repair_rest_frames']
+    assert set(rest)==set(range(0,360,60))
+    assert set(context['repair_baselines'])=={0,1}
+    calls.clear();q2,r2=run(context,True);reused=len(calls)
+    assert context['repair_rest_frames'] is rest
+    calls.clear();q3,r3=run({},True);fresh=len(calls)
+    assert r2==r3 and reused<fresh
+    assert set(q2)==set(q3)
+    for k in q2:np.testing.assert_array_equal(q2[k],q3[k])
+    # Reference uses separate mappings so the exact-repair fast path cannot
+    # trigger. Keep the same meshes and probes; output and report must agree.
+    q4,r4=run({},False,dict(body))
+    assert r==r4 and set(q)==set(q4)
+    for k in q:np.testing.assert_array_equal(q[k],q4[k])
+
+
+def test_fixed_original_camera_projection_is_bit_identical():
+    from lobofit import native_motion_visibility as mv
+    rng=np.random.default_rng(381)
+    for dtype in (np.float32,np.float64):
+        t=rng.normal(size=(101,3,3)).astype(dtype)
+        for angle in range(0,360,60):
+            xy,d,frame=mv._projection(t,angle,64)
+            xy2,d2,_=mv._projection(t,angle,64,frame=frame)
+            np.testing.assert_array_equal(xy,xy2)
+            np.testing.assert_array_equal(d,d2)
+            np.testing.assert_array_equal(mv.raster(xy,t@d,64,64),mv.raster(xy2,t@d2,64,64))
+
+
+def test_changed_pose_face_queries_equal_complete_native_crossing_sets():
+    from lobofit import native_motion_visibility as mv
+    from surface_distance import crossings,crossed_faces
+    rng=np.random.default_rng(16328);k=('m','one');j=('m','two')
+    for iteration in range(20):
+        a=rng.normal(size=(31,3,3));b=rng.normal(size=(37,3,3));skin=rng.normal(size=(39,3,3))
+        a[0]=a[0,0]
+        aa=a.copy();bb=b.copy()
+        aa[1:4]+=rng.normal(size=(3,1,3))*.1
+        if iteration%2:bb[4:7]+=rng.normal(size=(3,1,3))*.1
+        if iteration%3==0:aa[0]+=.01
+        old_pairs=set(map(tuple,crossings(a,b,stable_order=False)))
+        new_pairs=set(map(tuple,crossings(aa,bb,stable_order=False)))
+        assert mv.refresh_layer_crossings(aa,bb,a,b,old_pairs)==new_pairs
+        old={k:set(crossed_faces(a,skin)),j:set(crossed_faces(b,skin))}
+        new={k:set(crossed_faces(aa,skin)),j:set(crossed_faces(bb,skin))}
+        assert mv.refresh_body_crossings({k:aa,j:bb},{k:a,j:b},{'m':skin},[k,j],old)==new
+
+
+def test_projection_scalar_channels_preserve_original_pixels_and_camera():
+    from lobofit import native_motion_visibility as mv
+    def original(t,angle,size,frame=None):
+        if frame is None:
+            th=np.deg2rad(angle);right=np.array([np.cos(th),0,np.sin(th)]);d=np.array([-np.sin(th),0,np.cos(th)])
+            xy=np.stack([t@right,t[:,:,1]],2);center=(xy.min((0,1))+xy.max((0,1)))/2
+            scale=min(size*.93/max(np.ptp(xy[:,:,0]),1e-9),size*.93/max(np.ptp(xy[:,:,1]),1e-9))
+            frame=(right,d,center,scale)
+        else:
+            right,d,center,scale=frame;xy=np.stack([t@right,t[:,:,1]],2)
+        xy=(xy-center)*scale;xy[:,:,0]+=size/2;xy[:,:,1]=size/2-xy[:,:,1]
+        return xy,d,frame
+    rng=np.random.default_rng(709192)
+    samples=[
+        rng.normal(size=(301,3,3)),
+        rng.normal(size=(1,3,3)),
+        np.zeros((2,3,3)),
+        np.array([[[-.2,0.,0.],[0.,0.,0.],[.2,0.,0.]]]),
+        np.array([[[0.,-0.,0.],[-0.,0.,-0.],[0.,-0.,0.]]]),
+        np.array([[[0.,0.,0.],[.2,.2,0.],[.2,0.,0.]],[[0.,0.,0.],[.2,.2,0.],[.2,0.,0.]]]),
+        rng.normal(size=(32,3,3))*1e-15,
+    ]
+    def bits(a,b):
+        a,b=np.asarray(a),np.asarray(b)
+        assert a.dtype==b.dtype and a.shape==b.shape
+        assert a.tobytes()==b.tobytes()
+    for sample in samples:
+        for dtype in (np.float32,np.float64):
+            t=sample.astype(dtype)
+            for angle in (0,1,60,90,120,180,240,270,300):
+                for camera in (None,original(t,angle,64)[2]):
+                    xy,d,frame=original(t,angle,64,camera)
+                    q,e,other=mv._projection(t,angle,64,camera)
+                    bits(xy,q);bits(d,e)
+                    for a,b in zip(frame,other):bits(a,b)
+                    np.testing.assert_array_equal(mv.raster(xy,t@d,64,64),mv.raster(q,t@e,64,64))

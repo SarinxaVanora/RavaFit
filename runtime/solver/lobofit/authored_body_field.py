@@ -35,6 +35,7 @@ class AuthoredBodyField:
 
     def predict(self, vertices, detail):
         v=np.asarray(vertices,dtype=np.float32)
+        if self.smooth is None:raise ValueError("This body field contains control pairs only")
         raw=self.smooth(v).astype(np.float32)
         rw=source_region_weights(v,self.source)
         affine=np.zeros_like(raw,dtype=float);mass=np.zeros(len(v))
@@ -49,7 +50,7 @@ class AuthoredBodyField:
         return (base+float(detail)*(raw-base)).astype(np.float32)
 
 
-def build(source,target,progress=None):
+def build(source,target,progress=None,*,control_only=False):
     """Reproduce body controls from actual filtered body surfaces and rig."""
     def emit(message):
         if progress is not None:progress(message)
@@ -83,7 +84,12 @@ def build(source,target,progress=None):
         err.append(np.linalg.norm(pred-qq[i]))
     err=np.asarray(err);keep=err<max(.007,np.quantile(err,.92));pp=pp[keep];qq=qq[keep]
     if len(pp)<20:raise ValueError("Insufficient robust native body controls")
-    smooth=RBFInterpolator(pp,qq,kernel='thin_plate_spline',smoothing=.001,degree=1)
+    # The unified driver uses the certified controls to construct its own
+    # coherent body spline; it never consumes this old predictor. Preserve
+    # all controls, regional support and report evidence without building an
+    # unused dense thin-plate interpolation system. Other predictor callers
+    # retain the original behavior.
+    smooth=None if control_only else RBFInterpolator(pp,qq,kernel='thin_plate_spline',smoothing=.001,degree=1)
     rw=source_region_weights(pp,source);regional=[]
     for k in range(rw.shape[1]):
         ww=rw[:,k];use=ww>.05

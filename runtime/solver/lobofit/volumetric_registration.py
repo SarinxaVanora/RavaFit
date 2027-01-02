@@ -10,6 +10,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 import open3d as o3d
+from .lattice_index import lattice_indices,stencil_csr
 
 def scene(v,f):
     s=o3d.t.geometry.RaycastingScene()
@@ -43,8 +44,8 @@ def grid(points,h,return_evaluator=False):
        for k in range(4):
         keys.append((ij+np.array([i-1,j-1,k-1]))@stride)
         weights.append(basis[:,0,i]*basis[:,1,j]*basis[:,2,k])
-    keys=np.asarray(keys).T;w=np.asarray(weights).T;nodes=np.unique(keys);N=len(nodes)
-    B=sparse.csr_matrix((w.ravel(),(np.repeat(np.arange(len(points)),64),np.searchsorted(nodes,keys).ravel())),shape=(len(points),N))
+    keys=np.asarray(keys).T;w=np.asarray(weights).T;nodes,compact=lattice_indices(keys);N=len(nodes)
+    B=stencil_csr(w,compact,(len(points),N))
     coord=np.column_stack(np.unravel_index(nodes,tuple(dims)))
     def differences(order):
         rows=[];cols=[];vals=[];count=0

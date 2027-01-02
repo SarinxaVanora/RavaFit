@@ -49,15 +49,75 @@ def crossed_domains(geometry, skin, keys):
     return result
 
 
+def _usable_patch(tri):
+    # The complete crossing query refuses wholly degenerate first surfaces.
+    # A small selected patch can be wholly degenerate even when its original
+    # complete domain was valid; in that case retain the original full query.
+    return np.any(np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]))
+
+
+def refresh_body_crossings(geometry,before,skin,keys,baseline):
+    # Exact crossing IDs: unchanged posed triangles retain their witnesses.
+    queries={};maps={};result={}
+    for k in keys:
+        if k[0] not in skin:continue
+        prior=baseline.get(k)
+        if prior is not None:
+            changed=np.flatnonzero(np.any(geometry[k]!=before[k],axis=(1,2)))
+            if not len(changed):
+                result[k]=prior
+                continue
+            if len(changed)*2<len(geometry[k]) and _usable_patch(geometry[k][changed]):
+                queries[k]=geometry[k][changed];maps[k]=changed
+                result[k]=prior.difference(changed.tolist())
+                continue
+        queries[k]=geometry[k]
+    for k,hits in crossed_domains(queries,skin,queries).items():
+        if k in maps:
+            result[k].update(int(maps[k][i]) for i in hits)
+        else:result[k]=hits
+    return result
+
+
+def refresh_layer_crossings(a,b,old_a,old_b,prior):
+    # Retain exact old pairs between unchanged triangles; query both moved classes.
+    ca=np.any(a!=old_a,axis=(1,2));cb=np.any(b!=old_b,axis=(1,2))
+    ia=np.flatnonzero(ca);ib=np.flatnonzero(cb)
+    if not len(ia) and not len(ib):return prior
+    # A large change or a wholly degenerate query patch is better handled
+    # by the full existing predicate, preserving its validity semantics.
+    if (len(ia)+len(ib))*2>=len(a)+len(b) or (len(ia) and not _usable_patch(a[ia])) or (len(ib) and not _usable_patch(b[ib])):
+        return set(map(tuple,crossings(a,b,stable_order=False).tolist()))
+    result={(i,j)for i,j in prior if not ca[i] and not cb[j]}
+    if len(ia):result.update((int(ia[i]),int(j))for i,j in crossings(a[ia],b,stable_order=False))
+    # Transverse intersection is symmetric (_cuts in either direction).
+    # Query the changed second-surface triangles against full A, avoiding
+    # a new BVH for an arbitrarily sliced target. Discard moved/moved pairs
+    # already covered by the first query. Output remains original face IDs.
+    if len(ib):result.update((int(i),int(ib[j]))for j,i in crossings(b[ib],a,stable_order=False) if not ca[i])
+    return result
+
+
 def _projection(t,angle,size,frame=None):
+    # Keep the original matmul and all floating-point arithmetic. Reduce the
+    # horizontal/vertical coordinates separately: a strided two-channel
+    # axis reduction visits every vertex twice, and the old ptp repeated
+    # both extrema a second time. The independent min/max values are the
+    # same, but do not require building a temporary interleaved scene.
     if frame is None:
         th=np.deg2rad(angle);right=np.array([np.cos(th),0,np.sin(th)]);d=np.array([-np.sin(th),0,np.cos(th)])
-        xy=np.stack([t@right,t[:,:,1]],2);center=(xy.min((0,1))+xy.max((0,1)))/2
-        scale=min(size*.93/max(np.ptp(xy[:,:,0]),1e-9),size*.93/max(np.ptp(xy[:,:,1]),1e-9))
+        x=t@right;y=np.asarray(t[:,:,1],dtype=x.dtype)
+        xmin,xmax=x.min(),x.max();ymin,ymax=y.min(),y.max()
+        center=(np.array([xmin,ymin])+np.array([xmax,ymax]))/2
+        scale=min(size*.93/max(xmax-xmin,1e-9),size*.93/max(ymax-ymin,1e-9))
         frame=(right,d,center,scale)
     else:
-        right,d,center,scale=frame;xy=np.stack([t@right,t[:,:,1]],2)
-    xy=(xy-center)*scale;xy[:,:,0]+=size/2;xy[:,:,1]=size/2-xy[:,:,1]
+        right,d,center,scale=frame;x=t@right;y=np.asarray(t[:,:,1],dtype=x.dtype)
+    # Same subtract, multiply and viewport translation as before, now
+    # writing the final projection once instead of stacking and rebuilding.
+    xy=np.empty(x.shape+(2,),dtype=x.dtype)
+    xy[:,:,0]=(x-center[0])*scale+size/2
+    xy[:,:,1]=size/2-(y-center[1])*scale
     return xy,d,frame
 
 
@@ -249,6 +309,8 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
     # and valid pose basis. Share only exact immutable authority; candidate
     # baseline visibility is always recomputed for every new weight field.
     context=shared_context if shared_context is not None else {}
+    exact_rest_repair=(source_visibility_at_rest and source_skin is target_skin and
+                       retained_source is retained_target)
     source_identity=(tuple((k,id(domains[k]['V']),id(domains[k]['F']),id(domains[k]['WS']),tuple(domains[k]['joint_names'])) for k in keys),
                      tuple(id(p)for p in poses),tuple(id(part)for part in retained_source.values()),size,source_visibility_at_rest)
     identity=(source_identity,tuple((k,id(domains[k]['Q']))for k in keys),
@@ -277,6 +339,41 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
     # are retained across passes; the bounded source ID cache is ~44 MiB
     # for 28 probes at 256 pixels and six directions.
     source_frames=context.setdefault('source_frames',{});source_frame_bytes=context.get('source_frame_bytes',0);baseline_cache={};authority_cache=context.setdefault('authority_cache',{});frame_lock=Lock()
+    rest_frames=None;repair_baselines={};combined_skin_owner=None
+    if exact_rest_repair:
+        # The reference is the full, unchanged REST scene for every pose.
+        # Project and rasterize its six views once, retaining their exact
+        # barycentric lookup coordinates instead of 44 copies of the same
+        # pixels. The arrays are read-only throughout this repair.
+        rest_frames=context.get('repair_rest_frames')
+        if rest_frames is None:
+            sv,sf,_=all_s
+            rest_scene=np.vstack([*(domains[k]['V'][domains[k]['F']]for k in keys),sv[sf]])
+            rest_frames={}
+            for ang in angles:
+                xy,d,_=_projection(rest_scene,float(ang),size)
+                ids=raster(xy,rest_scene@d,size,size).astype(np.int32)
+                rest_frames[ang]=(ids,xy,d)
+            if sum(sum(a.nbytes for a in view) for view in rest_frames.values())<=64*1024**2:
+                context['repair_rest_frames']=rest_frames
+        # All retry stages still compare against the same original worn
+        # model. Candidate results must never overwrite the baseline. A
+        # fixed-camera repair uses the *baseline's own* projection, so its
+        # before image is identical to the ordinary camera before image.
+        if context.get('repair_baseline_identity')!=identity[:-1]:
+            context['repair_baseline_identity']=identity[:-1]
+            context['repair_baselines']={}
+            context['repair_baseline_estimates']={}
+        repair_baselines=context.setdefault('repair_baselines',{})
+        repair_baseline_estimates=context.setdefault('repair_baseline_estimates',{})
+        # The per-slot target anatomy is normally the same combined skin
+        # already assembled for the picture. Prove exact array equality
+        # once, then avoid posing this identical anatomy twice per probe.
+        for m in source_skin:
+            ta=target_skin.get(m)
+            if ta is not None and all(np.array_equal(a,b) for a,b in zip(ta,all_t)):
+                combined_skin_owner=m
+                break
     # The preceding accepted motion stage already measured this exact
     # target field. Reuse its immutable result only when all posed vertex
     # bytes and the whole-scene authority match, with the same witness mode.
@@ -327,10 +424,10 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
         return result
     def pose_measure(index,a,b,fields):
         nonlocal source_frame_bytes
-        sourceV={k:posed_native(domains[k]['V'],domains[k]['WS'],a)for k in keys}
+        sourceV=None if exact_rest_repair else {k:posed_native(domains[k]['V'],domains[k]['WS'],a)for k in keys}
         oldV={k:posed_native(domains[k]['Q'],baseline[k],b)for k in keys}
         newV={k:posed_native(position(k),fields[k],b)if k in fields else oldV[k]for k in keys}
-        source={k:v[domains[k]['F']]for k,v in sourceV.items()}
+        source=None if sourceV is None else {k:v[domains[k]['F']]for k,v in sourceV.items()}
         before={k:v[domains[k]['F']]for k,v in oldV.items()}
         after={k:v[domains[k]['F']]for k,v in newV.items()}
         changed={k for k in fields if not np.array_equal(before[k],after[k])}
@@ -362,10 +459,11 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                 q,g,y=ta;tpose_cache[id(ta)]=posed_native(q,y,b)[g]
             ts[m]=tpose_cache[id(ta)]
         sv,sf,sw=all_s;tv,tf,tw=all_t
-        source_scene=(np.vstack([*(domains[k]['V'][domains[k]['F']]for k in keys),sv[sf]])
+        source_scene=(None if exact_rest_repair else
+                      np.vstack([*(domains[k]['V'][domains[k]['F']]for k in keys),sv[sf]])
                       if source_visibility_at_rest else
                       np.vstack([np.vstack(list(source.values())),posed_native(sv,sw,a)[sf]]))
-        skin=posed_native(tv,tw,b)[tf]
+        skin=ts[combined_skin_owner] if combined_skin_owner is not None else posed_native(tv,tw,b)[tf]
         if body_auth is None:
             # A source face crossing skin somewhere is not permission for
             # its *originally visible* part to disappear into target skin.
@@ -377,17 +475,19 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             body_auth={k:set() for k in relevant if k in body_domains}
             auth={(k,j):set() for k,j in combinations(keys,2) if k in relevant or j in relevant}
             authority_cache[index]=(relevant,body_auth,auth)
-        frames={}
-        for ang in angles:
-            ck=(index,ang);cached=source_frames.get(ck)
-            if cached is None:
-                xy,d,frame=_projection(source_scene,float(ang),size);ids=raster(xy,source_scene@d,size,size).astype(np.int32)
-                with frame_lock:
-                    if source_frame_bytes+ids.nbytes<=64*1024**2:
-                        source_frames[ck]=(ids,frame);source_frame_bytes+=ids.nbytes;context['source_frame_bytes']=source_frame_bytes
-            else:
-                ids,frame=cached;xy,d,_=_projection(source_scene,float(ang),size,frame=frame)
-            frames[ang]=(ids,xy,d)
+        frames=rest_frames
+        if frames is None:
+            frames={}
+            for ang in angles:
+                ck=(index,ang);cached=source_frames.get(ck)
+                if cached is None:
+                    xy,d,frame=_projection(source_scene,float(ang),size);ids=raster(xy,source_scene@d,size,size).astype(np.int32)
+                    with frame_lock:
+                        if source_frame_bytes+ids.nbytes<=64*1024**2:
+                            source_frames[ck]=(ids,frame);source_frame_bytes+=ids.nbytes;context['source_frame_bytes']=source_frame_bytes
+                else:
+                    ids,frame=cached;xy,d,_=_projection(source_scene,float(ang),size,frame=frame)
+                frames[ang]=(ids,xy,d)
         values={};signature=tuple((k,signatures[k])for k in sorted(signatures))
         # The preceding stage's final candidate becomes this stage's
         # baseline. Exact posed bytes, not a weight-version heuristic,
@@ -396,7 +496,8 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
             h=blake2b(digest_size=32)
             for k in keys:h.update(np.ascontiguousarray(vertices[k]).view(np.uint8))
             return h.digest()
-        prior=target_frames.get(index)
+        prior=repair_baselines.get(index) if exact_rest_repair else None
+        if prior is None:prior=target_frames.get(index)
         if index not in baseline_cache and prior is not None and prior[0]==scene_key(oldV):
             if not (collect_witness and not changed and not prior[1]):
                 baseline_cache[index]=prior[2]
@@ -468,7 +569,11 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                     if version==-1 and (index,k) in body_before_cache:continue
                     hit=body_after_cache.get((index,k))
                     if hit is None or hit[0]!=version:missing.append(k)
-                for k,raw in crossed_domains(geometry,ts,missing).items():
+                if exact_rest_repair:
+                    hits=refresh_body_crossings(geometry,before,ts,missing,
+                        {k:body_before_cache[index,k] for k in missing if (index,k) in body_before_cache})
+                else:hits=crossed_domains(geometry,ts,missing)
+                for k,raw in hits.items():
                     version=signatures[k] if k in changed else -1
                     body_after_cache[index,k]=(version,raw-body_auth[k])
             for k in body_auth:
@@ -489,7 +594,10 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                     cached=layer_after_cache.get(key)
                     if cached is not None and cached[0]==version:hits=cached[1]
                     else:
-                        hits=(set(map(tuple,crossings(geometry[k],geometry[j],stable_order=False).tolist()))-source_hits) if possible_crossing(box,k,j) else set()
+                        if not possible_crossing(box,k,j):hits=set()
+                        elif exact_rest_repair and key in layer_before_cache:
+                            hits=refresh_layer_crossings(geometry[k],geometry[j],before[k],before[j],layer_before_cache[key])-source_hits
+                        else:hits=set(map(tuple,crossings(geometry[k],geometry[j],stable_order=False).tolist()))-source_hits
                         layer_after_cache[key]=(version,hits)
                 raw_layers[k,j]=hits
                 if not hits:continue
@@ -498,15 +606,25 @@ def guard(domains,proposed,poses,source_skin,target_skin,retained_source,retaine
                 faces.setdefault(k,set()).update(i.tolist());faces.setdefault(j,set()).update(l.tolist())
             with_witness=collect_witness and (mode=="after" or not changed)
             values[mode]=visible(scene,np.asarray(sorted(body),int),faces,pairs,frames,collect=with_witness,fixed_camera=fixed_camera)
-            if mode=="after" or not changed:
+            if mode=="after" or not changed or exact_rest_repair:
                 # Dictionaries own only exact face identities and compact
                 # visibility summaries, not each pose's vertex/triangle arrays.
                 result=values[mode]
                 estimate=(sum(map(len,raw_body.values()))*80+sum(map(len,raw_layers.values()))*160+
                           (len(result['body'])+len(result['layer']))*128+len(result['depth_witnesses'])*768)
-                if estimate<=64*1024**2/max(1,len(selected)):
-                    target_frames[index]=(scene_key(newV if changed else oldV),with_witness,result,raw_body,raw_layers)
-                else:target_frames.pop(index,None)
+                if mode=="before" and exact_rest_repair:
+                    if estimate<=64*1024**2/max(1,len(selected)):
+                        key_digest=scene_key(oldV)
+                        with frame_lock:
+                            cached=repair_baselines.get(index)
+                            if (cached is None or key_digest!=cached[0] or with_witness or not cached[1]) and (
+                                sum(repair_baseline_estimates.values())-repair_baseline_estimates.get(index,0)+estimate<=64*1024**2):
+                                repair_baselines[index]=(key_digest,with_witness,result,raw_body,raw_layers)
+                                repair_baseline_estimates[index]=estimate
+                if mode=="after" or not changed:
+                    if estimate<=64*1024**2/max(1,len(selected)):
+                        target_frames[index]=(scene_key(newV if changed else oldV),with_witness,result,raw_body,raw_layers)
+                    else:target_frames.pop(index,None)
             if mode=="before":baseline_cache[index]=values[mode]
             else:after_visibility_cache[index]=(signature,values[mode])
         if not changed:values["after"]=values["before"]

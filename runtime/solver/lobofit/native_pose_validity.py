@@ -64,7 +64,12 @@ def select(poses,source_skin,target_skin,source_rig,target_rig,source_names,targ
     if not source_skin or not target_skin:return poses,{'status':'missing_native_body','valid':len(poses),'excluded':[]}
     try:
         A=_prepare(source_skin.values(),source_names,source_rig)
-        B=_prepare(target_skin.values(),target_names,target_rig)
+        # Quick correction uses the very same native body on both sides.
+        # The same-body gate deliberately compares target contact to zero,
+        # not the original body contact. Keep the same evidence/thresholds
+        # but do not construct or evaluate redundant source pose severity.
+        B=A if (same_body_repair and source_skin is target_skin and
+                source_names==target_names and source_rig is target_rig) else _prepare(target_skin.values(),target_names,target_rig)
     except (ValueError,KeyError,np.linalg.LinAlgError) as ex:
         return poses,{'status':'unavailable','valid':len(poses),'excluded':[],'reason':str(ex)}
     if A is None or B is None:return poses,{'status':'missing_native_body','valid':len(poses),'excluded':[]}
@@ -83,7 +88,8 @@ def select(poses,source_skin,target_skin,source_rig,target_rig,source_names,targ
     def inspect(row):
         i,(a,b)=row
         if workers>1:set_num_threads(1)
-        old=_severity(A,a);new=_severity(B,b);bad=[]
+        old={} if same_body_repair else _severity(A,a)
+        new=_severity(B,b);bad=[]
         for pair,(ratio,area,n) in new.items():
             prior=0. if same_body_repair else old.get(pair,(0,0,0))[0]
             # Physical affected native surface, normalized by each actual

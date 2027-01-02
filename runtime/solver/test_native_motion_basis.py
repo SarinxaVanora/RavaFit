@@ -58,3 +58,21 @@ def test_whole_native_distal_probes_are_opt_in_and_match_only_real_controls():
     pairs=motion_skin.native_pose_pairs(Rig(a),a,Rig(b),b,distal=True)
     assert {p[0][0]for p in pairs}=={'j_te_l','j_asi_e_r'}
     assert all(p[0][0]==p[1][0]for p in pairs)
+
+
+def test_same_body_validity_does_not_evaluate_unused_source_severity(monkeypatch):
+    from lobofit import native_pose_validity as validity
+    body={'m':object()};rig=object();names=['j'];calls=[]
+    prepared=(object(),)
+    monkeypatch.setattr(validity,'_prepare',lambda *args:(calls.append('prepare'),prepared)[1])
+    def severity(data,probe):
+        assert data is prepared
+        calls.append(probe[0])
+        if probe[0]=='bad':return {('a','b'):(.05,.0005,3)}
+        return {}
+    monkeypatch.setattr(validity,'_severity',severity)
+    poses=[(('unused-source-good',),('good',)),(('unused-source-bad',),('bad',))]
+    passed,report=validity.select(poses,body,body,rig,rig,names,names,pose_workers=1,same_body_repair=True)
+    assert passed==poses[:1] and report['valid']==1
+    assert report['excluded'][0]['body_overlaps'][0]['source_fraction']==0.
+    assert calls==['prepare','good','bad']

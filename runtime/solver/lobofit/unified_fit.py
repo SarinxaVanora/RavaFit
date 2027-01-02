@@ -8,6 +8,7 @@ from scipy import sparse
 from scipy.optimize import minimize
 from surface_distance import closest_surface
 import open3d as o3d
+from .lattice_index import lattice_indices,stencil_csr
 
 def finite_contact_mask(points, host, normals, signs):
     center=host.mean(1)
@@ -58,8 +59,8 @@ def objective(z,emit,motion=None):
         ix.append((ij+np.array([i-1,j-1,k-1]))@stride)
         w.append(b[:,0,i]*b[:,1,j]*b[:,2,k])
      return np.array(ix).T,np.array(w).T
-    keys,w=stencils(ij,u);active=np.unique(keys);N=len(active)
-    B=sparse.csr_matrix((w.ravel(),(np.repeat(np.arange(len(V)),64),np.searchsorted(active,keys).ravel())),shape=(len(V),N))
+    keys,w=stencils(ij,u);active,compact=lattice_indices(keys);N=len(active)
+    B=stencil_csr(w,compact,(len(V),N))
     coord=np.column_stack(np.unravel_index(active,tuple(shape)))
     def diff(order):
      rows=[];cols=[];vals=[];row=0
@@ -83,9 +84,9 @@ def objective(z,emit,motion=None):
      H=.006;lo=gridV[fine_ids].min(0)-3*H
      X=(gridV[fine_ids]-lo)/H;ij=np.floor(X).astype(int);u=X-ij
      shape=ij.max(0)+5;stride=np.array([shape[1]*shape[2],shape[2],1])
-     keys,w=stencils(ij,u);active=np.unique(keys);N=len(active)
+     keys,w=stencils(ij,u);active,compact=lattice_indices(keys);N=len(active)
      coord=np.column_stack(np.unravel_index(active,tuple(shape)))
-     Bfine=sparse.csr_matrix(((w*Anative[fine_ids,None]).ravel(),(np.repeat(fine_ids,64),np.searchsorted(active,keys).ravel())),shape=(len(V),N))
+     Bfine=stencil_csr(w*Anative[fine_ids,None],compact,(len(V),N),rows=fine_ids)
      D,D2=diff(1),diff(2)
      Rfine=.06*sparse.eye(N)+.28*(D.T@D)+.9*(D2.T@D2)
      B=sparse.hstack([oldB,Bfine],format='csr');R=sparse.block_diag([oldR,Rfine],format='csr');N+=oldN
@@ -412,16 +413,17 @@ def objective(z,emit,motion=None):
     from .source_hinge_authority import SourceHingeAuthority
     hinge=SourceHingeAuthority(V,F,face_offsets,ratio) if enable_continuation else None
     for outer in range(8):
-     current=Q+B@C/1000
+     current_delta=B@C
+     current=Q+current_delta/1000
      if hinge is not None:
       hinge_count,hinge_max=hinge.update(current*1000)
-      hinge.linearize(Q*1000,B@C)
+      hinge.linearize(Q*1000,current_delta)
       emit(f"Source material fold active set: {hinge_count} excessive hinges, maximum excess {hinge_max:.1f} deg")
      if motion is not None and outer in (3,6):
-      MP,mpbase=motion.update(current,B@C);mpdual=np.zeros(len(mpbase))
+      MP,mpbase=motion.update(current,current_delta);mpdual=np.zeros(len(mpbase))
      PVOL,vnorm,vbase,vdual,vkeys=volume.update(current,Q)
      emit(f'Native exterior volume active constraints: {len(vkeys)}')
-     initial_vgap=vbase+np.einsum('ij,ij->i',PVOL@(B@C),vnorm)
+     initial_vgap=vbase+np.einsum('ij,ij->i',PVOL@current_delta,vnorm)
      initial_deficit=np.maximum(0.,-initial_vgap)
      initial_rms=float(np.sqrt(np.mean(initial_deficit**2))) if len(initial_deficit) else 0.
      if outer in (0,3,6):
@@ -436,10 +438,11 @@ def objective(z,emit,motion=None):
      # significant intrusion; use true native surface witness, not an envelope.
      qbase=np.einsum('ij,ij->i',Q[ids]-cp,nn)*1000
      tg=target_gap*1000
-     cfacet=PQ+PF@(B@C)/1000
+     facet_delta=PF@current_delta
+     cfacet=PQ+facet_delta/1000
      fpoint,fnormal,_,_,_=closest_surface(cfacet,TN)
      fbase=np.einsum('ij,ij->i',PQ-fpoint,fnormal)*1000
-     fstart=fbase+np.einsum('ij,ij->i',PF@(B@C),fnormal)-fgoal
+     fstart=fbase+np.einsum('ij,ij->i',facet_delta,fnormal)-fgoal
      # Retain only finite local witnesses whose actual target normal has
      # not changed side; a stale multiplier must not pull cloth sideways.
      agree=np.einsum('ij,ij->i',facet_prev_norm,fnormal)>.5
@@ -474,9 +477,10 @@ def objective(z,emit,motion=None):
       local_gap=lq+np.einsum('ij,ij->i',PL@delta,lnorm)
       # Source-contact spacing is a robust penalty with bounded influence.
       # When source pieces intentionally intersect, sign/spacing are kept.
-      lscaled=np.sqrt(1+local_gap*local_gap)-1
+      local_norm=np.sqrt(1+local_gap*local_gap)
+      lscaled=local_norm-1
       local_val=2.5*np.sum(lw*lscaled)
-      local_grad=2.5*lw*local_gap/np.sqrt(1+local_gap*local_gap)
+      local_grad=2.5*lw*local_gap/local_norm
       zneg=np.minimum(zbase+np.einsum('ij,ij->i',PZ@delta,zn),0)
       zweight=4+2*outer
       zval=zweight*np.sum(zw*zneg*zneg)
@@ -552,24 +556,25 @@ def objective(z,emit,motion=None):
       return value,(grad.reshape(N,3)*scaled).ravel()
      res=minimize(scaled_loss,np.zeros(N*3),jac=True,method='L-BFGS-B',options={'maxiter':28,'ftol':1e-8,'maxcor':6})
      C=base_C+res.x.reshape(N,3)*scaled
+     final_delta=B@C
      if hinge is not None:
-      fold_residual=hinge.linear_dual(B@C,Q*1000+B@C)
+      fold_residual=hinge.linear_dual(final_delta,Q*1000+final_delta)
       emit(f"Source material fold residual RMS {fold_residual:.3f} mm")
      if len(active):
-      gap=FB+np.einsum('ij,ij->i',FA@(B@C),FN)
+      gap=FB+np.einsum('ij,ij->i',FA@final_delta,FN)
       facet_dual[active]=np.maximum(0.,FD-facet_rho*gap)
       rr=np.maximum(-gap,0.);rms=float(np.sqrt(np.mean(rr*rr)));initial=float(np.sqrt(np.mean(np.maximum(-fstart[active],0.)**2)))
       emit(f'Deep native facet residual RMS {initial:.3f} to {rms:.3f} mm; max {rr.max(initial=0):.3f} mm')
       if rms>1 and rms>.7*initial:facet_rho=min(facet_rho*1.5,160.)
-     mgap=mbase+np.einsum('ij,ij->i',PM@(B@C),mn)
+     mgap=mbase+np.einsum('ij,ij->i',PM@final_delta,mn)
      dual=np.maximum(0,dual-20*mgap)
      for key,value in zip(active_keys,dual):active_triangles[key]=float(value)
-     vgap=vbase+np.einsum('ij,ij->i',PVOL@(B@C),vnorm)
+     vgap=vbase+np.einsum('ij,ij->i',PVOL@final_delta,vnorm)
      deficit=np.maximum(-vgap,0.)
      residual_rms=float(np.sqrt(np.mean(deficit**2))) if len(deficit) else 0.
      volume.update_dual(vkeys,vgap,vrho)
      if len(mpbase):
-      mpgap=mpbase+MP@(B@C).ravel();mpdual=np.maximum(0,mpdual-mprho*mpgap)
+      mpgap=mpbase+MP@final_delta.ravel();mpdual=np.maximum(0,mpdual-mprho*mpgap)
       r=np.maximum(-mpgap,0);rr=float(np.sqrt(np.mean(r*r)))
       emit(f'Unified native pose residual RMS {rr:.3f} mm; max {r.max(initial=0):.3f} mm; penalty {mprho:g}')
       if rr>.25:mprho=min(mprho*1.5,54.)
@@ -579,9 +584,9 @@ def objective(z,emit,motion=None):
      # their penalty instead of silently accepting persistent penetration.
      if residual_rms>.2 and residual_rms>.75*initial_rms:vrho=min(vrho*2,320.)
 
-     new=Q+B@C/1000
+     new=Q+final_delta/1000
      emit(f'Joint fit iteration {outer+1}: objective {float(res.fun):.4g}, max displacement {np.linalg.norm(new-Q,axis=1).max()*1000:.3f} mm')
-    Qfinal=(Q+B@C/1000).astype('f4')
+    Qfinal=(Q+final_delta/1000).astype('f4')
     result={k:Qfinal[offset[i]:offset[i+1]] for i,k in enumerate(names)}
     return result,dict(driver="unified_anatomical_objective",source_vertices=len(V),field_nodes=N,source_contact_vertices=len(ids),coverage_witnesses=len(ri),layer_pairs=len(a),native_pose_objective=None if motion is None else motion.history)
 
@@ -609,8 +614,8 @@ def smooth_body_map(p,q,V,emit):
             for k in range(4):
                 keys.append((ij+np.array([i-1,j-1,k-1]))@stride)
                 w.append(basis[:,0,i]*basis[:,1,j]*basis[:,2,k])
-    keys=np.asarray(keys).T;w=np.asarray(w).T;active=np.unique(keys);N=len(active)
-    B=sparse.csr_matrix((w.ravel(),(np.repeat(np.arange(len(P)),64),np.searchsorted(active,keys).ravel())),shape=(len(P),N))
+    keys=np.asarray(keys).T;w=np.asarray(w).T;active,compact=lattice_indices(keys);N=len(active)
+    B=stencil_csr(w,compact,(len(P),N))
     Bp=B[:len(p)];Bv=B[len(p):]
     coord=np.column_stack(np.unravel_index(active,tuple(shape)))
     def diff(order):
@@ -643,7 +648,7 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
     from scipy.interpolate import PchipInterpolator
     from scipy.ndimage import gaussian_filter1d
     emit=progress or (lambda m:None)
-    field=build(source,target,emit)
+    field=build(source,target,emit,control_only=True)
     S=source.vertices[source.faces];T=target.vertices[target.faces]
     p,q=field.control_pairs
     from .anatomical_surface_features import align_feature_controls
@@ -689,7 +694,7 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
         return out
     sv,tv=native_meshes(source),native_meshes(target)
     surf=np.vstack([v for v,f in sv])
-    sp_all,sn_all,_,_,_=closest_surface(source_all,S)
+    sp_all,sn_all,sg_all,sd_all,_=closest_surface(source_all,S)
     # Evaluate the SAME body map for garment and original contact frames.
     count=len(source_all)
     queries=np.vstack([source_all,sp_all,sp_all+sn_all*.002])
@@ -716,19 +721,17 @@ def fit_domains(source,target,domains,pose=None,pose_owners=(),progress=None,nat
     source_offsets=np.r_[0,np.cumsum([len(domains[k]['V']) for k in names])]
     for which,(k,n) in enumerate(names.items()):
         v=np.asarray(domains[k]['V'],dtype='f4');f=domains[k]['F']
-        d=field.predict(v,1);pre=closest_surface(v,S)
-        y=np.clip(v[:,1],r[0,0],r[-1,0]);rr=interp(y)
-        ratio=np.ptp(T.reshape(-1,3),axis=0)[1]/np.ptp(S.reshape(-1,3),axis=0)[1]
-        env=np.c_[(v[:,0]-rr[:,1])*rr[:,5]+rr[:,3],rr[:,0]+(v[:,1]-y)*ratio,(v[:,2]-rr[:,2])*rr[:,6]+rr[:,4]]
-        alpha=np.clip((.025-pre[3])/.02,0,1);alpha=alpha**2*(3-2*alpha)
-        prior=smooth_seed[source_offsets[which]:source_offsets[which+1]]
+        # The full-outfit native source witness query above already contains
+        # these exact per-domain vertices in the same order. The discarded
+        # thin-plate/envelope predictions were never part of the seed.
+        local=slice(source_offsets[which],source_offsets[which+1])
+        prior=smooth_seed[local]
         # A small near-skin registration blend retains accurate native
         # correspondence, but the broad continuous prior owns source shape.
         out[k]=prior.astype('f4')
         support[k]=np.zeros(len(v),dtype='f4')
         z[n+'_V']=v;z[n+'_F']=f
-        sp,sn,sg,sd,_=pre
-        local=slice(source_offsets[which],source_offsets[which+1])
+        sp,sg,sd=sp_all[local],sg_all[local],sd_all[local]
         mapped_skin=mapped_skin_all[local]
         tp,tn,_,td,_=closest_surface(mapped_skin,T)
         field_normal=normal_tip_all[local]-mapped_skin
