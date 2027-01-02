@@ -71,6 +71,29 @@ public sealed class ModelPreviewTests
     }
 
     [Fact]
+    public void HairMaskDoesNotCoverCharacterWithOpaqueProxyGeometry()
+    {
+        var hairDefinition=new PreviewMaterialFile("hair.shpk",new Dictionary<PreviewSampler,string>(),[],0,false);
+        var hair=new PreviewMaterial("hair",hairDefinition,new Dictionary<PreviewSampler,PreviewTexture>{
+            [PreviewSampler.Normal]=new(1,1,[255,127,127,0])},Appearance:new(Vector3.One,Vector3.One,Vector3.One));
+        Assert.True(hair.IsResolved);
+        Assert.True(hair.HairCutout);
+        var bodyDefinition=new PreviewMaterialFile("skin.shpk",new Dictionary<PreviewSampler,string>(),[],0,false,
+            ShaderKeys:new Dictionary<uint,uint>{{0x380CAED0u,1u}});
+        var body=new PreviewMaterial("skin",bodyDefinition,new Dictionary<PreviewSampler,PreviewTexture>{
+            [PreviewSampler.Diffuse]=new(1,1,[0,0,255,255]),[PreviewSampler.Normal]=new(1,1,[0,127,127,255])});
+        Assert.False(body.FaceSkin);
+        PreviewMesh Mesh(int id,float depth)=>new(id,[new(-1,-1,depth),new(1,-1,depth),new(0,1,depth)],
+            [Vector3.UnitZ,Vector3.UnitZ,Vector3.UnitZ],[Vector2.Zero,Vector2.UnitX,Vector2.UnitY],[0,1,2],true,true);
+        var camera=new PreviewCamera(Vector3.Zero,1.5f,0,0,1,Vector2.Zero);
+        var empty=new HashSet<int>();
+        var material=new Dictionary<int,PreviewMaterial>{{1,hair},{2,body}};
+        var bodyOnly=ModelPreviewRenderer.Render([Mesh(2,-.1f)],material,camera,PreviewMode.Materials,empty,-1,false,false,100,100);
+        var behindHair=ModelPreviewRenderer.Render([Mesh(1,.1f),Mesh(2,-.1f)],material,camera,PreviewMode.Materials,empty,-1,false,false,100,100);
+        Assert.Equal(bodyOnly.Bgra,behindHair.Bgra);
+    }
+
+    [Fact]
     public void DepthBufferMakesOpaqueOrderIrrelevantAndUvWrappingWorks()
     {
         var texture = new PreviewTexture(2, 1, [0, 0, 255, 255, 255, 0, 0, 255]);

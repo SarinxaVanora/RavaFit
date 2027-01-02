@@ -122,6 +122,30 @@ public sealed class AnimationEditPlan
         return edits.OrderBy(edit => edit.Startup).ThenBy(edit => edit.ContainerIndex).ThenBy(edit => edit.TargetPath, StringComparer.Ordinal).ToArray();
     }
 
+    /// <summary>Failures are independent between unrelated option/race variants.
+    /// A chosen startup and its actual corresponding loop in the same or
+    /// default option are a dependency pair; a blocked half leaves both
+    /// original. Return the transitive blocked set, never mutate redirects.</summary>
+    public static HashSet<Edit> FailedDependencies(IReadOnlyList<Edit> plan, IEnumerable<Edit> failures)
+    {
+        var blocked = failures.ToHashSet();
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var startup in plan.Where(edit => edit.Startup && edit.SourceContainerIndex is not null))
+            {
+                var loop = plan.FirstOrDefault(edit => !edit.Startup
+                    && edit.ContainerIndex == startup.SourceContainerIndex
+                    && string.Equals(edit.TargetPath, startup.Source.GamePath, StringComparison.OrdinalIgnoreCase));
+                if (loop is null) continue;
+                if (blocked.Contains(loop)) changed |= blocked.Add(startup);
+                if (blocked.Contains(startup)) changed |= blocked.Add(loop);
+            }
+        } while (changed);
+        return blocked;
+    }
+
     /// <summary>Exact local mod variants, independent of arbitrary active-option ordering.</summary>
     public static IReadOnlyList<Edit> EditableVariants(JsonObject root, string gamePath)
     {

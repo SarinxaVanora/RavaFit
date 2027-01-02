@@ -44,12 +44,13 @@ public static class SecondaryMotionBaker
         // Actual native hierarchy drives eligibility, not a fixed list of pelvis track names.
         // Upper-body overlay PAPs are excluded by the caller. A tail-only clip or a custom
         // animated attachment ancestor can still contain meaningful absolute tail motion.
-        var order = TopologicalOrder(parents);
-        var restWorld = EvaluateWorld(referencePose, parents, order);
+        var order = RequiredPoseBones(names, parents, options);
+        if (order.Length == 0) return Unchanged();
+        var restWorld = EvaluateWorld(referencePose, parents, order, names);
         var slots = new Dictionary<int, int>();
         for (int i = 0; i < tracks.Length; i++) if (tracks[i] >= 0) slots[tracks[i]] = i;
         var candidates = FindCandidates(names, parents, order, restWorld, options);
-        var closedLoop = loop && HasClosedPose(frames, tracks.Length, frameCount);
+        var closedLoop = loop && HasClosedPose(frames, tracks, frameCount, order.ToHashSet());
         if (candidates.Count == 0) return Unchanged();
 
         // Temporary candidate channels carry native target rest values only when the real clip
@@ -74,7 +75,8 @@ public static class SecondaryMotionBaker
         }
 
         var legs = new List<Leg>();
-        foreach (var side in new[] { "l", "r" })
+        foreach (var side in candidates.Any(c => c.Kind == SecondaryMotionOptions.Skirt)
+                     ? new[] { "l", "r" } : Array.Empty<string>())
         {
             var thigh = Find(names, "j_asi_a_" + side);
             var knee = Find(names, "j_asi_c_" + side);
@@ -111,7 +113,7 @@ public static class SecondaryMotionBaker
                 // target local transforms in parent-first order.
                 Array.Copy(restLocals, local, boneCount);
                 for (var j = 0; j < width; j++) if (expandedTracks[j] >= 0) local[expandedTracks[j]] = samples[frame * width + j];
-                EvaluateWorld(local, parents, order, world);
+                EvaluateWorld(local, parents, order, world, names, frame);
                 pivots[frame] = world[idx].Position;
                 rotations[frame] = world[idx].Rotation;
                 tips[frame] = RestTip(world[idx], candidate.LocalTip);
@@ -261,12 +263,17 @@ public static class SecondaryMotionBaker
             changedSkirt.Select(x => outputSlots[x]).ToArray(), changedTail.Select(x => outputSlots[x]).ToArray());
     }
 
-    private static bool HasClosedPose(Pose[] samples, int width, int frameCount)
+    private static bool HasClosedPose(Pose[] samples, short[] tracks, int frameCount, HashSet<int> required)
     {
-        for (var track = 0; track < width; track++)
+        for (var track = 0; track < tracks.Length; track++)
         {
             var a = samples[track];
-            var b = samples[(frameCount - 1) * width + track];
+            var b = samples[(frameCount - 1) * tracks.Length + track];
+            // Unbound or non-finite unrelated channels cannot drive the spring.
+            // Keep their bytes but do not use a corrupt placeholder to decide
+            // the relevant motion's loop boundary. Required data fails closed.
+            if ((!Valid(a) || !Valid(b)) && !required.Contains(tracks[track])) continue;
+            if (!Valid(a) || !Valid(b)) return false;
             if (Vector3.DistanceSquared(a.Translation, b.Translation) > 1e-8f
                 || Vector3.DistanceSquared(a.Scale, b.Scale) > 1e-8f
                 || MathF.Abs(Quaternion.Dot(Normalize(a.Rotation), Normalize(b.Rotation))) < 0.999999f)
@@ -281,11 +288,46 @@ public static class SecondaryMotionBaker
     {
         if (names.Count == 0 || parents.Count != names.Count || referencePose.Count != names.Count)
             return SecondaryMotionOptions.None;
-        var order = TopologicalOrder(parents);
-        var restWorld = EvaluateWorld(referencePose, parents, order);
+        var order = RequiredPoseBones(names, parents, SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail);
+        var restWorld = EvaluateWorld(referencePose, parents, order, names);
         return FindCandidates(names, parents, order, restWorld,
             SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail)
             .Aggregate(SecondaryMotionOptions.None, (options, candidate) => options | candidate.Kind);
+    }
+
+    /// <summary>Native indices whose reference and animated transforms may
+    /// affect secondary motion: actual named articulated chains, their
+    /// ancestors and (for skirt movement) the thigh/knee clearance drivers.
+    /// Unrelated branches are never evaluated or sanitized.</summary>
+    public static int[] RequiredPoseBones(IReadOnlyList<string?> names, IReadOnlyList<short> parents,
+        SecondaryMotionOptions options)
+    {
+        if (names.Count != parents.Count) throw new InvalidDataException("Selected skeleton has no complete parent hierarchy.");
+        var topological = TopologicalOrder(parents);
+        var required = new HashSet<int>();
+        void Include(int i)
+        {
+            for (; i >= 0 && required.Add(i); i = parents[i]) { }
+        }
+        bool skirt = false;
+        foreach (int i in topological)
+        {
+            var kind = Kind(names[i]);
+            if ((options & kind) == 0 || parents[i] < 0) continue;
+            if (Kind(names[parents[i]]) != kind && !topological.Any(child => parents[child] == i && Kind(names[child]) == kind))
+                continue;
+            Include(i);
+            skirt |= kind == SecondaryMotionOptions.Skirt;
+        }
+        if (skirt)
+            foreach (var side in new[] { "l", "r" })
+            {
+                var thigh = Find(names, "j_asi_a_" + side);
+                var knee = Find(names, "j_asi_c_" + side);
+                if (knee < 0) knee = Find(names, "j_asi_b_" + side);
+                if (thigh >= 0 && knee >= 0) { Include(thigh); Include(knee); }
+            }
+        return topological.Where(required.Contains).ToArray();
     }
 
     private static List<Candidate> FindCandidates(IReadOnlyList<string?> names, IReadOnlyList<short> parents,
@@ -355,20 +397,21 @@ public static class SecondaryMotionBaker
         return result.ToArray();
     }
 
-    private static WorldPose[] EvaluateWorld(IReadOnlyList<Pose> local, IReadOnlyList<short> parents, int[] order)
+    private static WorldPose[] EvaluateWorld(IReadOnlyList<Pose> local, IReadOnlyList<short> parents, int[] order, IReadOnlyList<string?> names)
     {
         var output = new WorldPose[local.Count];
-        EvaluateWorld(local, parents, order, output);
+        EvaluateWorld(local, parents, order, output, names);
         return output;
     }
 
-    private static void EvaluateWorld(IReadOnlyList<Pose> local, IReadOnlyList<short> parents, int[] order, WorldPose[] output)
+    private static void EvaluateWorld(IReadOnlyList<Pose> local, IReadOnlyList<short> parents, int[] order,
+        WorldPose[] output, IReadOnlyList<string?> names, int frame = -1)
     {
         foreach (int i in order)
         {
             var pose = local[i];
-            if (!Finite(pose.Translation) || !Finite(pose.Scale) || !float.IsFinite(pose.Rotation.LengthSquared()))
-                throw new InvalidDataException("Selected animation has a non-finite pose sample.");
+            if (!Valid(pose))
+                throw new InvalidDataException($"Secondary motion needs bone '{names[i] ?? i.ToString()}', but its {(frame < 0 ? "reference pose" : $"sample at frame {frame + 1}")} is non-finite.");
             int p = parents[i];
             if (p < 0) output[i] = new(pose.Translation, Normalize(pose.Rotation), pose.Scale);
             else
@@ -377,8 +420,13 @@ public static class SecondaryMotionBaker
                 output[i] = new(parent.Position + Vector3.Transform(parent.Scale * pose.Translation, parent.Rotation),
                     Normalize(parent.Rotation * pose.Rotation), parent.Scale * pose.Scale);
             }
+            var w = output[i];
+            if (!Finite(w.Position) || !Finite(w.Scale) || !float.IsFinite(w.Rotation.LengthSquared()))
+                throw new InvalidDataException($"Secondary motion needs bone '{names[i] ?? i.ToString()}', but its accumulated transform is non-finite.");
         }
     }
+
+    private static bool Valid(Pose pose) => Finite(pose.Translation) && Finite(pose.Scale) && float.IsFinite(pose.Rotation.LengthSquared());
 
     private static Vector3 RestTip(WorldPose pose, Vector3 tip) => pose.Position + Vector3.Transform(pose.Scale * tip, pose.Rotation);
     private static Vector3 Divide(Vector3 a, Vector3 b) => new(a.X / b.X, a.Y / b.Y, a.Z / b.Z);

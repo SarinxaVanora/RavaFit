@@ -23,6 +23,7 @@ public sealed class EditableAnimationTimeline
     private AnimationPose[] transforms;
     private float[] floats;
     private float duration;
+    private readonly HashSet<(int Frame, int Track)> editedSamples = [];
     public EditableAnimationTimeline(float durationSeconds, IReadOnlyList<string> boneNames,
         IReadOnlyList<short> parentIndices, IReadOnlyList<AnimationPose> referencePose,
         IReadOnlyList<short> trackBoneIndices, AnimationPose[] frames, float[] floatFrames, int floatTrackCount,
@@ -90,7 +91,25 @@ public sealed class EditableAnimationTimeline
     {
         if (frame < 0 || frame >= FrameCount || track < 0 || track >= TrackCount || !pose.Valid)
             throw new ArgumentOutOfRangeException(nameof(pose));
-        transforms[frame * TrackCount + track] = pose with { Rotation = Quaternion.Normalize(pose.Rotation) };
+        int index=frame*TrackCount+track;
+        var prior=transforms[index];
+        // Preserve unmodified quaternion bytes on position/scale changes.
+        var next=pose.Rotation==prior.Rotation ? pose : pose with { Rotation = Quaternion.Normalize(pose.Rotation) };
+        if (prior==next) return;
+        transforms[index] = next;
+        editedSamples.Add((frame,track));
+    }
+    /// <summary>Markers for explicitly edited samples only. Original PAP samples
+    /// are dense baked animation data, not reconstructed authored keyframes.</summary>
+    public IEnumerable<int> EditedFrames(int track = -1) => editedSamples
+        .Where(x => track < 0 || x.Track == track).Select(x => x.Frame).Distinct().Order();
+
+    public IReadOnlyList<AnimationPose> SampleFrame(int frame)
+    {
+        var result=ReferencePose.ToArray();
+        for (int track=0;track<TrackCount;track++)
+            result[TrackBoneIndices[track]]=GetPose(frame,track);
+        return result;
     }
     public IReadOnlyList<AnimationPose> Sample(float seconds)
     {
@@ -158,6 +177,12 @@ public sealed class EditableAnimationTimeline
             transforms.AsSpan(kept[i]*TrackCount,TrackCount).CopyTo(next.AsSpan(i*TrackCount));
             floats.AsSpan(kept[i]*FloatTrackCount,FloatTrackCount).CopyTo(nextFloats.AsSpan(i*FloatTrackCount));
         }
+        // Keep explicit sample markers on the surviving frame indices, rather
+        // than labeling every resampled frame as an authored key.
+        var mapping=kept.Select((old,index)=>(old,index)).ToDictionary(x=>x.old,x=>x.index);
+        var marks=editedSamples.Where(x=>mapping.ContainsKey(x.Frame)).Select(x=>(mapping[x.Frame],x.Track)).ToArray();
+        editedSamples.Clear();
+        editedSamples.UnionWith(marks);
         transforms = next; floats = nextFloats; duration=nextDuration; TimingChanged = true;
     }
     public sealed record LoopRange(float StartSeconds,float EndSeconds,int Cycles,float SeamCost);
@@ -172,6 +197,8 @@ public sealed class EditableAnimationTimeline
         var result=BuildLoop(autoFind);
         transforms=result.Frames.Select(p=>new AnimationPose(p.Translation,p.Rotation,p.Scale)).ToArray();
         floats=result.Floats;
+        // A new blended sequence no longer has a one-to-one set of edits.
+        editedSamples.Clear();
     }
     private AnimationLoopBuilder.Result BuildLoop(bool autoFind)
     {
@@ -202,12 +229,14 @@ public sealed class EditableAnimationTimeline
         floats=(float[])originalFloats.Clone();
         duration=originalDuration;
         TimingChanged=false;
+        editedSamples.Clear();
     }
     public EditableAnimationTimeline Clone()
     {
         var result = new EditableAnimationTimeline(originalDuration,BoneNames,ParentIndices,ReferencePose,TrackBoneIndices,originalTransforms,originalFloats,FloatTrackCount,CanChangeTiming,CanMakeLoop,CanFindLoop);
         result.transforms = (AnimationPose[])transforms.Clone(); result.floats=(float[])floats.Clone();
         result.duration=duration; result.TimingChanged=TimingChanged;
+        result.editedSamples.UnionWith(editedSamples);
         return result;
     }
     public AnimationPose[] CopyTransforms() => (AnimationPose[])transforms.Clone();

@@ -52,7 +52,7 @@ internal sealed partial class ModelPreviewTextureService
 
     internal IReadOnlyDictionary<int, PreviewMaterial> LoadActorMaterials(
         PreviewResourceContext context, string gamePath, IReadOnlyDictionary<int, string> names,
-        CancellationToken token)
+        CancellationToken token, IReadOnlyDictionary<string,string>? liveMaterials = null, PreviewAppearance? appearance = null)
     {
         var textures = new Dictionary<string, PreviewTexture?>(StringComparer.OrdinalIgnoreCase);
         var byName = new Dictionary<string, PreviewMaterial>(StringComparer.OrdinalIgnoreCase);
@@ -61,14 +61,15 @@ internal sealed partial class ModelPreviewTextureService
         {
             token.ThrowIfCancellationRequested();
             if (!byName.TryGetValue(name, out var material))
-                byName[name] = material = LoadMaterial(context, gamePath, name, textures, token);
+                byName[name] = material = LoadMaterial(context, gamePath, name, textures, token,
+                    liveMaterials is not null && liveMaterials.TryGetValue(PreviewResourceContext.Normalize(name),out var nativePath) ? nativePath : null) with { Appearance=appearance };
             result[index] = material;
         }
         return result;
     }
 
     private PreviewMaterial LoadMaterial(PreviewResourceContext context, string modelGamePath, string materialReference,
-        Dictionary<string, PreviewTexture?> textures, CancellationToken token)
+        Dictionary<string, PreviewTexture?> textures, CancellationToken token, string? nativePath = null)
     {
         var maps = new Dictionary<PreviewSampler, PreviewTexture>();
         var warnings = new List<string>();
@@ -76,7 +77,8 @@ internal sealed partial class ModelPreviewTextureService
         try
         {
             var materialPath = ResolveMaterialPath(context, modelGamePath, materialReference);
-            var raw = materialPath is null ? null : ReadResource(context, materialPath);
+            var raw = nativePath is not null ? (Path.IsPathRooted(nativePath) ? File.ReadAllBytes(nativePath) : _dataManager.GetFile(nativePath)?.Data)
+                : materialPath is null ? null : ReadResource(context, materialPath);
             if (raw is null) throw new FileNotFoundException("The selected material could not be resolved.");
             material = PreviewMaterialFile.Parse(raw);
             foreach (var (role, reference) in material.Samplers)
@@ -84,7 +86,7 @@ internal sealed partial class ModelPreviewTextureService
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var path = ResolveTexturePath(context, materialPath!, reference);
+                    var path = ResolveTexturePath(context, materialPath ?? modelGamePath, reference);
                     if (path is null) { warnings.Add($"Unresolved {role} texture"); continue; }
                     var resolved = Resolve(context, path);
                     // Some character materials bind a mask as a deliberate dummy

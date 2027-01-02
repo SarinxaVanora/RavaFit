@@ -9,7 +9,7 @@ public enum PreviewSampler { Diffuse, Normal, Mask, Specular, Index }
 public readonly record struct PreviewColorRow(Vector3 Diffuse, Vector3 Specular, Vector3 Emissive);
 public sealed record PreviewMaterialFile(string Shader, IReadOnlyDictionary<PreviewSampler, string> Samplers,
     IReadOnlyList<PreviewColorRow> Colors, uint Flags, bool ModernColors,
-    IReadOnlyDictionary<PreviewSampler, uint>? SamplerFlags = null)
+    IReadOnlyDictionary<PreviewSampler, uint>? SamplerFlags = null, IReadOnlyDictionary<uint,uint>? ShaderKeys = null)
 {
     /// <summary>Reads the real MTRL string table, texture offsets, sampler IDs and supported color rows.</summary>
     public static PreviewMaterialFile Parse(byte[] data)
@@ -38,7 +38,8 @@ public sealed record PreviewMaterialFile(string Shader, IReadOnlyDictionary<Prev
         }
         var textures = new string[textureCount];
         for (var i = 0; i < textureCount; i++) textures[i] = ReadString(U16(16 + 4 * i));
-        var samplerStart = checked(shaderStart + 12 + 8 * (U16(shaderStart + 2) + U16(shaderStart + 4)));
+        var shaderKeyCount=U16(shaderStart+2);
+        var samplerStart = checked(shaderStart + 12 + 8 * (shaderKeyCount + U16(shaderStart + 4)));
         var samplerCount = U16(shaderStart + 6);
         if (samplerStart > data.Length - 12 * samplerCount) throw new InvalidDataException("Truncated MTRL samplers.");
         var samplers = new Dictionary<PreviewSampler, string>();
@@ -100,7 +101,9 @@ public sealed record PreviewMaterialFile(string Shader, IReadOnlyDictionary<Prev
                 rows.Add(new(Color(offset), Color(offset + 8), Color(offset + 16)));
             }
         }
-        return new(ReadString(shaderOffset), samplers, rows, U32(shaderStart + 8), modern, flags);
+        var shaderKeys=new Dictionary<uint,uint>();
+        for(int i=0;i<shaderKeyCount;i++)shaderKeys.TryAdd(U32(shaderStart+12+i*8),U32(shaderStart+16+i*8));
+        return new(ReadString(shaderOffset), samplers, rows, U32(shaderStart + 8), modern, flags, shaderKeys);
     }
 }
 
@@ -133,16 +136,27 @@ public sealed record PreviewTexture(int Width, int Height, byte[] Bgra)
     }
 }
 
+/// <summary>Live actor shader colours in linear RGB (copied, never writable game state).</summary>
+public sealed record PreviewAppearance(Vector3 Skin, Vector3 Hair, Vector3 HairHighlight);
+
 public sealed record PreviewMaterial(string Name, PreviewMaterialFile? Definition,
-    IReadOnlyDictionary<PreviewSampler, PreviewTexture> Textures, string? Warning = null)
+    IReadOnlyDictionary<PreviewSampler, PreviewTexture> Textures, string? Warning = null, PreviewAppearance? Appearance = null)
 {
     public PreviewTexture? Get(PreviewSampler kind) => Textures.TryGetValue(kind, out var value) ? value : null;
 
     public uint FlagsFor(PreviewSampler kind) => Definition?.SamplerFlags is { } flags && flags.TryGetValue(kind, out var value) ? value : 0;
     public bool NormalBlueCutout => Definition?.Shader.ToLowerInvariant() is "character.shpk" or "characterlegacy.shpk";
-    public bool Blended => Definition?.Shader.ToLowerInvariant() is "characterglass.shpk" or "charactertattoo.shpk";
+    public bool Hair => Definition?.Shader.Equals("hair.shpk",StringComparison.OrdinalIgnoreCase)==true;
+    public bool Skin => Definition?.Shader.Equals("skin.shpk",StringComparison.OrdinalIgnoreCase)==true;
+    public bool FaceSkin => Skin && (Definition!.ShaderKeys?.TryGetValue(0x380CAED0u,out var type)!=true || type==0xF5673524u);
+    public bool FaceHair => Hair && Definition!.ShaderKeys?.TryGetValue(0x24826489u,out var type)==true && type==0x6E5B8F10u;
+    public bool Blended => Definition?.Shader.ToLowerInvariant() is "characterglass.shpk" or "charactertattoo.shpk" || FaceHair;
+    public bool HairCutout => Hair && !FaceHair;
+    public float Opacity(Vector4 normal, Vector4 diffuse) => Hair || Definition?.Shader.Equals("charactertattoo.shpk",StringComparison.OrdinalIgnoreCase)==true
+        ? (Get(PreviewSampler.Normal) is not null ? normal.W:diffuse.W) : FaceSkin ? diffuse.W :
+          Get(PreviewSampler.Normal) is not null ? normal.Z:diffuse.W;
     public bool IsResolved => Definition is not null &&
-        (Get(PreviewSampler.Diffuse) is not null || (Definition.Colors.Count > 0 &&
+        (Get(PreviewSampler.Diffuse) is not null || (Hair && Get(PreviewSampler.Normal) is not null) || (Definition.Colors.Count > 0 &&
          Get(Definition.ModernColors ? PreviewSampler.Index : PreviewSampler.Normal) is not null));
 
     public PreviewColorRow ColorAt(Vector2 uv, Vector4 normal)

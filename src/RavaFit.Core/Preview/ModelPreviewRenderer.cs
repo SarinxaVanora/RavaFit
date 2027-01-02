@@ -166,6 +166,13 @@ public static class ModelPreviewRenderer
                     var mapColor = new Vector3(baseColor.X * baseColor.X, baseColor.Y * baseColor.Y, baseColor.Z * baseColor.Z);
                     color = row.Diffuse * mapColor;
                     var mask = maskMap?.Sample(uv, true, m.FlagsFor(PreviewSampler.Mask)) ?? Vector4.One;
+                    if (m.Appearance is { } appearance)
+                    {
+                        // Native skin normal B encodes colour influence, not opacity.
+                        // Hair normal B is blend between primary/highlight; mask A is colouring intensity.
+                        if (m.Skin) color *= Vector3.Lerp(Vector3.One, appearance.Skin, normalMap is not null ? normalTex.Z : 1f);
+                        else if (m.Hair) color = Vector3.Lerp(appearance.Hair, appearance.HairHighlight, normalTex.Z) * (mask.W*mask.W);
+                    }
                     var spec = specularMap?.Sample(uv, true, m.FlagsFor(PreviewSampler.Specular)) ?? Vector4.One;
                     var specular = MathF.Pow(Math.Max(0f, Vector3.Dot(n, HalfLight)), 5f + 30f * (1f - mask.Y)) * .22f * mask.X;
                     color = color * Lighting(n) * (.55f + .45f * mask.Z) + row.Specular * new Vector3(spec.X, spec.Y, spec.Z) * specular + row.Emissive;
@@ -174,8 +181,8 @@ public static class ModelPreviewRenderer
                     // material flag bit 0, which controls backface culling).
                     // Glass/tattoo shaders are blended; skin's normal B instead
                     // carries skin-color influence and must never be used as alpha.
-                    var alphaValue = normalMap is not null ? normalTex.Z : baseColor.W;
-                    if (m.NormalBlueCutout && alphaValue < .5f) continue;
+                    var alphaValue = m.Opacity(normalTex,baseColor);
+                    if ((m.NormalBlueCutout || m.HairCutout || m.FaceSkin) && alphaValue < .5f) continue;
                     if (m.Blended) opacity *= alphaValue;
                     if (opacity < .025f) continue;
                 }

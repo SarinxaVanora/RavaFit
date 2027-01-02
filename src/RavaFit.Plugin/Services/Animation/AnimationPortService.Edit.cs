@@ -8,7 +8,7 @@ using RavaFit.Core.Models;
 namespace RavaFit.Services.Animation;
 
 internal sealed record AnimationEditResult(string ModName, string ModRoot, int StartupsRemoved,
-    int SkirtTracks, int TailTracks, int PhysicsFiles, int UnchangedPhysicsFiles, int SeamlessLoops = 0);
+    int SkirtTracks, int TailTracks, int PhysicsFiles, int UnchangedPhysicsFiles, int SeamlessLoops = 0, int UnsupportedFiles = 0);
 
 internal sealed partial class AnimationPortService
 {
@@ -81,7 +81,8 @@ internal sealed partial class AnimationPortService
             var gameFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var gameBytes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             var edited = new Dictionary<(int, string), (string FullPath, IReadOnlyList<AnimationTargetSkeletonSnapshot> Rig)>();
-            var generatedMappings = new List<(AnimationEditPlan.Edit Edit, string RelativePath)>();
+            var generatedMappings = new List<(AnimationEditPlan.Edit Edit, string RelativePath, AnimationPapRewriteResult Result)>();
+            var blocked = new Dictionary<AnimationEditPlan.Edit, string>();
             var skirtTracks = 0;
             var tailTracks = 0;
             var physicsFiles = 0;
@@ -127,6 +128,11 @@ internal sealed partial class AnimationPortService
                 var mappedRace = CharacterRaceCatalog.FromCode(AnimationPathPlan.RaceCode(edit.Source.GamePath))!;
                 var sourcePath = await Materialize(edit.Source).ConfigureAwait(false);
                 IReadOnlyList<AnimationTargetSkeletonSnapshot> sourceRig, targetRig;
+                if (edit.Startup && AnimationEditPlan.FailedDependencies(edits, blocked.Keys).Contains(edit))
+                {
+                    blocked[edit] = "Its matching loop could not be edited.";
+                    continue;
+                }
                 // Startup must hold the *edited loop* first pose if physics was
                 // added to that option, not the old source clip or a game fallback.
                 if (edit.Startup && edit.SourceContainerIndex is { } sourceIndex
@@ -137,17 +143,34 @@ internal sealed partial class AnimationPortService
                 }
                 else
                 {
-                    var pair = await GetAutomaticSkeletonPairAsync(sourcePath, mappedRace, targetRace,
-                        rigCache, cancellationToken, vanillaSource: edit.Source.GameFile).ConfigureAwait(false);
-                    sourceRig = pair.Source;
-                    targetRig = pair.Target;
+                    try
+                    {
+                        var pair = await GetAutomaticSkeletonPairAsync(sourcePath, mappedRace, targetRace,
+                            rigCache, cancellationToken, vanillaSource: edit.Source.GameFile,
+                            sameRigPhysics: !edit.Startup && !seamlessLoop ? physics : SecondaryMotionOptions.None).ConfigureAwait(false);
+                        sourceRig = pair.Source;
+                        targetRig = pair.Target;
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        _log.Warning("Animation variant left unchanged for {Path}: {Reason}", edit.TargetPath, ex.Message);
+                        blocked[edit] = ex.Message;
+                        continue;
+                    }
                 }
 
                 var requestedMotion = edit.Startup ? SecondaryMotionOptions.None : physics;
                 var smooth = seamlessLoop && !edit.Startup && AnimationEditPlan.IsLoop(edit.TargetPath);
                 if (!edit.Startup)
                 {
-                    var chains = AnimationSkeletonService.GetSecondaryMotionChains(targetRig);
+                    SecondaryMotionOptions chains;
+                    try { chains = AnimationSkeletonService.GetSecondaryMotionChains(targetRig); }
+                    catch (InvalidDataException ex)
+                    {
+                        _log.Warning("Animation variant left unchanged for {Path}: {Reason}", edit.TargetPath, ex.Message);
+                        blocked[edit] = ex.Message;
+                        continue;
+                    }
                     // If this is the currently loaded character, its live rig
                     // may extend the original animation with custom physics
                     // bones. Require exact original index/local-bind parity:
@@ -195,37 +218,58 @@ internal sealed partial class AnimationPortService
                 if (result.Status == AnimationPapRewriteStatus.Blocked)
                 {
                     _log.Warning("Animation edit blocked for {Path}: {Reason}", edit.TargetPath, result.Reason);
-                    throw new InvalidDataException(edit.Startup
-                        ? "This startup could not be removed safely. Your original animation was left unchanged."
-                        : "Movement could not be added safely to part of this animation. Your original animation was left unchanged.");
+                    blocked[edit] = result.Reason;
+                    if (File.Exists(output)) File.Delete(output);
+                    continue;
                 }
-                if (edit.Startup) startups++;
-                else
+                if (!edit.Startup)
                 {
-                    skirtTracks += result.SkirtTracks;
-                    tailTracks += result.TailTracks;
-                    if (smooth) seamlessLoops++;
                     if (result.SkirtTracks + result.TailTracks == 0 && !smooth)
                     {
                         unchangedPhysicsFiles++;
                         File.Delete(output);
                         continue; // Keep the authored PAP byte-for-byte when no motion was added.
                     }
-                    if (result.SkirtTracks + result.TailTracks > 0) physicsFiles++;
                     edited[(edit.ContainerIndex, edit.TargetPath)] = (output, targetRig);
                 }
-                generatedMappings.Add((edit, relative));
+                generatedMappings.Add((edit, relative, result));
             }
 
+            // Keep startup/loop redirects atomic even when a later startup
+            // fails. Delete only generated copies, never either original.
+            var failed = AnimationEditPlan.FailedDependencies(edits, blocked.Keys);
+            for (int i = generatedMappings.Count - 1; i >= 0; i--)
+            {
+                var generated = generatedMappings[i];
+                if (failed.Contains(generated.Edit))
+                {
+                    File.Delete(SafeResolve(destinationRoot, generated.RelativePath));
+                    generatedMappings.RemoveAt(i);
+                    _log.Warning("Animation variant {Path} kept original with its unsupported startup/loop partner.", generated.Edit.TargetPath);
+                    continue;
+                }
+                if (generated.Edit.Startup) startups++;
+                else
+                {
+                    var result = generated.Result;
+                    skirtTracks += result.SkirtTracks;
+                    tailTracks += result.TailTracks;
+                    if (seamlessLoop && AnimationEditPlan.IsLoop(generated.Edit.TargetPath)) seamlessLoops++;
+                    if (result.SkirtTracks + result.TailTracks > 0) physicsFiles++;
+                }
+            }
+            string UnsupportedReason() => blocked.Count == 0 ? "" :
+                " " + string.Join(" ", blocked.Values.Distinct().Take(2));
+
             if (physics.HasFlag(SecondaryMotionOptions.Skirt) && skirtTracks == 0)
-                throw new InvalidDataException("No natural skirt movement could be added to this animation.");
+                throw new InvalidDataException("No natural skirt movement could be added to this animation." + UnsupportedReason());
             if (physics.HasFlag(SecondaryMotionOptions.Tail) && tailTracks == 0)
-                throw new InvalidDataException("No natural tail movement could be added to this animation.");
+                throw new InvalidDataException("No natural tail movement could be added to this animation." + UnsupportedReason());
             if (seamlessLoop && seamlessLoops == 0)
-                throw new InvalidDataException("No repeating animation could be smoothed.");
+                throw new InvalidDataException("No repeating animation could be smoothed." + UnsupportedReason());
             if (removeStartup && startups == 0)
-                throw new InvalidDataException("No startup animation could be removed.");
-            foreach (var (edit, relative) in generatedMappings)
+                throw new InvalidDataException("No startup animation could be removed." + UnsupportedReason());
+            foreach (var (edit, relative, _) in generatedMappings)
             {
                 if (!File.Exists(SafeResolve(destinationRoot, relative)))
                     throw new InvalidDataException("An edited animation file was not written.");
@@ -250,7 +294,7 @@ internal sealed partial class AnimationPortService
             await _penumbra.RefreshAsync(cancellationToken).ConfigureAwait(false);
             Progress = new(AnimationPortStage.Complete, 1f, "Done");
             _log.Information("Edited animation copy {Mod}: {Startups} one-frame startups, {Skirt} skirt tracks, {Tail} tail tracks.", destinationName, startups, skirtTracks, tailTracks);
-            return new(destinationName, destinationRoot, startups, skirtTracks, tailTracks, physicsFiles, unchangedPhysicsFiles, seamlessLoops);
+            return new(destinationName, destinationRoot, startups, skirtTracks, tailTracks, physicsFiles, unchangedPhysicsFiles, seamlessLoops, failed.Count);
         }
         catch (Exception ex)
         {

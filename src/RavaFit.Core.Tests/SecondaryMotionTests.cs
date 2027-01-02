@@ -113,6 +113,74 @@ public sealed class SecondaryMotionTests
     }
 
     [Fact]
+    public void UnrelatedNonFiniteBranchDoesNotBlockPhysicsOrRewriteOriginalSamples()
+    {
+        short[] tracks = [0, 1, 2, 4, 8, 11, -1];
+        var original = Clip(tracks);
+        var frames = original.ToArray();
+        int at = 28 * tracks.Length + 5; // Upper-body branch, neither candidate nor ancestor.
+        frames[at] = frames[at] with { Translation = new(float.NaN, 2, 3) };
+        frames[at + 1] = frames[at + 1] with { Rotation = new(float.NaN, 0, 0, 1) }; // unbound
+        var rest = Rest.ToArray();
+        rest[11] = rest[11] with { Scale = new(float.NaN, 1, 1) };
+        var normal = SecondaryMotionBaker.Bake(Names, Parents, Rest, tracks, original, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail, loop: true);
+        var output = SecondaryMotionBaker.Bake(Names, Parents, rest, tracks, frames, Frames, Duration,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail, loop: true);
+        Assert.Equal(normal.Tracks, output.Tracks);
+        Assert.Equal(normal.ChangedTailTracks, output.ChangedTailTracks);
+        Assert.Equal(normal.ChangedSkirtTracks, output.ChangedSkirtTracks);
+        for (int frame = 0; frame < Frames; frame++)
+            for (int j = 0; j < output.Tracks.Length; j++)
+            {
+                var expected = j is 5 or 6 ? frames[frame * tracks.Length + j] : normal.Frames[frame * output.Tracks.Length + j];
+                var actual = output.Frames[frame * output.Tracks.Length + j];
+                Assert.Equal(System.Runtime.InteropServices.MemoryMarshal.AsBytes(new[] { expected }.AsSpan()).ToArray(),
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes(new[] { actual }.AsSpan()).ToArray());
+            }
+    }
+
+    [Fact]
+    public void NonFiniteRequiredDriverFailsWithBoneAndFrameInsteadOfInventedPose()
+    {
+        short[] tracks = [0, 1, 2, 4, 8, 11];
+        var frames = Clip(tracks);
+        const int frame = 21;
+        int at = frame * tracks.Length + 1;
+        frames[at] = frames[at] with { Translation = new(float.NaN, 1, 0) };
+        var failure = Assert.Throws<InvalidDataException>(() => SecondaryMotionBaker.Bake(Names, Parents, Rest,
+            tracks, frames, Frames, Duration, SecondaryMotionOptions.Skirt));
+        Assert.Contains("j_kosi", failure.Message);
+        Assert.Contains("frame 22", failure.Message);
+    }
+
+    [Fact]
+    public void SameRigPhysicsConsensusIgnoresOnlyNonDrivingReferenceDifferences()
+    {
+        short[] tracks = [0, 1, 2, 4, 8, 11];
+        var changed = Rest.ToArray();
+        changed[11] = P(.13f, .22f, 0); // raw preserved unrelated track
+        Assert.True(SecondaryRigConsensus.Matches(Names, Parents, Rest, Names, Parents, changed, tracks,
+            SecondaryMotionOptions.Skirt | SecondaryMotionOptions.Tail));
+        changed[1] = P(.001f, 1, 0); // chain driver bind
+        Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, Names, Parents, changed, tracks,
+            SecondaryMotionOptions.Tail));
+
+        var names = Names.ToArray();
+        names[11] = "not_the_same_native_bone";
+        Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, names, Parents, Rest, tracks,
+            SecondaryMotionOptions.Tail));
+        var parents = Parents.ToArray();
+        parents[11] = 0;
+        Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, Names, parents, Rest, tracks,
+            SecondaryMotionOptions.Tail));
+        names = Names.ToArray();
+        names[9] = "not_a_tail_segment";
+        Assert.False(SecondaryRigConsensus.Matches(Names, Parents, Rest, names, Parents, Rest, tracks,
+            SecondaryMotionOptions.Tail));
+    }
+
+    [Fact]
     public void ClosedDanceLoopKeepsSecondaryMotionContinuousRatherThanResettingEveryRepeat()
     {
         short[] tracks = [0, 1, 2, 4, 8, 11];

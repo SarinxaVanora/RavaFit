@@ -4,6 +4,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using RavaFit.Core.Animation;
 using RavaFit.Core.Models;
+using RavaFit.Core.Preview;
 using RavaFit.Services;
 using RavaFit.Services.Animation;
 
@@ -19,7 +20,9 @@ internal sealed partial class MainWindow
     private double _studioLastTick;
     private int _studioFrame, _studioRangeStart, _studioRangeEnd, _studioTrack, _studioDraftFrame = -1, _studioDraftTrack = -1;
     private string _studioBoneSearch = "";
-    private Vector3 _studioTranslation, _studioRotation;
+    private Vector3 _studioTranslation, _studioRotation, _studioScale;
+    private enum StudioPanel { Pose, Timing, Physics }
+    private StudioPanel _studioPanel = StudioPanel.Pose;
     private EditableAnimationTimeline? _studioPhysicsPreview;
     private AnimationCharacterPreview? _studioPreview;
     private CancellationTokenSource? _studioPreviewCancellation;
@@ -31,9 +34,9 @@ internal sealed partial class MainWindow
 
     private void DrawAnimationStudioTab()
     {
-        RavaFitUiChrome.DrawSectionTitle("Animation editor", "Play, inspect and change an animation before saving a new copy.");
         if (_studioSession is null)
         {
+            RavaFitUiChrome.DrawSectionTitle("Animation editor", "Play, inspect and change an animation before saving a new copy.");
             using var card = RavaFitUiChrome.BeginCard("##StudioSelection");
             using (ImRaii.Disabled(_studioBusy || _plugin.AnimationPort.Busy))
             {
@@ -68,61 +71,160 @@ internal sealed partial class MainWindow
         _studioRangeStart = Math.Clamp(_studioRangeStart, 0, last);
         _studioRangeEnd = Math.Clamp(_studioRangeEnd, _studioRangeStart, last);
         TickStudio(timeline);
-        using (ImRaii.Disabled(_studioBusy))
-        {
-            if (ImGui.Button("Close editor"))
-            {
-                if (_studioDirty) ImGui.OpenPopup("Discard unsaved edits?");
-                else CloseStudio();
-            }
-            if (ImGui.BeginPopupModal("Discard unsaved edits?", ImGuiWindowFlags.AlwaysAutoResize))
-            {
-                ImGui.TextWrapped("Your original mod is safe. Close without saving these changes?");
-                if (ImGui.Button("Discard and close"))
-                {
-                    CloseStudio();
-                    ImGui.CloseCurrentPopup();
-                }
-                ImGui.SameLine();
-                if (ImGui.Button("Keep editing")) ImGui.CloseCurrentPopup();
-                ImGui.EndPopup();
-            }
-        }
+        // Save/history stay above the viewport. At normal widths the tools
+        // scroll in their own sidebar, leaving playback and the canvas visible.
+        DrawStudioToolbar(session);
         if (_studioSession is null) return;
-
-        RavaFitUiChrome.DrawMutedWrappedText($"{timeline.DurationSeconds:0.00}s · {timeline.FrameCount} frames · {timeline.TrackCount} animated bones");
-        var height = Math.Clamp(ImGui.GetWindowHeight() * .46f, 150f * ImGuiHelpers.GlobalScale, 430f * ImGuiHelpers.GlobalScale);
-        var visualTimeline = _studioPhysicsPreview ?? timeline;
-        DrawStudioCharacterPreview(visualTimeline, visualTimeline.Sample(_studioTime), height);
-
-        using (RavaFitUiChrome.BeginCard("##StudioPlayback"))
+        timeline=session.Timeline;
+        RavaFitUiChrome.DrawMutedWrappedText($"{timeline.DurationSeconds:0.00}s · {timeline.FrameCount} sampled frames · {timeline.TrackCount} animated bones");
+        float ui=ImGuiHelpers.GlobalScale;
+        var available=ImGui.GetContentRegionAvail();
+        bool split=available.X>=820f*ui && available.Y>=340f*ui;
+        if(split)
         {
-            DrawResponsiveSegmentTabs([
-                (_studioPlaying ? "Pause" : "Play", _studioPlaying, (Action)(() => { _studioPlaying = !_studioPlaying; _studioLastTick = ImGui.GetTime(); })),
-                ("Previous frame", false, (Action)(() => SeekStudio(timeline, _studioFrame - 1))),
-                ("Next frame", false, (Action)(() => SeekStudio(timeline, _studioFrame + 1))),
-                ("Go to start", false, (Action)(() => SeekStudio(timeline, 0)))
-            ], 110f);
-            ImGui.SetNextItemWidth(-1);
-            int frame = _studioFrame;
-            if (ImGui.SliderInt("##StudioSeek", ref frame, 0, last, $"Frame {frame + 1} / {timeline.FrameCount}"))
-                SeekStudio(timeline, frame);
-            RavaFitUiChrome.DrawMutedText($"Time: {_studioTime:0.00}s / {timeline.DurationSeconds:0.00}s");
-            ImGui.Checkbox("Repeat preview", ref _studioRepeatPreview);
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Repeats the preview only. It does not change how the saved animation plays in-game.");
-            ImGui.Checkbox("Play selected range only",ref _studioPlayRange);
-            ImGui.SetNextItemWidth(-1);
-            ImGui.SliderFloat("##StudioPlaybackRate", ref _studioPlaybackRate, .25f, 2f, "Preview speed %.2fx");
+            float side=Math.Clamp(available.X*.34f,270f*ui,390f*ui);
+            float spacing=ImGui.GetStyle().ItemSpacing.X;
+            float workspaceHeight=Math.Max(280f*ui,available.Y-32f*ui);
+            if(ImGui.BeginChild("##StudioCanvasPane",new Vector2(Math.Max(1,available.X-side-spacing),workspaceHeight),false))
+            {
+                var canvasHeight=Math.Max(100f*ui,ImGui.GetContentRegionAvail().Y-175f*ui);
+                DrawStudioViewport(timeline,canvasHeight);
+                DrawStudioPlayback(timeline);
+            }
+            ImGui.EndChild();
+            ImGui.SameLine();
+            if(ImGui.BeginChild("##StudioToolPane",new Vector2(side,workspaceHeight),true)) DrawStudioTools(timeline,session);
+            ImGui.EndChild();
         }
-
-        using (ImRaii.Disabled(_studioBusy || _studioPlaying))
+        else
         {
-            DrawStudioRange(timeline);
-            DrawStudioPose(timeline);
-            DrawStudioSave(session);
+            // Small and high-DPI windows remain usable: the single column
+            // scrolls normally outside the focused canvas.
+            float height=Math.Clamp(ImGui.GetWindowHeight()*.38f,145f*ui,380f*ui);
+            DrawStudioViewport(timeline,height);
+            DrawStudioPlayback(timeline);
+            DrawStudioTools(timeline,session);
         }
+        if(_studioDrag is not null && !ImGui.IsMouseDown(ImGuiMouseButton.Left)) FinishStudioDrag(false);
         if (_studioBusy) RavaFitUiChrome.DrawMutedText("Preparing your edited animation...");
         DrawMessage();
+    }
+
+    private void DrawStudioToolbar(EditableAnimationSession session)
+    {
+        using var busy=ImRaii.Disabled(_studioBusy||_studioDrag is not null);
+        var scale=ImGuiHelpers.GlobalScale;
+        var widths=new[]{62f,62f,70f,105f,72f}.Select(x=>x*scale).ToArray();
+        var wide=ImGui.GetContentRegionAvail().X>=widths.Sum()+ImGui.GetStyle().ItemSpacing.X*4;
+        using(ImRaii.Disabled(_studioUndo.Count==0||_studioPlaying))
+            if(ImGui.Button("Undo",new Vector2(widths[0],0))) UndoStudio(false);
+        ImGui.SameLine();
+        using(ImRaii.Disabled(_studioRedo.Count==0||_studioPlaying))
+            if(ImGui.Button("Redo",new Vector2(widths[1],0))) UndoStudio(true);
+        ImGui.SameLine();
+        using(ImRaii.Disabled(_studioPlaying||!session.Timeline.HasChanges))
+            if(ImGui.Button("Reset",new Vector2(widths[2],0))) EditStudio(t=>t.Reset(),true);
+        if(wide) ImGui.SameLine();
+        using(ImRaii.Disabled(!session.CanSave||_plugin.AnimationPort.Busy||!(_studioDirty||_studioSkirt||_studioTail||_studioSeamless)))
+            if(ImGui.Button("Save copy",new Vector2(widths[3],0))) StartStudioSave(session);
+        if(ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("Creates a new mod. Your original animation remains untouched.");
+        ImGui.SameLine();
+        if(ImGui.Button("Close",new Vector2(widths[4],0)))
+        {
+            if(_studioDirty||_studioSkirt||_studioTail||_studioSeamless) ImGui.OpenPopup("Discard unsaved edits?");
+            else CloseStudio();
+        }
+        if(ImGui.BeginPopupModal("Discard unsaved edits?",ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            ImGui.TextWrapped("Your original mod is safe. Close without saving these changes?");
+            if(ImGui.Button("Discard and close")){CloseStudio();ImGui.CloseCurrentPopup();}
+            ImGui.SameLine();
+            if(ImGui.Button("Keep editing")) ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+        }
+    }
+
+    private void DrawStudioTools(EditableAnimationTimeline timeline,EditableAnimationSession session)
+    {
+        using var busy=ImRaii.Disabled(_studioBusy||_studioDrag is not null);
+        void Select(StudioPanel panel)
+        {
+            _studioPanel=panel;
+            if(panel==StudioPanel.Pose&&_studioPhysicsPreview is not null){_studioPhysicsPreview=null;_studioEditRevision++;}
+        }
+        DrawResponsiveSegmentTabs([
+            ("Pose",_studioPanel==StudioPanel.Pose,(Action)(()=>Select(StudioPanel.Pose))),
+            ("Timing",_studioPanel==StudioPanel.Timing,(Action)(()=>Select(StudioPanel.Timing))),
+            ("Physics",_studioPanel==StudioPanel.Physics,(Action)(()=>Select(StudioPanel.Physics)))
+        ],66f);
+        using var paused=ImRaii.Disabled(_studioPlaying);
+        switch(_studioPanel)
+        {
+            case StudioPanel.Pose: DrawStudioPose(timeline); break;
+            case StudioPanel.Timing: DrawStudioRange(timeline); break;
+            case StudioPanel.Physics: DrawStudioPhysics(session); break;
+        }
+    }
+
+    private void DrawStudioViewport(EditableAnimationTimeline timeline,float height)
+    {
+        var visual=_studioPhysicsPreview??timeline;
+        bool edit=_studioPanel==StudioPanel.Pose&&!_studioPlaying&&!_studioBusy&&_studioPhysicsPreview is null;
+        if(_studioPanel==StudioPanel.Pose)
+        {
+            using var active=ImRaii.Disabled(!edit||_studioDrag is not null);
+            DrawResponsiveSegmentTabs([
+                ("Move",_studioGizmoMode==StudioGizmoMode.Move,(Action)(()=>_studioGizmoMode=StudioGizmoMode.Move)),
+                ("Rotate",_studioGizmoMode==StudioGizmoMode.Rotate,(Action)(()=>_studioGizmoMode=StudioGizmoMode.Rotate)),
+                ("Scale",_studioGizmoMode==StudioGizmoMode.Scale,(Action)(()=>_studioGizmoMode=StudioGizmoMode.Scale))
+            ],70f);
+        }
+        var sampled=_studioPlaying?visual.Sample(_studioTime):visual.SampleFrame(_studioFrame);
+        DrawStudioCharacterPreview(visual,sampled,height,edit);
+    }
+
+    private void DrawStudioPlayback(EditableAnimationTimeline timeline)
+    {
+        using var active=ImRaii.Disabled(_studioBusy||_studioDrag is not null);
+        DrawResponsiveSegmentTabs([
+            ("Start",false,(Action)(()=>SeekStudio(timeline,0))),
+            ("Previous",false,(Action)(()=>SeekStudio(timeline,_studioFrame-1))),
+            (_studioPlaying?"Pause":"Play",_studioPlaying,(Action)(()=>{if(_studioPlaying)SeekStudio(timeline,_studioFrame);else{_studioPlaying=true;_studioLastTick=ImGui.GetTime();}})),
+            ("Next",false,(Action)(()=>SeekStudio(timeline,_studioFrame+1)))
+        ],65f);
+        int frame=_studioFrame;
+        ImGui.SetNextItemWidth(-1);
+        if(ImGui.SliderInt("##StudioSeek",ref frame,0,timeline.FrameCount-1,$"Frame {frame+1} / {timeline.FrameCount}")) SeekStudio(timeline,frame);
+        DrawStudioSampleStrip(timeline);
+        RavaFitUiChrome.DrawMutedText($"{_studioTime:0.00}s / {timeline.DurationSeconds:0.00}s");
+        ImGui.SameLine();
+        ImGui.Checkbox("Repeat preview",ref _studioRepeatPreview);
+    }
+
+    private void DrawStudioSampleStrip(EditableAnimationTimeline timeline)
+    {
+        float ui=ImGuiHelpers.GlobalScale;
+        ImGui.InvisibleButton("##StudioSampleStrip",new Vector2(Math.Max(1,ImGui.GetContentRegionAvail().X),19f*ui));
+        var min=ImGui.GetItemRectMin();var max=ImGui.GetItemRectMax();
+        float pad=Math.Min(7f*ui,(max.X-min.X)*.20f), left=min.X+pad, right=max.X-pad;
+        float width=Math.Max(1,right-left), y=(min.Y+max.Y)/2;
+        int last=Math.Max(1,timeline.FrameCount-1);
+        float X(int f)=>left+width*f/last;
+        var draw=ImGui.GetWindowDrawList();
+        draw.AddRectFilled(min,max,0xFF25252B,3f*ui);
+        draw.AddRectFilled(new Vector2(X(_studioRangeStart),min.Y+2*ui),new Vector2(X(_studioRangeEnd),max.Y-2*ui),0x555A97CF,2f*ui);
+        for(int i=0;i<=10;i++){float x=left+width*i/10;draw.AddLine(new Vector2(x,y+4*ui),new Vector2(x,max.Y-2*ui),0x808E8F96);}
+        int priorPixel=int.MinValue;
+        foreach(int edited in timeline.EditedFrames(_studioPanel==StudioPanel.Pose?_studioTrack:-1))
+        {
+            float x=X(edited);int pixel=(int)x;if(pixel==priorPixel)continue;priorPixel=pixel;
+            float r=3.8f*ui;
+            draw.AddQuadFilled(new Vector2(x,y-r),new Vector2(x+r,y),new Vector2(x,y+r),new Vector2(x-r,y),0xFF57C8FE);
+        }
+        draw.AddLine(new Vector2(X(_studioFrame),min.Y),new Vector2(X(_studioFrame),max.Y),0xFFFFFFFF,1.5f*ui);
+        if(ImGui.IsItemActive()&&ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            SeekStudio(timeline,Math.Clamp((int)MathF.Round((ImGui.GetIO().MousePos.X-left)/width*last),0,last));
+        if(ImGui.IsItemHovered()) ImGui.SetTooltip("Click or drag to seek. The shaded band is the selected range; diamonds mark samples you edited.");
     }
 
     private sealed record StudioChoice(string Id, string Label, EditableAnimationChoice Choice);
@@ -165,6 +267,7 @@ internal sealed partial class MainWindow
                     _studioTime = 0; _studioPlaying = _studioDirty = false;
                     _studioSkirt = _studioTail = _studioSeamless = false;
                     _studioDraftFrame = _studioDraftTrack = -1;
+                    _studioPanel=StudioPanel.Pose; _studioDrag=null; _studioGizmoMode=StudioGizmoMode.Move;
                     ResetStudioCharacterPreview();
                     RequestScrollTop();
                 });
@@ -200,9 +303,13 @@ internal sealed partial class MainWindow
 
     private void DrawStudioRange(EditableAnimationTimeline timeline)
     {
-        RavaFitUiChrome.DrawSectionTitle("Edit timing", "Choose a range by frame, then trim it or remove it.");
+        RavaFitUiChrome.DrawSectionTitle("Timing", "Choose, trim or repeat part of the animation.");
         using var card = RavaFitUiChrome.BeginCard("##StudioTiming");
         int last = Math.Max(0,timeline.FrameCount-1);
+        ImGui.Checkbox("Play selected range only",ref _studioPlayRange);
+        ImGui.SetNextItemWidth(-1);
+        ImGui.SliderFloat("##StudioPlaybackRate",ref _studioPlaybackRate,.25f,2f,"Preview speed %.2fx");
+        ImGui.Separator();
         ImGui.SetNextItemWidth(-1);
         ImGui.SliderInt("##StudioStart", ref _studioRangeStart,0,last,$"Start: frame {_studioRangeStart+1}");
         _studioRangeStart = Math.Min(_studioRangeStart,_studioRangeEnd);
@@ -245,6 +352,13 @@ internal sealed partial class MainWindow
                 _studioSpeed=1f;
             }
         }
+        if(!(_studioSession?.IsLoop==true))_studioSeamless=false;
+        using(ImRaii.Disabled(!(_studioSession?.IsLoop==true)))
+            ImGui.Checkbox("Make loop seamless",ref _studioSeamless);
+        if(ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip((_studioSession?.IsLoop==true)
+            ?"Analyses pose and velocity over multiple frames, then blends the best repeating section."
+            :"To make a one-shot animation repeat, port it to a repeating emote first.");
+
     }
 
     private void StartStudioLoopAnalysis(EditableAnimationTimeline timeline)
@@ -302,7 +416,7 @@ internal sealed partial class MainWindow
 
     private void DrawStudioPose(EditableAnimationTimeline timeline)
     {
-        RavaFitUiChrome.DrawSectionTitle("Edit pose", "Choose a bone and change its pose at the selected frame.");
+        RavaFitUiChrome.DrawSectionTitle("Pose", "Select a bone in the viewport or search below.");
         using var card = RavaFitUiChrome.BeginCard("##StudioPose");
         if (timeline.TrackCount==0) return;
         _studioTrack=Math.Clamp(_studioTrack,0,timeline.TrackCount-1);
@@ -332,9 +446,13 @@ internal sealed partial class MainWindow
             var pose=timeline.GetPose(_studioFrame,_studioTrack);
             _studioTranslation=pose.Translation;
             _studioRotation=EulerDegrees(pose.Rotation);
+            _studioScale=pose.Scale;
             _studioDraftFrame=_studioFrame;_studioDraftTrack=_studioTrack;
         }
-        RavaFitUiChrome.DrawMutedText($"Frame {_studioFrame+1}");
+        RavaFitUiChrome.DrawMutedText($"Frame {_studioFrame+1} · local transform");
+        RavaFitUiChrome.DrawMutedWrappedText("Left drag edits this sampled frame. Right drag orbits, middle drag pans, and the mouse wheel zooms. G / R / S switch tools over the viewport.");
+        ImGui.Checkbox("Show bone handles",ref _studioShowBones);
+        if(!ImGui.CollapsingHeader("Exact values",ImGuiTreeNodeFlags.DefaultOpen)) return;
         ImGui.SetNextItemWidth(-1);
         ImGui.DragFloat3("##StudioBoneLocation",ref _studioTranslation,.002f);
         if(ImGui.IsItemHovered()) ImGui.SetTooltip("Position relative to the parent bone in game units.");
@@ -343,12 +461,17 @@ internal sealed partial class MainWindow
         ImGui.DragFloat3("##StudioBoneRotation",ref _studioRotation,.5f);
         if(ImGui.IsItemHovered()) ImGui.SetTooltip("Local rotation in degrees. Apply changes to this frame only.");
         RavaFitUiChrome.DrawMutedText("Rotation (pitch / yaw / roll)");
-        if(ImGui.Button("Apply pose to this frame",new Vector2(-1,0)))
+        ImGui.SetNextItemWidth(-1);
+        ImGui.DragFloat3("##StudioBoneScale",ref _studioScale,.01f);
+        if(ImGui.IsItemHovered()) ImGui.SetTooltip("Bone-local scale, relative to its parent.");
+        RavaFitUiChrome.DrawMutedText("Scale (X / Y / Z)");
+        if(ImGui.Button("Apply to this frame",new Vector2(-1,0)))
         {
             var prior=timeline.GetPose(_studioFrame,_studioTrack);
             var r=_studioRotation*MathF.PI/180f;
-            var pose=prior with { Translation=_studioTranslation, Rotation=Quaternion.CreateFromYawPitchRoll(r.Y,r.X,r.Z) };
-            EditStudio(t=>t.SetPose(_studioFrame,_studioTrack,pose),false);
+            var rotation=_studioRotation==EulerDegrees(prior.Rotation)?prior.Rotation:Quaternion.CreateFromYawPitchRoll(r.Y,r.X,r.Z);
+            var pose=prior with { Translation=_studioTranslation, Rotation=rotation, Scale=_studioScale };
+            if(pose!=prior)EditStudio(t=>t.SetPose(_studioFrame,_studioTrack,pose),false);
         }
     }
 
@@ -387,24 +510,22 @@ internal sealed partial class MainWindow
     private void UndoStudio(bool redo)
     {
         if(_studioSession is not { } session)return;
+        if(_studioDrag is not null) FinishStudioDrag(false);
         var from=redo?_studioRedo:_studioUndo;
         var to=redo?_studioUndo:_studioRedo;
         if(from.Count==0)return;
         AddStudioHistory(to,session.Timeline.Clone());
         session.Timeline=from[^1];from.RemoveAt(from.Count-1);_studioEditRevision++;_studioPhysicsPreview=null;
-        _studioRangeStart=0;_studioRangeEnd=Math.Max(0,session.Timeline.FrameCount-1);SeekStudio(session.Timeline,0);
+        _studioRangeStart=Math.Clamp(_studioRangeStart,0,session.Timeline.FrameCount-1);
+        _studioRangeEnd=Math.Clamp(_studioRangeEnd,_studioRangeStart,session.Timeline.FrameCount-1);
+        SeekStudio(session.Timeline,_studioFrame);
         _studioDirty=true;
     }
 
-    private void DrawStudioSave(EditableAnimationSession session)
+    private void DrawStudioPhysics(EditableAnimationSession session)
     {
-        RavaFitUiChrome.DrawSectionTitle("Finish animation");
-        using var card=RavaFitUiChrome.BeginCard("##StudioSave");
-        DrawResponsiveSegmentTabs([
-            ("Undo",false,(Action)(()=>UndoStudio(false))),
-            ("Redo",false,(Action)(()=>UndoStudio(true))),
-            ("Reset edits",false,(Action)(()=>EditStudio(t=>t.Reset(),true)))
-        ],100f);
+        RavaFitUiChrome.DrawSectionTitle("Physics", "Add natural secondary motion and preview it before saving.");
+        using var card=RavaFitUiChrome.BeginCard("##StudioPhysics");
         var previousPhysics = (_studioSkirt,_studioTail);
         EditAnimationCheck("Add skirt physics to animation",ref _studioSkirt,"Adds natural skirt movement using the animation's actual legs and hips.");
         EditAnimationCheck("Add tail physics to animation",ref _studioTail,"Adds smooth tail movement when the character has compatible tail bones.");
@@ -415,15 +536,7 @@ internal sealed partial class MainWindow
             if (_studioPhysicsPreview is not null)
                 RavaFitUiChrome.DrawMutedText("Previewing generated skirt/tail movement.");
         }
-        if(!session.IsLoop)_studioSeamless=false;
-        using(ImRaii.Disabled(!session.IsLoop))
-            ImGui.Checkbox("Make loop seamless",ref _studioSeamless);
-        if(ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(session.IsLoop
-            ?"Analyses pose and velocity over multiple frames, then blends the best repeating section."
-            :"To make a one-shot animation repeat, port it to a repeating emote first.");
-        RavaFitUiChrome.DrawMutedWrappedText("Saving creates a new mod. Your original animation remains untouched.");
-        using(ImRaii.Disabled(!session.CanSave||_plugin.AnimationPort.Busy||!(_studioDirty||_studioSkirt||_studioTail||_studioSeamless)))
-            if(ImGui.Button("Save edited animation",new Vector2(-1,34f*ImGuiHelpers.GlobalScale)))StartStudioSave(session);
+
     }
 
     private void StartStudioPhysicsPreview(EditableAnimationSession session)
@@ -492,7 +605,7 @@ internal sealed partial class MainWindow
         }
     }
 
-    private void DrawStudioCharacterPreview(EditableAnimationTimeline timeline,IReadOnlyList<AnimationPose> pose,float height)
+    private void DrawStudioCharacterPreview(EditableAnimationTimeline timeline,IReadOnlyList<AnimationPose> pose,float height,bool editPose)
     {
         if (_studioPreview is null)
         {
@@ -500,13 +613,16 @@ internal sealed partial class MainWindow
             return;
         }
         static AnimationRetargetMath.Pose Convert(AnimationPose p)=>new(p.Translation,p.Rotation,p.Scale);
+        var revision=HashCode.Combine(_studioEditRevision,BitConverter.SingleToInt32Bits(_studioTime));
         _studioPreview.Draw(height,timeline.BoneNames.Select(n=>n??"").ToArray(),
             timeline.ParentIndices.Select(p=>(int)p).ToArray(),timeline.ReferencePose.Select(Convert).ToArray(),
-            pose.Select(Convert).ToArray(),HashCode.Combine(_studioEditRevision,BitConverter.SingleToInt32Bits(_studioTime)),_studioPlaying);
+            pose.Select(Convert).ToArray(),revision,_studioPlaying,
+            editPose ? view=>DrawStudioGizmoOverlay(timeline,view,revision) : null);
     }
 
     private void CloseStudio()
     {
+        FinishStudioDrag(false);
         _studioPlaying=false;_studioSession=null;_studioPhysicsPreview=null;_studioUndo.Clear();_studioRedo.Clear();_studioDirty=false;_studioPlayRange=false;
         ResetStudioCharacterPreview();
         RequestScrollTop();

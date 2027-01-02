@@ -1,4 +1,8 @@
 using System.Numerics;
+using System.Text;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Shader;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -15,11 +19,20 @@ internal sealed class AnimationCharacterPreview : IDisposable
     private sealed record Snapshot(AnimatedPreviewModel[] Models, Dictionary<int, PreviewMaterial> Materials,
         Vector3 Centre, float Radius, string Description);
     private sealed record RenderKey(int Revision, PreviewCamera Camera, int Width, int Height);
+    private sealed record StudioRender(PreviewFrame Frame, StudioBone[] Bones);
+    private sealed record NativeModel(int Slot,string Actual,PreviewNativeVisibility Visibility,Dictionary<string,string> Materials)
+    {
+        public string Identity => PreviewNativeVisibility.Identity(Actual);
+        public string Signature => $"{Slot}:{Identity}:{Visibility.Mask:X8}:{Visibility.ShapeMask:X8}:"+
+            string.Join('|',Materials.OrderBy(x=>x.Key).Select(x=>$"{x.Key}={x.Value}"));
+    }
+    private sealed record NativeCharacter(NativeModel[] Models,PreviewAppearance? Appearance);
     private readonly Plugin _plugin;
     private CancellationTokenSource _lifetime = new();
     private Task<Snapshot>? _preparing;
     private Snapshot? _snapshot;
-    private Task<PreviewFrame>? _rendering;
+    private Task<StudioRender>? _rendering;
+    private StudioBone[] _displayedBones=[];
     private RenderKey? _renderedKey, _pendingKey;
     private IDalamudTextureWrap? _texture;
     private float _yaw, _pitch, _zoom = 1f;
@@ -47,6 +60,7 @@ internal sealed class AnimationCharacterPreview : IDisposable
             return (Index: player.ObjectIndex, Race: race);
         }).WaitAsync(token).ConfigureAwait(false);
         var captured = await _plugin.Penumbra.CaptureActorResourcesAsync(actor.Index, token).WaitAsync(token).ConfigureAwait(false);
+        var native = await Plugin.Framework.RunOnFrameworkThread(() => CaptureNativeCharacter(actor.Index)).WaitAsync(token).ConfigureAwait(false);
         return await Task.Run(async () =>
         {
             var context = PreviewResourceContext.FromActorResources(captured.Resources);
@@ -57,25 +71,31 @@ internal sealed class AnimationCharacterPreview : IDisposable
             Directory.CreateDirectory(root);
             try
             {
-                // Only resources the game says are actually loaded. No guessed body/gear fallback.
-                var visible = captured.Resources.Select(pair => (Actual: pair.Key,
-                    Game: pair.Value.Select(PreviewResourceContext.Normalize)
-                        .Where(IsCharacterModel)
-                        .OrderByDescending(p => p.Contains("c" + actor.Race.Code, StringComparison.OrdinalIgnoreCase))
-                        .ThenBy(p => p, StringComparer.Ordinal).FirstOrDefault()))
-                    .Where(p => p.Game is not null).DistinctBy(p => p.Actual, StringComparer.OrdinalIgnoreCase).ToArray();
+                // Penumbra's resource dictionary can contain aliased/retained resources.
+                // Select only native instances in the actor's actual human draw-model slots.
+                // Each instance supplies its own enabled attributes and shape keys.
+                var reported=captured.Resources.Select(pair=>(Actual:pair.Key, Identity:PreviewNativeVisibility.Identity(pair.Key),
+                    Game:pair.Value.Select(PreviewResourceContext.Normalize).Where(IsCharacterModel)
+                        .OrderByDescending(p=>p.Contains("c"+actor.Race.Code,StringComparison.OrdinalIgnoreCase))
+                        .ThenBy(p=>p,StringComparer.Ordinal).FirstOrDefault())).Where(x=>x.Game is not null).ToArray();
+                var visible=native.Models.Select(m=>(Native:m,Report:reported.FirstOrDefault(r=>r.Identity==m.Identity)))
+                    .Where(x=>x.Report.Game is not null)
+                    // Shared exact native resource + identical masks/material set draws the same geometry once.
+                    .DistinctBy(x=>x.Native.Signature[(x.Native.Signature.IndexOf(':')+1)..],StringComparer.OrdinalIgnoreCase).ToArray();
+                failures+=native.Models.Count(m=>!reported.Any(r=>r.Identity==m.Identity));
                 foreach (var model in visible)
                 {
                     token.ThrowIfCancellationRequested();
                     var stem = Path.Combine(root, "model-" + count++);
                     try
                     {
-                        var path = model.Game!;
+                        var path = model.Report.Game!;
+                        var actual=model.Report.Actual;
                         var mdl = stem + ".mdl"; var glb = stem + ".glb";
-                        if (Path.IsPathRooted(model.Actual) && File.Exists(model.Actual)) File.Copy(model.Actual, mdl);
+                        if (Path.IsPathRooted(actual) && File.Exists(actual)) File.Copy(actual, mdl);
                         else
                         {
-                            var raw = Plugin.DataManager.GetFile(model.Actual)?.Data ?? throw new FileNotFoundException("Loaded model unavailable.");
+                            var raw = Plugin.DataManager.GetFile(actual)?.Data ?? throw new FileNotFoundException("Loaded model unavailable.");
                             await File.WriteAllBytesAsync(mdl, raw, token).ConfigureAwait(false);
                         }
                         var actorPath = CharacterRaceCatalog.RewriteHumanRaceCode(path, actor.Race.Code);
@@ -93,9 +113,10 @@ internal sealed class AnimationCharacterPreview : IDisposable
                         rig = rig.Concat(extra).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                         await _plugin.ModelBridge.ExportAsync(baseRequest with { SkeletonPathsOverride = rig }, token).ConfigureAwait(false);
                         var parsed = AnimatedPreviewModel.Read(await File.ReadAllBytesAsync(glb, token).ConfigureAwait(false),
-                            models.Sum(x => x.PartCount));
-                        if (parsed.PartCount == 0) { failures++; continue; }
-                        var loaded = _plugin.PreviewTextures.LoadActorMaterials(context, path, parsed.MaterialNames, token);
+                            models.Sum(x => x.PartCount),model.Native.Visibility);
+                        if (parsed.PartCount == 0) continue; // certified entirely hidden mesh
+                        var loaded = _plugin.PreviewTextures.LoadActorMaterials(context, path, parsed.MaterialNames, token,
+                            model.Native.Materials,native.Appearance);
                         foreach (var entry in loaded) materials.Add(entry.Key, entry.Value);
                         models.Add(parsed);
                     }
@@ -103,14 +124,15 @@ internal sealed class AnimationCharacterPreview : IDisposable
                     catch (Exception ex)
                     {
                         failures++;
-                        Plugin.Log.Debug(ex, "Animation preview could not export a loaded character model.");
+                        Plugin.Log.Debug(ex, "Animation preview could not export loaded character model slot {Slot}.",model.Native.Slot);
                     }
                 }
                 if (models.Count == 0) throw new InvalidOperationException("Could not display your character's loaded models. Try refreshing.");
                 // Confirm character and outfit haven't changed during export. Never display stale clothing
                 // as if it were the current actor.
                 var current = await _plugin.Penumbra.CaptureActorResourcesAsync(actor.Index, token).WaitAsync(token).ConfigureAwait(false);
-                if (current.CollectionId != captured.CollectionId ||
+                var nativeNow=await Plugin.Framework.RunOnFrameworkThread(()=>CaptureNativeCharacter(actor.Index)).WaitAsync(token).ConfigureAwait(false);
+                if (current.CollectionId != captured.CollectionId || !native.Models.Select(m=>m.Signature).SequenceEqual(nativeNow.Models.Select(m=>m.Signature)) ||
                     !current.Resources.Where(p => p.Value.Any(IsCharacterModel)).Select(p => p.Key).ToHashSet(StringComparer.OrdinalIgnoreCase)
                     .SetEquals(captured.Resources.Where(p => p.Value.Any(IsCharacterModel)).Select(p => p.Key)))
                     throw new InvalidOperationException("Your character's outfit changed. Refresh the preview.");
@@ -118,11 +140,74 @@ internal sealed class AnimationCharacterPreview : IDisposable
                 foreach (var mesh in models.SelectMany(x => x.RestMeshes))
                     foreach (var p in mesh.Positions) { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
                 var notice = failures > 0 ? $"Your character and outfit · {failures} model(s) unavailable" : "Your character and outfit";
-                notice += " · approximate materials; live dyes, effects and visibility masks may differ";
+                var unresolved = materials.Values.Count(m=>!m.IsResolved);
+                if (unresolved>0)notice+=$" · {unresolved} material(s) approximated";
+                notice += " · active model visibility · approximate lighting/dyes/effects";
+                Plugin.Log.Debug("Animation character preview: {Slots} live slots, {Models} rendered models, {HiddenOrOmitted} other slots, {Materials} unresolved materials.",
+                    native.Models.Length,models.Count,native.Models.Length-models.Count,unresolved);
                 return new Snapshot(models.ToArray(), materials, (min + max) / 2, Math.Max(.001f, (max - min).Length() / 2), notice);
             }
             finally { try { Directory.Delete(root, true); } catch { } }
         }, token).ConfigureAwait(false);
+    }
+
+    private static unsafe NativeCharacter CaptureNativeCharacter(ushort actorIndex)
+    {
+        var player=Plugin.ObjectTable.LocalPlayer;
+        if(player is null || player.Address==nint.Zero || player.ObjectIndex!=actorIndex)
+            throw new InvalidOperationException("Your character changed. Refresh the preview.");
+        var actor=(Character*)player.Address;
+        var draw=(CharacterBase*)actor->GameObject.DrawObject;
+        if(draw==null || draw->GetModelType()!=CharacterBase.ModelType.Human || draw->SlotCount is <=0 or >64 || draw->Models==null)
+            throw new InvalidOperationException("Your current character model is not loaded.");
+        var result=new List<NativeModel>();
+        for(int slot=0;slot<draw->SlotCount;slot++)
+        {
+            var m=draw->Models[slot];
+            if(m==null || m->ModelResourceHandle==null)continue;
+            var handle=m->ModelResourceHandle;
+            var path=PreviewNativeVisibility.HandlePath(handle->FileName.ToString());
+            if(!path.EndsWith(".mdl",StringComparison.OrdinalIgnoreCase))continue;
+            var attrs=new Dictionary<string,int>(StringComparer.Ordinal);
+            var shapes=new Dictionary<string,int>(StringComparer.Ordinal);
+            if(handle->Attributes.Count is >=0 and <=32)
+                foreach(var (name,index) in handle->Attributes)
+                    if(index is >=0 and <32)attrs.TryAdd(Encoding.UTF8.GetString(name.AsSpan()),index);
+            if(handle->Shapes.Count is >=0 and <=32)
+                foreach(var (name,index) in handle->Shapes)
+                    if(index is >=0 and <32)shapes.TryAdd(Encoding.UTF8.GetString(name.AsSpan()),index);
+            var materials=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            if(m->MaterialCount is >0 and <=128 && m->Materials!=null)
+                for(int i=0;i<m->MaterialCount;i++)
+                {
+                    var mat=m->Materials[i];
+                    if(mat==null || mat->MaterialResourceHandle==null)continue;
+                    // Native material slot supplies exact loaded variant, not a guessed path or inactive mod option.
+                    var name=Encoding.UTF8.GetString(handle->GetMaterialFileNameBySlot((uint)i).AsSpan());
+                    var actual=PreviewNativeVisibility.HandlePath(mat->MaterialResourceHandle->FileName.ToString());
+                    if(name.EndsWith(".mtrl",StringComparison.OrdinalIgnoreCase) && actual.EndsWith(".mtrl",StringComparison.OrdinalIgnoreCase))
+                        materials.TryAdd(PreviewResourceContext.Normalize(name),actual);
+                }
+            result.Add(new(slot,path,new(attrs,m->EnabledAttributeIndexMask,shapes,m->EnabledShapeKeyIndexMask),materials));
+        }
+        PreviewAppearance? appearance=null;
+        var human=(Human*)draw;
+        // TryGetBuffer reads only already available CPU-side shader data. Never map or write the game's GPU buffer.
+        if(human->CustomizeParameterCBuffer!=null)
+        {
+            var values=human->CustomizeParameterCBuffer->TryGetBuffer<CustomizeParameter>();
+            if(values.Length>0)
+            {
+                var v=values[0];
+                var skin=new Vector3(v.SkinColor.X,v.SkinColor.Y,v.SkinColor.Z);
+                var hair=new Vector3(v.MainColor.X,v.MainColor.Y,v.MainColor.Z);
+                var highlight=new Vector3(v.MeshColor.X,v.MeshColor.Y,v.MeshColor.Z);
+                static bool Valid(Vector3 x)=>float.IsFinite(x.X)&&float.IsFinite(x.Y)&&float.IsFinite(x.Z)&&
+                    x.X>=0&&x.Y>=0&&x.Z>=0&&x.X<=4&&x.Y<=4&&x.Z<=4;
+                if(Valid(skin)&&Valid(hair)&&Valid(highlight))appearance=new(skin,hair,highlight);
+            }
+        }
+        return new(result.ToArray(),appearance);
     }
 
     private static bool IsCharacterModel(string path)
@@ -133,7 +218,7 @@ internal sealed class AnimationCharacterPreview : IDisposable
     }
 
     public void Draw(float height, IReadOnlyList<string> boneNames, IReadOnlyList<int> parentIndices,
-        IReadOnlyList<Pose> referencePose, IReadOnlyList<Pose> sampledPose, int revision, bool playing = false)
+        IReadOnlyList<Pose> referencePose, IReadOnlyList<Pose> sampledPose, int revision, bool playing = false, Func<StudioViewport,bool>? overlay = null)
     {
         if (_disposed) return;
         ImGui.PushID("RavaFitAnimationCharacterPreview");
@@ -153,36 +238,66 @@ internal sealed class AnimationCharacterPreview : IDisposable
             if (_snapshot is { } model) ImGui.TextWrapped(model.Description);
             else ImGui.TextWrapped(_error ?? "Loading your character's models…");
             var size = new Vector2(Math.Max(1, ImGui.GetContentRegionAvail().X), Math.Max(70, height));
-            ImGui.InvisibleButton("##character", size);
-            var min = ImGui.GetItemRectMin(); var max = ImGui.GetItemRectMax(); var hovered = ImGui.IsItemHovered();
-            if (ImGui.IsItemActive() && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            // A non-scrollable child owns wheel input when hovered. Dear ImGui only
+            // forwards child wheel events to parents when NoScrollbar is NOT also set.
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+            ImGui.BeginChild("##character-viewport",size,false,ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
+            try
             {
-                var delta = ImGui.GetIO().MouseDelta;
-                _yaw += delta.X * .012f; _pitch = Math.Clamp(_pitch + delta.Y * .012f, -1.56f, 1.56f);
-            }
-            if (hovered && ImGui.IsMouseDragging(ImGuiMouseButton.Middle)) _pan += ImGui.GetIO().MouseDelta;
-            if (hovered && Math.Abs(ImGui.GetIO().MouseWheel) > .001f)
-                _zoom = Math.Clamp(_zoom * MathF.Pow(1.12f, ImGui.GetIO().MouseWheel), .2f, 8f);
+            size=ImGui.GetContentRegionAvail();size=Vector2.Max(size,Vector2.One);
+            ImGui.InvisibleButton("##character", size,ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight | ImGuiButtonFlags.MouseButtonMiddle);
+            var min = ImGui.GetItemRectMin(); var max = ImGui.GetItemRectMax(); var hovered = ImGui.IsItemHovered();
+            var active=ImGui.IsItemActive();
             var draw = ImGui.GetWindowDrawList();
             draw.AddRectFilled(min, max, 0xFF19171C, 6f);
             if (_snapshot is null) return;
-            var scale = Math.Min(1f, (playing ? 512f : 1000f) / Math.Max(size.X, size.Y));
-            var camera = new PreviewCamera(_snapshot.Centre, _snapshot.Radius, _yaw, _pitch, _zoom, _pan * scale);
-            var key = new RenderKey(revision, camera, Math.Max(1,(int)(size.X*scale)), Math.Max(1,(int)(size.Y*scale)));
+            if(hovered && (Math.Abs(ImGui.GetIO().MouseWheel)>.001f || ImGui.IsMouseClicked(ImGuiMouseButton.Left) || ImGui.IsMouseClicked(ImGuiMouseButton.Right))) ImGui.SetWindowFocus();
+            // Aspect-aware raster budget: the old longest-edge 512 cap reduced a wide
+            // viewport to ~190 vertical pixels and stretched it to full height.
+            // Keep a sensible actual character height while bounding playback CPU work.
+            var scale=Math.Min(1f,Math.Min(playing?1600f/size.X:2048f/size.X,
+                Math.Min(playing?720f/size.Y:1300f/size.Y,MathF.Sqrt((playing?400000f:1400000f)/(size.X*size.Y)))));
             if (_rendering is { IsCompleted: true } finished)
             {
                 try
                 {
-                    var frame = finished.GetAwaiter().GetResult();
+                    var rendered = finished.GetAwaiter().GetResult();
+                    var frame=rendered.Frame;
                     var next = Plugin.TextureProvider.CreateFromRaw(RawImageSpecification.Bgra32(frame.Width, frame.Height), frame.Bgra, "Animation character preview");
-                    _texture?.Dispose(); _texture = next; _renderedKey = _pendingKey;
+                    _texture?.Dispose(); _texture = next; _renderedKey = _pendingKey; _displayedBones=rendered.Bones;
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex) { _error = ex.Message; }
                 _rendering = null;
             }
-            // Coalesce rapid seeks/playing into the most recent frame. Let a completed
-            // texture display immediately rather than cancelling in-flight work each tick.
+            draw.PushClipRect(min, max, true);
+            bool consumed=false;
+            try
+            {
+                if (_texture != null)
+                {
+                    draw.AddImage(_texture.Handle, min, max);
+                    if(overlay is not null && _renderedKey is { } displayed && _displayedBones.Length>0)
+                        consumed=overlay(new StudioViewport(min,max,displayed.Camera,displayed.Width,displayed.Height,
+                            _displayedBones,hovered,displayed.Revision));
+                }
+                else draw.AddText(min + new Vector2(8), 0xFFCCCCCC, _error ?? "Rendering animation…");
+            }
+            finally { draw.PopClipRect(); }
+            // Left drag is owned by the edit handles when consumed; right drag always orbits.
+            if(active && !consumed && (ImGui.IsMouseDragging(ImGuiMouseButton.Right) ||
+                (overlay is null && ImGui.IsMouseDragging(ImGuiMouseButton.Left))))
+            {
+                var delta=ImGui.GetIO().MouseDelta;
+                _yaw+=delta.X*.012f;_pitch=Math.Clamp(_pitch+delta.Y*.012f,-1.56f,1.56f);
+            }
+            if(active && !consumed && ImGui.IsMouseDragging(ImGuiMouseButton.Middle))_pan+=ImGui.GetIO().MouseDelta;
+            if(hovered && !consumed && Math.Abs(ImGui.GetIO().MouseWheel)>.001f)
+                _zoom=Math.Clamp(_zoom*MathF.Pow(1.12f,ImGui.GetIO().MouseWheel),.2f,8f);
+            var camera=new PreviewCamera(_snapshot.Centre,_snapshot.Radius,_yaw,_pitch,_zoom,_pan*scale);
+            var key=new RenderKey(revision,camera,Math.Max(1,(int)(size.X*scale)),Math.Max(1,(int)(size.Y*scale)));
+            // Coalesce rapid seeks/playing into the most recent frame; overlay coordinates
+            // follow the displayed texture and are never taken from the pending frame.
             if (_rendering is null && _renderedKey != key)
             {
                 var modelSnapshot = _snapshot; var names = boneNames.ToArray();
@@ -192,15 +307,15 @@ internal sealed class AnimationCharacterPreview : IDisposable
                 _rendering = Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
-                    var meshes = modelSnapshot.Models.SelectMany(x => x.Skin(names, rest, sampled)).ToArray();
-                    return ModelPreviewRenderer.Render(meshes, modelSnapshot.Materials, camera, PreviewMode.Materials,
-                        new HashSet<int>(), -1, false, false, key.Width, key.Height, token);
-                }, token);
+                    var bones=new List<StudioBone>();
+                    var meshes=modelSnapshot.Models.SelectMany(x=>x.Skin(names,rest,sampled,bones)).ToArray();
+                    var frame=ModelPreviewRenderer.Render(meshes,modelSnapshot.Materials,camera,PreviewMode.Materials,
+                        new HashSet<int>(),-1,false,false,key.Width,key.Height,token);
+                    return new StudioRender(frame,bones.DistinctBy(b=>b.Name,StringComparer.Ordinal).ToArray());
+                },token);
             }
-            draw.PushClipRect(min, max, true);
-            if (_texture != null) draw.AddImage(_texture.Handle, min, max);
-            else draw.AddText(min + new Vector2(8), 0xFFCCCCCC, _error ?? "Rendering animation…");
-            draw.PopClipRect();
+            }
+            finally { ImGui.EndChild(); ImGui.PopStyleVar(); }
         }
         finally { ImGui.PopID(); }
     }
@@ -208,7 +323,7 @@ internal sealed class AnimationCharacterPreview : IDisposable
     private void Reset()
     {
         _lifetime.Cancel(); _lifetime.Dispose(); _lifetime = new();
-        _preparing = null; _rendering = null; _snapshot = null; _pendingKey = _renderedKey = null;
+        _preparing = null; _rendering = null; _snapshot = null; _pendingKey = _renderedKey = null; _displayedBones=[];
         _texture?.Dispose(); _texture = null; _error = null;
     }
     public void Dispose()

@@ -21,7 +21,7 @@ public sealed class AnimatedPreviewModel
         => (_nodes, _parts, MaterialNames) = (nodes, parts, materialNames);
 
     public IReadOnlyList<PreviewMesh> Skin(IReadOnlyList<string> names, IReadOnlyList<Pose> sourceRest,
-        IReadOnlyList<Pose> sampled)
+        IReadOnlyList<Pose> sampled, ICollection<StudioBone>? studioBones = null)
     {
         if (names.Count != sourceRest.Count || names.Count != sampled.Count)
             throw new ArgumentException("Animation pose and skeleton differ.");
@@ -39,6 +39,13 @@ public sealed class AnimatedPreviewModel
                 var rest = sourceRest[track];
                 // Apply source-space local deltas, preserving the actor's own anatomy.
                 pose = AnimationRetargetMath.Retarget(sampled[track], rest, node.Rest);
+                // The editor owns these authored sampled scale keys. Display their
+                // delta relative to the actor bind without resizing the actor at rest.
+                static float ScaleDelta(float animated, float source, float target)
+                    => MathF.Abs(source) > 1e-6f ? target * (animated / source) : target;
+                pose = pose with { Scale = new(ScaleDelta(sampled[track].Scale.X, rest.Scale.X, node.Rest.Scale.X),
+                    ScaleDelta(sampled[track].Scale.Y, rest.Scale.Y, node.Rest.Scale.Y),
+                    ScaleDelta(sampled[track].Scale.Z, rest.Scale.Z, node.Rest.Scale.Z)) };
                 if (Vector3.DistanceSquared(rest.Translation, node.Rest.Translation) < 1e-9f &&
                     MathF.Abs(Quaternion.Dot(rest.Rotation, node.Rest.Rotation)) > .99999f &&
                     Vector3.DistanceSquared(rest.Scale, node.Rest.Scale) < 1e-9f)
@@ -51,6 +58,27 @@ public sealed class AnimatedPreviewModel
             return worlds[i];
         }
         for (int i = 0; i < _nodes.Length; i++) World(i);
+        if (studioBones is not null)
+        {
+            for (int i = 0; i < _nodes.Length; i++)
+            {
+                var node = _nodes[i];
+                if (!lookup.TryGetValue(node.Name, out var track)) continue;
+                var source = sourceRest[track];
+                var sourceLength = source.Translation.Length(); var actorLength = node.Rest.Translation.Length();
+                var ratio = sourceLength > 1e-5f && actorLength > 1e-5f ? Math.Clamp(actorLength/sourceLength,.2f,5f) : 1f;
+                var delta = Quaternion.Normalize(node.Rest.Rotation * Quaternion.Inverse(source.Rotation));
+                if (Vector3.DistanceSquared(source.Translation,node.Rest.Translation)<1e-9f &&
+                    MathF.Abs(Quaternion.Dot(source.Rotation,node.Rest.Rotation))>.99999f &&
+                    Vector3.DistanceSquared(source.Scale,node.Rest.Scale)<1e-9f)
+                    { ratio=1f;delta=Quaternion.Identity; }
+                var parentWorld = node.Parent >= 0 ? worlds[node.Parent] : Matrix4x4.Identity;
+                var basis = Matrix4x4.CreateScale(ratio) * Matrix4x4.CreateFromQuaternion(delta) * parentWorld;
+                basis.Translation = Vector3.Zero;
+                studioBones.Add(new StudioBone(node.Name, node.Parent >= 0 ? _nodes[node.Parent].Name : null,
+                    worlds[i].Translation, worlds[i], basis));
+            }
+        }
         var result = new List<PreviewMesh>(_parts.Length);
         foreach (var part in _parts)
         {
@@ -86,7 +114,7 @@ public sealed class AnimatedPreviewModel
     private static Matrix4x4 NormalMatrix(Matrix4x4 m)
         => Matrix4x4.Invert(m, out var inv) ? Matrix4x4.Transpose(inv) : m;
 
-    public static AnimatedPreviewModel Read(byte[] glb, int firstPartIndex = 0)
+    public static AnimatedPreviewModel Read(byte[] glb, int firstPartIndex = 0, PreviewNativeVisibility? visibility = null)
     {
         if (glb.Length < 20 || BinaryPrimitives.ReadUInt32LittleEndian(glb) != 0x46546C67)
             throw new InvalidDataException("Not a native GLB model.");
@@ -127,35 +155,63 @@ public sealed class AnimatedPreviewModel
         float[][] Read(int accessor)
         {
             var a = root.GetProperty("accessors")[accessor];
-            if (a.TryGetProperty("sparse", out _) || !a.TryGetProperty("bufferView", out var vi))
-                throw new InvalidDataException("Unsupported sparse data in native model.");
-            var view = root.GetProperty("bufferViews")[vi.GetInt32()];
             int component = a.GetProperty("componentType").GetInt32();
             int components = a.GetProperty("type").GetString() switch { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16, _ => throw new InvalidDataException("Unsupported GLB accessor.") };
-            int bytes = component switch { 5120 or 5121 => 1, 5122 or 5123 => 2, 5125 or 5126 => 4, _ => throw new InvalidDataException("Unsupported GLB component.") };
-            int stride = view.TryGetProperty("byteStride", out var st) ? st.GetInt32() : bytes * components;
-            int offset = checked(binStart + Int(view, "byteOffset") + Int(a, "byteOffset"));
+            int Bytes(int c) => c switch { 5120 or 5121 => 1, 5122 or 5123 => 2, 5125 or 5126 => 4, _ => throw new InvalidDataException("Unsupported GLB component.") };
+            int bytes = Bytes(component);
             int count = a.GetProperty("count").GetInt32();
-            if (count < 0 || count > 10_000_000 || stride < bytes * components || offset < binStart ||
-                (long)offset + (long)Math.Max(0, count - 1) * stride + bytes * components > glb.Length)
-                throw new InvalidDataException("Invalid model accessor range.");
+            if (count < 0 || count > 10_000_000) throw new InvalidDataException("Invalid model accessor count.");
             bool normalize = a.TryGetProperty("normalized", out var normalized) && normalized.GetBoolean();
-            var result = new float[count][];
-            for (int i = 0; i < count; i++)
+            var result = Enumerable.Range(0,count).Select(_ => new float[components]).ToArray();
+            (int Offset,int Stride) Layout(int index, int localOffset, int width, int rows, bool strideAllowed)
             {
-                result[i] = new float[components];
-                for (int c = 0; c < components; c++)
+                var view = root.GetProperty("bufferViews")[index];
+                var stride = strideAllowed && view.TryGetProperty("byteStride", out var st) ? st.GetInt32() : width;
+                var offset = checked(binStart + Int(view, "byteOffset") + localOffset);
+                var needed = (long)Math.Max(0,rows-1) * stride + width;
+                if (stride < width || localOffset < 0 || offset < binStart ||
+                    (rows > 0 && (needed + localOffset > view.GetProperty("byteLength").GetInt32() || offset + needed > glb.Length)))
+                    throw new InvalidDataException("Invalid model accessor range.");
+                return (offset,stride);
+            }
+            float Value(int offset)
+            {
+                var span = glb.AsSpan(offset,bytes);
+                float x = component switch
                 {
-                    var span = glb.AsSpan(offset + i * stride + c * bytes, bytes);
-                    float x = component switch
-                    {
-                        5120 => unchecked((sbyte)span[0]), 5121 => span[0],
-                        5122 => BinaryPrimitives.ReadInt16LittleEndian(span), 5123 => BinaryPrimitives.ReadUInt16LittleEndian(span),
-                        5125 => BinaryPrimitives.ReadUInt32LittleEndian(span), 5126 => BinaryPrimitives.ReadSingleLittleEndian(span),
-                        _ => 0
-                    };
-                    if (normalize) x = component switch { 5120 => Math.Max(-1f, x / 127), 5121 => x / 255, 5122 => Math.Max(-1f, x / 32767), 5123 => x / 65535, _ => x };
-                    result[i][c] = x;
+                    5120 => unchecked((sbyte)span[0]), 5121 => span[0],
+                    5122 => BinaryPrimitives.ReadInt16LittleEndian(span), 5123 => BinaryPrimitives.ReadUInt16LittleEndian(span),
+                    5125 => BinaryPrimitives.ReadUInt32LittleEndian(span), 5126 => BinaryPrimitives.ReadSingleLittleEndian(span), _ => 0
+                };
+                if (normalize) x = component switch { 5120 => Math.Max(-1f, x / 127), 5121 => x / 255, 5122 => Math.Max(-1f, x / 32767), 5123 => x / 65535, _ => x };
+                return x;
+            }
+            void CopyRow(int row, int offset)
+            {
+                for (int c = 0; c < components; c++) result[row][c] = Value(offset+c*bytes);
+            }
+            if (a.TryGetProperty("bufferView", out var vi))
+            {
+                var (offset,stride) = Layout(vi.GetInt32(),Int(a,"byteOffset"),bytes*components,count,true);
+                for (int row=0;row<count;row++) CopyRow(row,offset+row*stride);
+            }
+            else if (!a.TryGetProperty("sparse",out _)) throw new InvalidDataException("Missing model accessor buffer.");
+            if (a.TryGetProperty("sparse",out var sparse))
+            {
+                var n=sparse.GetProperty("count").GetInt32();
+                if (n<0 || n>count) throw new InvalidDataException("Invalid sparse model accessor count.");
+                var ids=sparse.GetProperty("indices");var vals=sparse.GetProperty("values");
+                var ct=ids.GetProperty("componentType").GetInt32();
+                if (ct is not (5121 or 5123 or 5125)) throw new InvalidDataException("Invalid sparse model index format.");
+                var (io,isr)=Layout(ids.GetProperty("bufferView").GetInt32(),Int(ids,"byteOffset"),Bytes(ct),n,false);
+                var (vo,vsr)=Layout(vals.GetProperty("bufferView").GetInt32(),Int(vals,"byteOffset"),bytes*components,n,false);
+                int last=-1;
+                for(int i=0;i<n;i++)
+                {
+                    int o=io+i*isr;
+                    var id=ct switch {5121 => glb[o],5123 => BinaryPrimitives.ReadUInt16LittleEndian(glb.AsSpan(o)),_ => checked((int)BinaryPrimitives.ReadUInt32LittleEndian(glb.AsSpan(o)))};
+                    if (id<=last || id>=count) throw new InvalidDataException("Invalid sparse model accessor index.");
+                    CopyRow(id,vo+i*vsr);last=id;
                 }
             }
             return result;
@@ -167,6 +223,14 @@ public sealed class AnimatedPreviewModel
         {
             var node = nodes[i];
             if (!node.TryGetProperty("mesh", out var mi)) continue;
+            var mesh = meshes[mi.GetInt32()];
+            if (visibility is not null && node.TryGetProperty("extras", out var nodeExtras) && nodeExtras.ValueKind == JsonValueKind.Object)
+            {
+                // Penumbra writes the exact MDL mesh-part attribute names as node extras.
+                // A disabled required bit is hidden by the native renderer as well.
+                var required = nodeExtras.EnumerateObject().Where(x=>x.Value.ValueKind == JsonValueKind.True).Select(x=>x.Name);
+                if (!visibility.IsVisible(required)) continue;
+            }
             int[] joints = []; Matrix4x4[] ibm = [];
             if (node.TryGetProperty("skin", out var si))
             {
@@ -176,7 +240,7 @@ public sealed class AnimatedPreviewModel
                     ? Read(ib.GetInt32()).Select(Matrix).ToArray() : Enumerable.Repeat(Matrix4x4.Identity, joints.Length).ToArray();
                 if (ibm.Length != joints.Length || joints.Any(j => j < 0 || j >= rig.Length)) throw new InvalidDataException("Invalid skin joints.");
             }
-            foreach (var primitive in meshes[mi.GetInt32()].GetProperty("primitives").EnumerateArray())
+            foreach (var primitive in mesh.GetProperty("primitives").EnumerateArray())
             {
                 if (primitive.TryGetProperty("mode", out var mode) && mode.GetInt32() != 4) continue;
                 var attrs = primitive.GetProperty("attributes");
@@ -186,6 +250,36 @@ public sealed class AnimatedPreviewModel
                 var normals = hasNormal ? Read(ni.GetInt32()).Select(V3).ToArray() : new Vector3[pos.Length];
                 var hasUv = attrs.TryGetProperty("TEXCOORD_0", out var ui);
                 var uv = hasUv ? Read(ui.GetInt32()).Select(x => new Vector2(x[0], x[1])).ToArray() : new Vector2[pos.Length];
+                // Native enabled shape keys substitute vertices. Penumbra exports their
+                // exact sparse deltas; use an authored replacement, never an additive
+                // blend of two alternative native vertex substitutions.
+                if (visibility is not null && mesh.TryGetProperty("extras",out var extras) &&
+                    extras.TryGetProperty("targetNames",out var shapeNames) && shapeNames.ValueKind==JsonValueKind.Array &&
+                    primitive.TryGetProperty("targets",out var targets) && targets.GetArrayLength()==shapeNames.GetArrayLength())
+                {
+                    var basePos=(Vector3[])pos.Clone();var baseNormals=(Vector3[])normals.Clone();var baseUv=(Vector2[])uv.Clone();
+                    var active=Enumerable.Range(0,targets.GetArrayLength()).Select(i=>(i,visibility.ShapeIndex(shapeNames[i].GetString()??"")))
+                        .Where(x=>x.Item2>=0).OrderBy(x=>x.Item2);
+                    foreach(var (shape,_) in active)
+                    {
+                        var t=targets[shape];
+                        float[][]? Delta(string kind,int width)
+                        {
+                            if (!t.TryGetProperty(kind,out var acc)) return null;
+                            var deltaRows=Read(acc.GetInt32());
+                            if (deltaRows.Length!=pos.Length || deltaRows.Any(d=>d.Length!=width)) throw new InvalidDataException("Invalid native preview shape.");
+                            return deltaRows;
+                        }
+                        var pd=Delta("POSITION",3);var nd=hasNormal?Delta("NORMAL",3):null;var td=hasUv?Delta("TEXCOORD_0",2):null;
+                        for(int k=0;k<pos.Length;k++)
+                        {
+                            if(pd?[k].Any(v=>v!=0)!=true && nd?[k].Any(v=>v!=0)!=true && td?[k].Any(v=>v!=0)!=true)continue;
+                            pos[k]=basePos[k]+(pd is null?Vector3.Zero:V3(pd[k]));
+                            if(hasNormal)normals[k]=baseNormals[k]+(nd is null?Vector3.Zero:V3(nd[k]));
+                            if(hasUv)uv[k]=baseUv[k]+(td is null?Vector2.Zero:new Vector2(td[k][0],td[k][1]));
+                        }
+                    }
+                }
                 var indices = primitive.TryGetProperty("indices", out var idx)
                     ? Read(idx.GetInt32()).Select(x => checked((int)x[0])).ToArray() : Enumerable.Range(0,pos.Length).ToArray();
                 if (normals.Length != pos.Length || uv.Length != pos.Length || indices.Length % 3 != 0 || indices.Any(j => j < 0 || j >= pos.Length))

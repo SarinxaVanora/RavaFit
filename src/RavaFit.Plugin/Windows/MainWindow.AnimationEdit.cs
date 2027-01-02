@@ -168,7 +168,9 @@ internal sealed partial class MainWindow
             {
                 var result = await _plugin.AnimationPort.EditAnimationAsync(mod, family.GamePaths, removeStart, physics, seamlessLoop: seamless).ConfigureAwait(false);
                 _uiActions.Enqueue(() => SetMessage($"Created '{result.ModName}'. Enable the new copy in Penumbra instead of the original." +
-                    (result.UnchangedPhysicsFiles > 0 ? " Some animations needed no extra movement and were kept unchanged." : ""), false));
+                    (result.UnchangedPhysicsFiles > 0 ? " Some animations needed no extra movement and were kept unchanged." : "") +
+                    (result.UnsupportedFiles > 0 ? $" {result.UnsupportedFiles} unsupported variants were left as originally authored. Details are in the log." : ""),
+                    false));
             }
             finally { _uiActions.Enqueue(() => _editAnimationRunning = false); }
         });

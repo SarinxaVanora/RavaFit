@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using FFXIVClientStructs.Havok.Animation;
+using FFXIVClientStructs.Havok.Animation.Animation;
 using FFXIVClientStructs.Havok.Common.Base.Object;
 using FFXIVClientStructs.Havok.Common.Base.Types;
 using FFXIVClientStructs.Havok.Common.Serialize.Resource;
@@ -8,7 +9,7 @@ using FFXIVClientStructs.Havok.Common.Serialize.Util;
 namespace RavaFit.Services.Animation;
 
 internal sealed record AnimationBindingRigEvidence(string BindingName, IReadOnlyList<short> Bones,
-    AnimationTargetSkeletonSnapshot? Embedded);
+    AnimationTargetSkeletonSnapshot? Embedded, bool Interleaved);
 
 internal sealed partial class AnimationPapRetargeter
 {
@@ -76,7 +77,7 @@ internal sealed partial class AnimationPapRetargeter
                         embeddedLookup, embedded, bones.Max());
                     if (native is not null && bones.Any(index => index >= native.BoneCount))
                         throw new InvalidDataException("The embedded animation rig does not cover all authored tracks.");
-                    output.Add(new(name, bones, native));
+                    output.Add(new(name, bones, native, binding->Animation.ptr->Type == hkaAnimation.AnimationType.InterleavedAnimation));
                 }
                 return output;
             }

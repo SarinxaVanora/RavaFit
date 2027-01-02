@@ -14,7 +14,7 @@ internal sealed partial class AnimationPortService
     internal async Task<AnimationSkeletonPair> GetAutomaticSkeletonPairAsync(string sourcePap,
         CharacterRaceIdentity mappedSourceCharacter, CharacterRaceIdentity targetCharacter,
         Dictionary<string, IReadOnlyList<AnimationSkeletonCandidate>> cache, CancellationToken token,
-        bool vanillaSource = false)
+        bool vanillaSource = false, SecondaryMotionOptions sameRigPhysics = SecondaryMotionOptions.None)
     {
         var header = PapTargetHeader.Read(await File.ReadAllBytesAsync(sourcePap, token).ConfigureAwait(false));
         var sourceCharacter = CharacterRaceCatalog.FromCode(header.RaceCode)
@@ -29,11 +29,43 @@ internal sealed partial class AnimationPortService
         }
 
         var evidence = await _retargeter.InspectRigEvidenceAsync(sourcePap, token).ConfigureAwait(false);
+        var embedded = evidence.Select(binding => binding.Embedded).OfType<AnimationTargetSkeletonSnapshot>()
+            .DistinctBy(snapshot => snapshot.Fingerprint).ToArray();
+        if (sourceCharacter.Code == targetCharacter.Code && sameRigPhysics != SecondaryMotionOptions.None
+            && evidence.All(b => b.Embedded is { } e && e.ParentIndices.Count == e.BoneCount
+                && e.ReferencePoseByIndex.Count == e.BoneCount))
+        {
+            // This is an in-place edit, not a retarget. Actual embedded
+            // source/reference poses trump catalogue family guesses.
+            _log.Debug("Same-rig physics uses the animation's complete embedded skeleton evidence.");
+            return new(embedded, embedded);
+        }
         var vanilla = new AnimationSkeletonCandidate(AnimationSkeletonService.StandardChoiceId,
             await LoadOne(sourceCharacter, AnimationSkeletonService.StandardChoiceId).ConfigureAwait(false));
-        var sourceCandidates = SupportsEvidence(vanilla, evidence)
+        bool clearlyStandard = evidence.All(binding => binding.Embedded is not null
+            || string.IsNullOrWhiteSpace(binding.BindingName)
+            || XivAnimationSkeletonIdentity.NormalizeHumanAnimationFamilyKey(binding.BindingName).Length != 0
+            || CandidateSnapshot(vanilla, binding) is { } native &&
+                (native.NormalizedSkeletonName == XivAnimationSkeletonIdentity.NormalizeSkeletonKey(binding.BindingName)
+                    || native.BoneNameToIndex.ContainsKey(XivAnimationSkeletonIdentity.NormalizeSkeletonKey(binding.BindingName))));
+        var sourceCandidates = SupportsEvidence(vanilla, evidence) && clearlyStandard
             ? new[] { vanilla } : await Candidates(sourceCharacter).ConfigureAwait(false);
         var matched = sourceCandidates.Where(candidate => SupportsEvidence(candidate, evidence)).ToArray();
+        // A custom authored skeleton name is more direct evidence than the
+        // generic index-count/base fallback. Only use an explicit skeleton
+        // name, never a common marker bone or an inferred family alias.
+        var explicitMatches = matched;
+        foreach (var binding in evidence.Where(b => b.Embedded is null))
+        {
+            var name = XivAnimationSkeletonIdentity.NormalizeSkeletonKey(binding.BindingName);
+            if (name.Length == 0 || XivAnimationSkeletonIdentity.NormalizeHumanAnimationFamilyKey(binding.BindingName).Length != 0
+                || matched.Any(c => CandidateSnapshot(c, binding)?.BoneNameToIndex.ContainsKey(name) == true)) continue;
+            var exact = matched.Where(c => CandidateSnapshot(c, binding)?.NormalizedSkeletonName == name).ToArray();
+            if (exact.Length > 0) explicitMatches = explicitMatches.Where(exact.Contains).ToArray();
+        }
+        if (matched.Length > 0 && explicitMatches.Length == 0)
+            throw new InvalidDataException("The animation's custom skeleton bindings name incompatible rigs.");
+        matched = explicitMatches;
         var standard = matched.FirstOrDefault(c => c.Id == AnimationSkeletonService.StandardChoiceId);
         AnimationSkeletonCandidate? family = standard;
         // Exact embedded/reference equivalence is stronger than a numeric
@@ -43,12 +75,34 @@ internal sealed partial class AnimationPortService
         if (family is null && matched.Length > 0)
         {
             family = matched[0];
-            if (matched.Skip(1).Any(other => !EquivalentUsedBones(family, other, evidence)))
-                throw new InvalidDataException("The animation uses an unknown custom rig. Its original bone order cannot be determined safely.");
+            bool usedEquivalent = matched.Skip(1).All(other => EquivalentUsedBones(family, other, evidence));
+            bool sameRacePhysics = sourceCharacter.Code == targetCharacter.Code && sameRigPhysics != SecondaryMotionOptions.None;
+            bool needsPhysicsConsensus = sameRacePhysics && matched.Length > 1;
+            bool physicsConsensus = !needsPhysicsConsensus || matched.Skip(1)
+                .All(other => EquivalentPhysicsEdit(family, other, evidence, sameRigPhysics));
+            if (!usedEquivalent || !physicsConsensus)
+            {
+                // Same-race physics on an interleaved clip retains the original
+                // track indices and local samples; no source bind retargeting or
+                // compression decode is needed. It is safe only if every
+                // plausible rig agrees on every native bound index/hierarchy
+                // and all actual physics-dependent reference transforms.
+                bool consensus = sameRacePhysics && physicsConsensus
+                    && evidence.All(binding => binding.Interleaved && binding.Embedded is null);
+                if (!consensus)
+                {
+                    _log.Warning("Animation rig ambiguity for {Path}: bindings [{Bindings}], candidates [{Candidates}].",
+                        sourcePap, string.Join(", ", evidence.Select(b => $"{b.BindingName} ({b.Bones.Count} tracks, max {b.Bones.Max()})")),
+                        string.Join(", ", matched.Select(c => c.Id)));
+                    throw new InvalidDataException("The animation matches several different custom rigs. Its original bone order or reference pose cannot be determined safely.");
+                }
+                // Prefer the player's native live candidate when it is one of
+                // the consensus-certified choices; no active rig is guessed.
+                family = matched.FirstOrDefault(c => c.Id == AnimationSkeletonService.CurrentChoiceId) ?? family;
+                _log.Debug("Same-rig physics is supported by identical native track and physics dependency evidence across all matching rigs.");
+            }
         }
 
-        var embedded = evidence.Select(binding => binding.Embedded).OfType<AnimationTargetSkeletonSnapshot>()
-            .DistinctBy(snapshot => snapshot.Fingerprint).ToArray();
         IReadOnlyList<AnimationTargetSkeletonSnapshot> source;
         if (family is not null)
             source = embedded.Concat(family.Skeletons).DistinctBy(snapshot => snapshot.Fingerprint).ToArray();
@@ -141,6 +195,19 @@ internal sealed partial class AnimationPortService
         IReadOnlyList<AnimationBindingRigEvidence> evidence)
         => evidence.All(binding => CandidateSnapshot(a, binding) is { } x && CandidateSnapshot(b, binding) is { } y
             && binding.Bones.Where(index => index >= 0).All(index => EquivalentBone(x, y, index)));
+
+    private static bool EquivalentPhysicsEdit(AnimationSkeletonCandidate a, AnimationSkeletonCandidate b,
+        IReadOnlyList<AnimationBindingRigEvidence> evidence, SecondaryMotionOptions physics)
+        => evidence.All(binding => CandidateSnapshot(a, binding) is { } x && CandidateSnapshot(b, binding) is { } y
+            && string.Equals(x.SkeletonName, y.SkeletonName, StringComparison.Ordinal)
+            && SecondaryRigConsensus.Matches(x.BoneNamesByIndex, x.ParentIndices,
+                x.ReferencePoseByIndex.Select(ToPhysicsPose).ToArray(),
+                y.BoneNamesByIndex, y.ParentIndices, y.ReferencePoseByIndex.Select(ToPhysicsPose).ToArray(),
+                binding.Bones, physics));
+
+    private static AnimationRetargetMath.Pose ToPhysicsPose(FFXIVClientStructs.Havok.Common.Base.Math.QsTransform.hkQsTransformf t)
+        => new(new(t.Translation.X, t.Translation.Y, t.Translation.Z),
+            new(t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W), new(t.Scale.X, t.Scale.Y, t.Scale.Z));
 
     private static bool EquivalentBone(AnimationTargetSkeletonSnapshot a, AnimationTargetSkeletonSnapshot b, int index)
     {

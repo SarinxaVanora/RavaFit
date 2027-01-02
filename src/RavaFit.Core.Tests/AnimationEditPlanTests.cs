@@ -23,6 +23,23 @@ public sealed class AnimationEditPlanTests
     }
 
     [Fact]
+    public void FailedLoopKeepsOwnStartupOriginalButNotIndependentOption()
+    {
+        var f = Fixture();
+        var edits = AnimationEditPlan.Build(f.Root, [Loop, Start], true, true, _ => true);
+        var loop = Assert.Single(edits, edit => !edit.Startup && ReferenceEquals(edit.Container, f.Default));
+        var blocked = AnimationEditPlan.FailedDependencies(edits, [loop]);
+        Assert.Equal(2, blocked.Count);
+        Assert.All(blocked, edit => Assert.Same(f.Default, edit.Container));
+        Assert.DoesNotContain(edits.Where(edit => ReferenceEquals(edit.Container, f.Alternative)), blocked.Contains);
+        var startup = Assert.Single(edits, edit => edit.Startup && ReferenceEquals(edit.Container, f.Alternative));
+        blocked = AnimationEditPlan.FailedDependencies(edits, [startup]);
+        Assert.Equal(2, blocked.Count);
+        Assert.All(blocked, edit => Assert.Same(f.Alternative, edit.Container));
+        Assert.Empty(AnimationEditPlan.FailedDependencies(edits, []));
+    }
+
+    [Fact]
     public void StartupUsesMatchingLoopInEachOptionAndNeverDeletesOriginalPayload()
     {
         var f = Fixture();
