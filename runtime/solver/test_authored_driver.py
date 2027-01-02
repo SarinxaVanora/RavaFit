@@ -111,3 +111,58 @@ def test_local_worker_ram_budget_reserves_space_for_other_apps():
     assert local_worker_budget(6,8*G,4*G)==2
     assert local_worker_budget(16,0,0)==1
     assert local_worker_budget(4,32*G,16*G)==1
+
+
+def test_mixed_source_accessories_partition_only_incompatible_rows(monkeypatch):
+    from lobofit.authored_driver import source_compatible_peers
+    from lobofit import production_spec
+    monkeypatch.setattr(production_spec,"complete_slots",lambda s:s)
+    def row(slot,variant):
+        return dict(slot=slot,source=dict(rbody="body",body="source",variant=variant),
+                    target=dict(rbody="body",body="target",variant=slot))
+    def model(name,slot,rows,fit_only=False):
+        return dict(source_glb=name,source_race_code="0201",target_race_code="1201",
+                    model_slot=slot,fit_only=fit_only,slots=rows)
+    chest=row("Chest","selected")
+    hands=row("Hands","selected")
+    legs=row("Legs","selected")
+    feet=row("Feet","selected")
+    batch=[model("top","Chest",[chest,hands]),model("legs","Legs",[legs]),
+           model("glove","Hands",[chest,hands,legs]),model("shoe","Feet",[legs,feet]),
+           model("neck","Chest",[row("Chest","independent-a")],True),
+           model("wrist","Chest",[row("Chest","independent-b")],True)]
+    before=deepcopy(batch)
+    for m in batch:
+        spec=dict(m,_authored_batch_specs=[p for p in reversed(batch) if p is not m])
+        peers=source_compatible_peers(spec)
+        merged=shared_body_spec(dict(spec,_authored_batch_specs=peers))
+        if m["fit_only"]:
+            assert not peers
+            assert merged["slots"][0]["source"]==m["slots"][0]["source"]
+            supported=shared_body_spec(dict(spec,_authored_batch_specs=peers),support_models=batch[:4])
+            assert supported["slots"][0]["source"]==m["slots"][0]["source"]
+            assert len(supported["slots"])==4
+        else:
+            assert {p["source_glb"] for p in peers}=={p["source_glb"] for p in batch[:4] if p is not m}
+            assert len(merged["slots"])==4
+    assert before==batch
+    # If automatic selection uses the consistent source context, all six
+    # remain one geometry solve; identical variants are never split.
+    for m in batch[4:]:m["slots"]=[deepcopy(chest)]
+    for m in batch:
+        assert len(source_compatible_peers(dict(m,_authored_batch_specs=[p for p in batch if p is not m])))==5
+    batch[-1]["slots"][0]["target"]["variant"]="different"
+    with pytest.raises(ValueError,match="same target body for Chest"):
+        source_compatible_peers(dict(batch[0],_authored_batch_specs=batch[1:]))
+
+
+def test_literal_vanilla_body_selection_can_be_shared(monkeypatch):
+    from lobofit.authored_driver import source_compatible_peers
+    from lobofit import production_spec
+    monkeypatch.setattr(production_spec,"complete_slots",lambda s:s)
+    row=dict(slot="Chest",source=None,source_mode="vanilla",target=dict(body="target",variant="one"))
+    a=dict(source_glb="a",model_slot="Chest",source_body_mode="vanilla",slots=[row])
+    b=dict(a,source_glb="b")
+    spec=dict(a,_authored_batch_specs=[b])
+    assert source_compatible_peers(spec)==[b]
+    assert shared_body_spec(spec)["slots"][0]["source"] is None

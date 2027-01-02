@@ -240,8 +240,16 @@ def _convert(spec,export):
             raise ValueError("Authored heel pose requires the selected native foot body")
         fit_spec["_authored_foot_pose"]=foot_pose
         print("[LoBoFit] Authored heeled-foot pose recovered from source skin UV and bone correspondence.",file=sys.stderr,flush=True)
-    from .authored_driver import shared_body_spec,source_model_authority
-    shape_spec=shared_body_spec(spec)
+    from .authored_driver import shared_body_spec,source_model_authority,source_compatible_peers
+    peers=source_compatible_peers(spec)
+    # Retain all original peers for native clearance and transaction-wide
+    # finalization; only the source anatomy field requires compatible rows.
+    if len(peers)!=len(spec.get("_authored_batch_specs",[])):
+        print("[LoBoFit] Independently authored source body selections: fitting each compatible anatomy group with the shared driver.",file=sys.stderr,flush=True)
+    # Only otherwise-unrepresented, unambiguous regions are borrowed by
+    # independent groups; no foreign source-domain vertices enter the solve.
+    shape_spec=shared_body_spec(dict(spec,_authored_batch_specs=peers),
+        support_models=[p for p in spec.get("_authored_batch_specs",[]) if p["source_glb"] not in {r["source_glb"] for r in peers}])
     shape_spec["collision_query"]="surface"
     # All native output domains in a certified batch see the same actual
     # source-posed foot support, while only a model that originally

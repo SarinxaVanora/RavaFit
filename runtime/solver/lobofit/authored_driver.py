@@ -18,7 +18,52 @@ from .native_contact_runtime import source_anatomy
 from .native_bridge import validate_proxy_skin
 
 
-def shared_body_spec(spec):
+def _selected_region_identity(model, row, side):
+    # Material selections can be unioned, but different native anatomy or
+    # surface modes cannot be treated as interchangeable.
+    selected=row.get(side)
+    mode=row.get("source_mode",model.get("source_body_mode","rbody")) if side=="source" else None
+    return (None if selected is None else {k:v for k,v in selected.items() if k!="support_materials"},
+            row.get(side+"_race_code",model.get(side+"_race_code")),
+            row.get(side+"_support_surface","body"),mode)
+
+
+def source_compatible_peers(spec):
+    """Partition actual selected source anatomy without changing any choice.
+
+    A transaction may include independently authored accessories or garments.
+    They can be fitted against their own reference with the same driver,
+    while the original transaction still undergoes whole-outfit seam and
+    motion qualification. The partition is deterministic for every worker
+    and only excludes overlapping, genuinely different source selections.
+    """
+    models=sorted([spec,*spec.get("_authored_batch_specs",[])],
+                  key=lambda m:(bool(m.get("fit_only")),m["source_glb"]))
+    groups=[]
+    targets={}
+    for model in models:
+        source={}
+        for row in model["slots"]:
+            if row.get("temporary_support"):continue
+            slot=row["slot"]
+            target=_selected_region_identity(model,row,"target")
+            if slot in targets and targets[slot]!=target:
+                raise ValueError(f"Choose the same target body for {slot} on all outfit pieces.")
+            targets[slot]=target
+            source[slot]=_selected_region_identity(model,row,"source")
+        compatible=next((g for g in groups if all(k not in g[0] or g[0][k]==v for k,v in source.items())),None)
+        if compatible is None:
+            compatible=({},[])
+            groups.append(compatible)
+        compatible[0].update(source)
+        compatible[1].append(model)
+    for _,members in groups:
+        if any(m["source_glb"]==spec["source_glb"] for m in members):
+            return [m for m in members if m["source_glb"]!=spec["source_glb"]]
+    return []
+
+
+def shared_body_spec(spec, *, support_models=()):
     """Merge exact selected anatomical regions for the certified transaction.
 
     Per-model flags still control native body insertion; the geometry field
@@ -40,10 +85,11 @@ def shared_body_spec(spec):
             previous=rows[slot]
             for side in ("source","target"):
                 a,b=previous[side],row[side]
-                a_id={k:v for k,v in a.items()if k!="support_materials"}
-                b_id={k:v for k,v in b.items()if k!="support_materials"}
+                a_id=None if a is None else {k:v for k,v in a.items()if k!="support_materials"}
+                b_id=None if b is None else {k:v for k,v in b.items()if k!="support_materials"}
                 if a_id!=b_id or previous.get(side+"_race_code")!=row.get(side+"_race_code"):
                     raise ValueError(f"Conflicting source/target support for authored region {slot}")
+                if a is None:continue # literal vanilla support is loaded by complete_slots
                 if a.get("support_materials")is not None and b.get("support_materials")is not None:
                     a["support_materials"]=sorted(set(a["support_materials"])|set(b["support_materials"]))
                 else:a.pop("support_materials",None)
@@ -52,9 +98,29 @@ def shared_body_spec(spec):
             for side in ("source","target"):
                 if previous.get(side+"_support_surface","body")!=row.get(side+"_support_surface","body"):
                     raise ValueError(f"Conflicting anatomical surface mode for {slot}")
+    # An independent source group still needs the same chosen anatomical
+    # regions elsewhere on the outfit. Borrow unambiguous references only;
+    # never override a group's own selected source or transplant extra skin.
+    for slot in SLOTS:
+        if slot in rows:continue
+        candidates=[(m,r) for m in support_models for r in m["slots"]
+                    if r["slot"]==slot and not r.get("temporary_support")]
+        if not candidates:continue
+        first,row=candidates[0]
+        if any(_selected_region_identity(first,row,side)!=_selected_region_identity(m,r,side)
+               for m,r in candidates[1:] for side in ("source","target")):continue
+        row=deepcopy(row)
+        for side in ("source","target"):
+            row.setdefault(side+"_race_code",first.get(side+"_race_code"))
+            if row[side] is not None:
+                materials=[r[side].get("support_materials") for _,r in candidates]
+                if all(m is not None for m in materials):
+                    row[side]["support_materials"]=sorted(set().union(*materials))
+                else:row[side].pop("support_materials",None)
+        rows[slot]=row
     from .shared_payload_alignment import alignments_equivalent
     shared_rigs={side:{} for side in ("source","target")}
-    for model in models:
+    for model in [*models,*support_models]:
         for side in shared_rigs:
             for race,pair in (model.get("shared_payload_rigs")or {}).get(side,{}).items():
                 old=shared_rigs[side].get(race)

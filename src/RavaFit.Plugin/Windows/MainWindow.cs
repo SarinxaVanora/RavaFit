@@ -8,6 +8,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using RavaFit.Core.Models;
+using RavaFit.Core.Conversion;
 using RavaFit.Core.Animation;
 using RavaFit.Core.Skeletons;
 using RavaFit.Core.Customise;
@@ -2861,7 +2862,7 @@ internal sealed partial class MainWindow : Window, IDisposable
                 : CharacterRaceCatalog.StandardBodySupports(item, sourceRaceCode))
             .ToArray();
 
-        var current = isTarget ? row.Targets[bodySlot] : row.Sources[bodySlot];
+        var current = isTarget ? row.Targets[bodySlot] : EffectiveAccessorySource(row, bodySlot, swap);
         if (current is not null && !_plugin.Bodies.IsEnabled(current))
         {
             if (isTarget) row.Targets[bodySlot] = null;
@@ -2878,6 +2879,13 @@ internal sealed partial class MainWindow : Window, IDisposable
         using var combo = ImRaii.Combo($"##Accessory{(isTarget ? "Target" : "Source")}_{bodySlot}", preview);
         if (!combo.Success) return;
 
+        if (!isTarget && row.SourceUserOverrides.Contains(bodySlot)
+            && SelectComboOption("Automatic (outfit body)", false))
+        {
+            row.SourceUserOverrides.Remove(bodySlot);
+            row.Sources[bodySlot] = row.Analysis?.SourceMatches.GetValueOrDefault(bodySlot)?.Variant;
+            _bodyFilter = string.Empty;
+        }
         var bodyFilterOwner = $"Accessory:{(swap ? "Swap" : "Convert")}:{row.Slot}:{bodySlot}:{(isTarget ? "Target" : "Source")}";
         if (!string.Equals(_bodyFilterOwner, bodyFilterOwner, StringComparison.Ordinal))
         {
@@ -3485,6 +3493,18 @@ internal sealed partial class MainWindow : Window, IDisposable
         }
     }
 
+    private BodyVariantInfo? EffectiveAccessorySource(AccessoryOutfitRowState row, string slot, bool swap)
+    {
+        var raceCode = GetModelRaceCode(row.Selection?.Model.GamePath ?? string.Empty);
+        var sourceIdentity = CharacterRaceCatalog.FromCode(raceCode);
+        var context = (swap ? _swapRows : _outfitRows)[slot];
+        return AccessorySourceSelection.Resolve(row.Sources[slot], row.SourceUserOverrides.Contains(slot),
+            row.Analysis?.SourceContainsBody, context.Source,
+            shared => _plugin.Bodies.IsEnabled(shared)
+                && (swap ? IsValidSwapSourceVariant(shared, slot, sourceIdentity, GetSwapTargetIdentity())
+                    : CharacterRaceCatalog.StandardBodySupports(shared, raceCode)));
+    }
+
     private bool TryBuildAccessorySlotSelections(AccessoryOutfitRowState row, bool swap, out IReadOnlyList<SlotConversionSelection> selections, out string reason)
     {
         selections = Array.Empty<SlotConversionSelection>(); reason = string.Empty;
@@ -3499,7 +3519,7 @@ internal sealed partial class MainWindow : Window, IDisposable
         {
             foreach (var slot in BodySlots.All.Where(required.Contains))
             {
-                BodyVariantInfo? source = row.Sources[slot];
+                BodyVariantInfo? source = EffectiveAccessorySource(row, slot, swap);
                 if (source is null && row.Analysis.SourceMatches.TryGetValue(slot, out var inferred) && _plugin.Bodies.IsEnabled(inferred.Variant)) source = inferred.Variant;
                 var target = row.Targets[slot];
                 if (!_convertUseVanilla && (source is null || !_plugin.Bodies.IsEnabled(source) || !CharacterRaceCatalog.StandardBodySupports(source, raceCode))) { reason = $"Accessory {row.Slot} needs a {slot} source body compatible with {sourceIdentity.DisplayName}. Pick it under the accessory."; return false; }
@@ -3512,7 +3532,7 @@ internal sealed partial class MainWindow : Window, IDisposable
             var targetIdentity = GetSwapTargetIdentity();
             foreach (var slot in BodySlots.All.Where(required.Contains))
             {
-                BodyVariantInfo? source = row.Sources[slot];
+                BodyVariantInfo? source = EffectiveAccessorySource(row, slot, swap);
                 if (source is null && row.Analysis.SourceMatches.TryGetValue(slot, out var inferred) && _plugin.Bodies.IsEnabled(inferred.Variant)) source = inferred.Variant;
                 var target = row.Targets[slot];
                 if (source is null || !_plugin.Bodies.IsEnabled(source) || !IsValidSwapSourceVariant(source, slot, sourceIdentity, targetIdentity)) { reason = $"Accessory {row.Slot} also needs a valid {slot} source body."; return false; }
